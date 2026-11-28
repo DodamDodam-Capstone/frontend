@@ -1074,7 +1074,7 @@ test('등록된 아이의 ID로 일반 앱 진입에서 홈을 한 번만 조회
   const server = homeServer(() => response(200, { data: homeAtNoon }));
   await render(<App />);
   await finishSplash();
-  expect(await screen.findByText(homeAtNoon.greeting)).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(screen.getByText(`${homeAtNoon.daysTogether}일째`)).toBeVisible();
   expect(server.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
     '/api/v1/auth/csrf', '/api/v1/auth/me', homePath,
@@ -1118,7 +1118,7 @@ test.each<[string, string | null, HomeDestination]>([
   await fireEvent.press(button);
   expect(mockHomeDestination.mock.calls).toEqual([[destination]]);
   await fireEvent.press(screen.getByRole('button', { name: '홈으로 돌아가기' }));
-  expect(await screen.findByText(data.greeting)).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(home).toHaveBeenCalledTimes(2);
   expect(server.mock.calls.filter(([, init]) => init?.method !== 'GET')).toHaveLength(0);
   expect(server.mock.calls.filter(([url]) => String(url).endsWith('/auth/me'))).toHaveLength(1);
@@ -1143,7 +1143,7 @@ test('홈 429 대기 중 앱 복귀가 요청을 보내지 않고 기한 후 정
   await act(() => { jest.advanceTimersByTime(8_000); });
   await changeAppState('background');
   await changeAppState('active');
-  expect(await screen.findByText(homeAtNoon.greeting)).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(home).toHaveBeenCalledTimes(2);
 });
 
@@ -1160,9 +1160,33 @@ test.each([
   expect(screen.queryByRole('header', { name: '아이 등록' })).not.toBeOnTheScreen();
 });
 
+test('홈 재확인에서 401 본문을 기다리는 중에는 이전 아이의 홈을 숨긴다', async () => {
+  markers.set(marker, 'true');
+  const data = createHomeFixture({ serverTime: homeAtNoon.availability.serverTime, closing: true });
+  const expired = authError(401, 'AUTHENTICATION_REQUIRED');
+  const copy = expired.clone();
+  const body = pauseBody(copy);
+  jest.spyOn(expired, 'clone').mockReturnValueOnce(copy);
+  const home = jest.fn(() => expired).mockReturnValueOnce(response(200, { data }));
+  homeServer(home);
+  await render(<App />);
+  await finishSplash();
+  expect(await screen.findByText(`${data.daysTogether}일째`)).toBeVisible();
+
+  await fireEvent.press(screen.getByRole('button', { name: '다시 확인' }));
+  await waitFor(() => expect(body.wait).toHaveBeenCalledTimes(1));
+  expect(screen.queryByText(`${data.daysTogether}일째`)).not.toBeOnTheScreen();
+
+  await act(() => { body.release(); });
+  expect(await screen.findByRole('header', { name: '보호자 로그인' })).toBeVisible();
+});
+
 test.each([200, 401])('로그아웃 전 홈 %s 본문이 늦어도 새 계정 홈만 표시한다', async status => {
-  const first = createHomeFixture({ nickname: '이전아이', serverTime: homeAtNoon.availability.serverTime });
-  const next = createHomeFixture({ nickname: '새아이', serverTime: homeAtNoon.availability.serverTime });
+  const serverTime = homeAtNoon.availability.serverTime;
+  const first = createHomeFixture({ nickname: '이전아이', serverTime, joinedAt: '2026-11-21T09:00:00+09:00' });
+  const next = createHomeFixture({ nickname: '새아이', serverTime, joinedAt: '2026-11-04T09:00:00+09:00' });
+  const firstDays = `${first.daysTogether}일째`;
+  const nextDays = `${next.daysTogether}일째`;
   const late = status === 200 ? response(200, { data: first }) : authError(401, 'AUTHENTICATION_REQUIRED');
   const copy = status === 401 ? late.clone() : late;
   const body = pauseBody(copy);
@@ -1174,23 +1198,23 @@ test.each([200, 401])('로그아웃 전 홈 %s 본문이 늦어도 새 계정 �
 
   await openLoginForm(accountA.email);
   await fireEvent.press(screen.getByRole('button', { name: '로그인' }));
-  expect(await screen.findByText(first.greeting)).toBeVisible();
+  expect(await screen.findByText(firstDays)).toBeVisible();
   await fireEvent.press(screen.getByRole('button', { name: '보호자 모드' }));
   await fireEvent.press(screen.getByRole('button', { name: '홈으로 돌아가기' }));
   await waitFor(() => expect(body.wait).toHaveBeenCalledTimes(1));
 
   await fireEvent.press(screen.getByRole('button', { name: '로그아웃' }));
   expect(await screen.findByText('로그아웃 중')).toBeVisible();
-  expect(screen.queryByText(first.greeting)).not.toBeOnTheScreen();
+  expect(screen.queryByText(firstDays)).not.toBeOnTheScreen();
   await act(() => { logout.release(); });
   await expectBlankLogin();
   await fillLoginForm(accountB.email, ' x ');
   await fireEvent.press(screen.getByRole('button', { name: '로그인' }));
-  expect(await screen.findByText(next.greeting)).toBeVisible();
+  expect(await screen.findByText(nextDays)).toBeVisible();
   await act(() => { body.release(); });
 
-  expect(screen.getByText(next.greeting)).toBeVisible();
-  expect(screen.queryByText(first.greeting)).not.toBeOnTheScreen();
+  expect(screen.getByText(nextDays)).toBeVisible();
+  expect(screen.queryByText(firstDays)).not.toBeOnTheScreen();
   expect(screen.queryByRole('header', { name: '보호자 로그인' })).not.toBeOnTheScreen();
   expect(server.calls('/home')).toHaveLength(3);
 });
@@ -1246,7 +1270,8 @@ test('08시 홈 갱신은 준비 중 화면을 유지하고 조회 중 닫아도
   focus.mockClear();
 
   await fireEvent.press(screen.getByRole('button', { name: '홈으로 돌아가기' }));
-  expect(screen.getByText('홈 정보 확인 중')).toBeVisible();
+  expect(screen.getByText('이용 가능 시간을 확인하고 있어요.')).toBeVisible();
+  expect(screen.getByRole('button', { name: '대화하기' })).toBeDisabled();
   await act(async () => { await jest.advanceTimersByTimeAsync(20); });
   expect(focus).not.toHaveBeenCalled();
 
@@ -1310,7 +1335,7 @@ test('출석 안내 열기·닫기는 네트워크를 사용하지 않고 앱을
   await fireEvent.press(screen.getByRole('button', { name: '출석 · 준비 중' }));
   await changeAppState('background');
   await changeAppState('active');
-  expect(await screen.findByText(homeAtNoon.greeting)).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(screen.queryByRole('header', { name: '출석 보상은 준비 중이에요!' })).not.toBeOnTheScreen();
   expect(home).toHaveBeenCalledTimes(2);
 });
@@ -1324,7 +1349,7 @@ test.each(['도담이 꾸미기', '추억 다시보기', '같이 놀기'])('%s �
   expect(screen.getByRole('header', { name: label })).toBeVisible();
   expect(screen.getByText('준비 중이에요.')).toBeVisible();
   await fireEvent.press(screen.getByRole('button', { name: '홈으로 돌아가기' }));
-  expect(await screen.findByText(homeAtNoon.greeting)).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(server.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
     '/api/v1/auth/csrf', '/api/v1/auth/me', homePath,
   ]);
@@ -1347,7 +1372,7 @@ test('첫 실행에서 임시 보호자 계정으로 로그인에 성공한 뒤 
 
   await fireEvent.changeText(screen.getByLabelText('비밀번호'), ' x ');
   await fireEvent.press(screen.getByRole('button', { name: '로그인' }));
-  expect(await screen.findByText(homeAtNoon.greeting)).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(server.calls('/auth/login')).toHaveLength(2);
   expect(server.calls('/auth/me')).toHaveLength(2);
   expect(server.calls('/home')).toHaveLength(1);
@@ -1510,7 +1535,7 @@ test('확인에서 돌아와도 입력을 유지하고 등록 연타에도 한 �
   expect(screen.queryByRole('header', { name: '홈' })).not.toBeOnTheScreen();
   await act(() => { checkAccount.release(); });
 
-  expect(await screen.findByText('새싹, 오늘도 반가워!')).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(server.trace()).toEqual([...registrationStart, 'POST /children', 'GET /auth/me', `GET ${newHomePath}`]);
   expect(server.network).not.toHaveBeenCalled();
   const result = createController.mock.results[0];
@@ -1519,7 +1544,7 @@ test('확인에서 돌아와도 입력을 유지하고 등록 연타에도 한 �
   await changeAppState('background');
   jest.mocked(readForegroundGeneration).mockReturnValue(1);
   await changeAppState('active');
-  expect(await screen.findByText('새싹, 오늘도 반가워!')).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(result.value.getSnapshot()).not.toHaveProperty('transition');
 });
 
@@ -1532,7 +1557,7 @@ test('이미 아이가 등록된 경우 목록과 계정의 아이 ID를 확인�
   await openRegistrationConfirmation();
   await pressRegister();
 
-  expect(await screen.findByText('새싹, 오늘도 반가워!')).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(server.trace()).toEqual([
     ...registrationStart, 'POST /children', 'GET /children', 'GET /auth/me', `GET ${newHomePath}`,
   ]);
@@ -1557,7 +1582,7 @@ test('등록 응답 유실 뒤 사용자가 상태를 확인하면 저장된 아
   const retry = screen.getByRole('button', { name: '다시 확인' });
   expect(server.trace()).toEqual([...registrationStart, 'POST /children']);
   await fireEvent.press(retry);
-  expect(await screen.findByText('새싹, 오늘도 반가워!')).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(server.trace()).toEqual([
     ...registrationStart, 'POST /children', 'GET /children', 'GET /auth/me', `GET ${newHomePath}`,
   ]);
@@ -1626,7 +1651,7 @@ test('등록 직후 조회가 다른 계정의 아이를 반환해도 홈을 열
   returned = true;
   jest.mocked(readForegroundGeneration).mockReturnValue(1);
   await changeAppState('active');
-  expect(await screen.findByText('다른아이, 오늘도 반가워!')).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(server.trace().slice(-2)).toEqual(['GET /auth/me', `GET ${otherHomePath}`]);
 });
 
@@ -1665,7 +1690,7 @@ test.each([503, 429])('등록 직후 계정 조회 %i 뒤 복귀하면 첫 수�
   }
   expect(server.trace()).toEqual(failed);
   await fireEvent.press(screen.getByRole('button', { name: '다시 시도', disabled: false }));
-  expect(await screen.findByText('다른아이, 오늘도 반가워!')).toBeVisible();
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(server.trace()).toEqual([...failed, 'GET /auth/me', `GET ${otherHomePath}`]);
   expect(server.network).not.toHaveBeenCalled();
 });

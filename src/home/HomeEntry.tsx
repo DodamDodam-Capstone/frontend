@@ -18,7 +18,15 @@ import { HomeScreen } from './HomeScreen';
 type HomeState =
   | { kind: 'loading' }
   | { kind: 'error'; message: string; retryAt?: number }
-  | { kind: 'ready'; data: HomeData; refreshAt: number; talkUntil?: number; talkLocked: boolean; animateRegistrationEntry: boolean };
+  | {
+      kind: 'ready';
+      data: HomeData;
+      refreshAt: number;
+      refreshing?: boolean;
+      talkUntil?: number;
+      talkLocked: boolean;
+      animateRegistrationEntry: boolean;
+    };
 
 const loading: HomeState = { kind: 'loading' };
 const monotonicNow = () => performance.now();
@@ -45,7 +53,7 @@ export function HomeEntry({ visit, childId, animateRegistrationEntry = false, re
   const logoutDisabled = useRetryWaiting(logoutRetryAt);
   const retryWaiting = useRetryWaiting(state.kind === 'error' ? state.retryAt : undefined, monotonicNow);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (refreshRoom = false) => {
     if (opened.current || request.current || !isHomeVisitCurrent(visit)) return;
     const retryAt = getHomeRetryAt(visit);
     if (retryAt !== undefined && retryAt > monotonicNow()) {
@@ -55,7 +63,7 @@ export function HomeEntry({ visit, childId, animateRegistrationEntry = false, re
     const aborter = new AbortController();
     request.current = aborter;
     const isCurrent = () => request.current === aborter && isHomeVisitCurrent(visit);
-    setState(loading);
+    setState(current => refreshRoom && current.kind === 'ready' ? { ...current, refreshing: true } : loading);
     try {
       const sentAt = monotonicNow();
       const result = await client.request({ method: 'GET', path: `/children/${childId}/home`, signal: aborter.signal });
@@ -65,7 +73,11 @@ export function HomeEntry({ visit, childId, animateRegistrationEntry = false, re
         setState({ kind: 'error', message: '홈을 불러올 수 없어요. 다시 시도해 주세요.' });
         return;
       }
-      if (result.response.status === 401 && await receiveProtectedAuthResult(result, isCurrent)) return;
+      if (!client.isCurrentContext(result.context)) return;
+      if (result.response.status === 401) {
+        setState(loading);
+        if (await receiveProtectedAuthResult(result, isCurrent)) return;
+      }
       if (!isCurrent() || !client.isCurrentContext(result.context)) return;
       const parsed = await parseApiResponse(result.response, { kind: 'json', statuses: [200] });
       if (!isCurrent() || !client.isCurrentContext(result.context)) return;
@@ -109,8 +121,8 @@ export function HomeEntry({ visit, childId, animateRegistrationEntry = false, re
   }, [load]);
 
   useEffect(() => {
-    if (state.kind !== 'ready' || destination) return;
-    const refresh = setTimeout(() => { void load(); }, Math.max(0, state.refreshAt - monotonicNow()));
+    if (state.kind !== 'ready' || state.refreshing || destination) return;
+    const refresh = setTimeout(() => { void load(true); }, Math.max(0, state.refreshAt - monotonicNow()));
     const lock = state.talkUntil !== undefined && !state.talkLocked
       ? setTimeout(() => {
         setState(current => current === state ? { ...state, talkLocked: true } : current);
@@ -170,7 +182,8 @@ export function HomeEntry({ visit, childId, animateRegistrationEntry = false, re
 
   const display = state.kind === 'ready' ? {
     data: state.data,
-    talkState: state.talkLocked ? 'checking' as const : getHomeTalkState(state.data),
+    refreshing: state.refreshing,
+    talkState: state.refreshing || state.talkLocked ? 'checking' as const : getHomeTalkState(state.data),
     animateRegistrationEntry: state.animateRegistrationEntry,
   } : {
     fallback: <ScrollView style={styles.screen} contentContainerStyle={styles.container}>
@@ -186,7 +199,7 @@ export function HomeEntry({ visit, childId, animateRegistrationEntry = false, re
 
   return <HomeScreen {...display} reduceMotion={reduceMotion} onTalk={openConversation}
     onGuardian={() => open({ route: HOME_DESTINATIONS.guardian, childId })}
-    onLogout={logout} onRefresh={() => { void load(); }} logoutDisabled={logoutDisabled} logoutFeedback={logoutFeedback} />;
+    onLogout={logout} onRefresh={() => { void load(true); }} logoutDisabled={logoutDisabled} logoutFeedback={logoutFeedback} />;
 }
 
 const styles = StyleSheet.create({

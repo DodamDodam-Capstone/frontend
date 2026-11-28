@@ -1,9 +1,11 @@
+import { Image as ExpoImage } from 'expo-image';
 import { type ReactNode, type Ref, type RefObject, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AccessibilityInfo, Animated, BackHandler, Image, type ImageSourcePropType, type ImageStyle, Platform, Pressable,
   ScrollView, StatusBar, StyleSheet, type Text, useWindowDimensions, View, type ViewStyle,
 } from 'react-native';
 
+import { CharacterMotionPlayer } from '../characterMotion/CharacterMotionPlayer';
 import { AppText } from '../components/AppText';
 import { Button } from '../components/Button';
 import { ErrorMessage } from '../components/ErrorMessage';
@@ -19,6 +21,7 @@ type HomeScreenProps = {
   logoutDisabled: boolean;
   logoutFeedback?: string;
   animateRegistrationEntry?: boolean;
+  refreshing?: boolean;
   reduceMotion: boolean;
 } & (
   | { data: HomeData; talkState: HomeTalkState | 'checking'; fallback?: never }
@@ -39,8 +42,11 @@ type UpcomingMenu = {
 
 const designWidth = 1280;
 const designHeight = 800;
+const pressHighlightColor = '#FFE7A0';
 const days = ['월', '화', '수', '목', '금', '토', '일'];
-const weekday = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', weekday: 'long' });
+const attendanceCircle = require('../../assets/images/home/attendance-circle.svg');
+const attendanceEmpty = require('../../assets/images/home/attendance-empty.svg');
+const attendanceSprout = require('../../assets/images/home/attendance-sprout.svg');
 const room = require('../../assets/images/home/room.png');
 const speech = require('../../assets/images/home/speech.png');
 const sparkle = require('../../assets/images/home/sparkle.png');
@@ -49,9 +55,7 @@ const dressUp = require('../../assets/images/home/dress-up.png');
 const memories = require('../../assets/images/home/memories.png');
 const play = require('../../assets/images/home/play.png');
 
-const character: Illustration = {
-  source: require('../../assets/images/home/character.png'), box: [420, 215, 441, 441],
-};
+const characterBox = { left: 420, top: 215, size: 441 };
 const memoriesEdge: Illustration = {
   source: require('../../assets/images/home/memories-outline.png'), box: [170, 477, 231, 215],
 };
@@ -60,11 +64,6 @@ const dressUpEdge: Illustration = {
 };
 const playEdge: Illustration = {
   source: require('../../assets/images/home/play-outline.png'), box: [808, 575, 254, 198],
-};
-const characterFeedback: PressFeedback = {
-  // 원본 실루엣 바깥 픽셀만 들어 있는 마스크라 터치 중에도 얼굴 위에 빛을 그리지 않는다.
-  edge: { source: require('../../assets/images/home/character-press-outline.png'), box: character.box },
-  stars: [[506, 352, 18, 22], [703, 250, 14, 17]],
 };
 
 const upcomingMenus: UpcomingMenu[] = [
@@ -84,7 +83,6 @@ const upcomingMenus: UpcomingMenu[] = [
 
 // 방의 가구와 그림 아이콘이 겹치는 시안 좌표를 같은 가로 장면에 배치한다.
 const homeIllustrations: Illustration[] = [
-  character,
   { source: memories, box: [165, 453, 240, 240] },
   memoriesEdge,
   { source: require('../../assets/images/home/memories-sparkle.png'), box: [204, 500, 11, 14] },
@@ -118,13 +116,12 @@ function IllustrationLayer({ source, box: [x, y, width, height], flip, scale, st
   ]} />;
 }
 
-function HomeButton({ label, onPress, disabled = false, blocked = false, scale, style, tone, buttonRef, pairedPress }: {
+function HomeButton({ label, onPress, disabled = false, blocked = false, scale, tone, buttonRef, pairedPress }: {
   label: string;
   onPress: () => void;
   disabled?: boolean;
   blocked?: boolean;
   scale: number;
-  style?: ViewStyle;
   tone?: 'attendance' | 'confirm';
   buttonRef?: RefObject<View | null>;
   pairedPress?: PairedPress;
@@ -143,7 +140,6 @@ function HomeButton({ label, onPress, disabled = false, blocked = false, scale, 
         tone === 'confirm' && { backgroundColor: colors.primary, borderRadius: 18 * scale, minHeight: Math.max(44, 58 * scale) },
         disabled && styles.disabled, pressed && !pairedPress && styles.pressed,
         pairedPress && styles.captionBorder, pairedPress && (pressed || pairedPress.active) && styles.captionHighlight,
-        style,
       ]}>
       <AppText style={[styles.pillLabel, { fontSize: (tone === 'attendance' ? 15 : 18) * scale },
         tone === 'confirm' && styles.confirmLabel]}>{label}</AppText>
@@ -154,7 +150,7 @@ function HomeButton({ label, onPress, disabled = false, blocked = false, scale, 
 function HomeArtButton({ label, hitBox, feedback, captionBox, scale, disabled = false, blocked = false, onPress, pairedPress, buttonRef }: {
   label: string;
   hitBox: Box;
-  feedback: PressFeedback;
+  feedback?: PressFeedback;
   captionBox?: Box;
   scale: number;
   disabled?: boolean;
@@ -166,7 +162,6 @@ function HomeArtButton({ label, hitBox, feedback, captionBox, scale, disabled = 
   const unavailable = disabled || blocked;
   const [x, y, width, height] = hitBox;
   const relative = ([left, top, width, height]: Box): Box => [left - x, top - y, width, height];
-  const edge = { ...feedback.edge, box: relative(feedback.edge.box) };
   return (
     <Pressable ref={buttonRef} accessible={!blocked} accessibilityRole="button" accessibilityLabel={label}
       accessibilityState={{ disabled: unavailable }} disabled={unavailable} focusable={!unavailable}
@@ -175,10 +170,10 @@ function HomeArtButton({ label, hitBox, feedback, captionBox, scale, disabled = 
       onPressOut={pairedPress && (() => pairedPress.onChange(false))}
       style={[position(x, y, scale), { width: width * scale, height: height * scale }]}>
       {({ pressed }) => <>
-        {(pressed || pairedPress?.active) && (
+        {pressed && feedback && (
           <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
             style={StyleSheet.absoluteFill}>
-            <IllustrationLayer {...edge} scale={scale} style={styles.pressEdge} />
+            <IllustrationLayer {...feedback.edge} box={relative(feedback.edge.box)} scale={scale} style={styles.pressEdge} />
             <IllustrationLayer source={sparkle} box={relative(feedback.stars[0])} scale={scale} />
             <IllustrationLayer source={smallSparkle} box={relative(feedback.stars[1])} scale={scale} />
           </View>
@@ -272,10 +267,14 @@ function HomeTime({ data, scale, openAttendance, attendanceAnchor, attendanceOpe
   attendanceAnchor: RefObject<View | null>;
   attendanceOpen: boolean;
 }) {
-  const { serverTime, serviceDate, opensAt, closesAt } = data.availability;
+  const { serviceDate, opensAt, closesAt } = data.availability;
   const [, month, day] = serviceDate.split('-');
-  const dateLabel = `${Number(month)}월 ${Number(day)}일 ${weekday.format(new Date(serverTime))}`;
+  // 서버가 확정한 한국 날짜를 기기의 시간대와 무관하게 요일로 변환한다.
+  const todayIndex = (new Date(serviceDate).getUTCDay() + 6) % days.length;
+  const todayLabel = `${days[todayIndex]}요일`;
+  const dateLabel = `${Number(month)}월 ${Number(day)}일 ${todayLabel}`;
   const closeTime = closesAt.startsWith(serviceDate) ? closesAt.slice(11, 16) : '24:00';
+  const markerSize = { width: 28 * scale, height: 28 * scale };
 
   return (
     <View style={[styles.timeCard, { width: 332 * scale, padding: 20 * scale, borderRadius: 32 * scale, gap: 10 * scale }]}>
@@ -288,14 +287,23 @@ function HomeTime({ data, scale, openAttendance, attendanceAnchor, attendanceOpe
         <HomeButton label="출석 · 준비 중" onPress={openAttendance} scale={scale} tone="attendance"
           buttonRef={attendanceAnchor} blocked={attendanceOpen} />
       </View>
-      <View style={[styles.week, { borderRadius: 16 * scale, padding: 8 * scale }]} accessible={false}
-        accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-        {days.map(dayLabel => (
-          <View key={dayLabel} style={styles.day}>
-            <View style={[styles.dayMarker, { width: 28 * scale, height: 28 * scale }]} />
-            <AppText style={[styles.dayLabel, { fontSize: 14 * scale }]}>{dayLabel}</AppText>
-          </View>
-        ))}
+      <View style={[styles.week, { borderRadius: 16 * scale, padding: 12 * scale }]} accessible
+        accessibilityLabel={`오늘 ${todayLabel} 출석`}>
+        {days.map((dayLabel, index) => {
+          const isToday = index === todayIndex;
+          return (
+            <View key={dayLabel} style={[styles.day, { gap: 8 * scale }]}>
+              <View style={markerSize}>
+                <ExpoImage source={isToday ? attendanceCircle : attendanceEmpty} accessible={false} style={markerSize} />
+                {isToday && (
+                  <ExpoImage source={attendanceSprout} accessible={false} testID="home-attendance-sprout"
+                    style={[position(5, 9, scale), { width: 18 * scale, height: 13 * scale }]} />
+                )}
+              </View>
+              <AppText style={[styles.dayLabel, { fontSize: 14 * scale }]}>{dayLabel}</AppText>
+            </View>
+          );
+        })}
       </View>
       <AppText style={[styles.dateLabel, { fontSize: 15 * scale }]}>
         이용시간 {opensAt.slice(11, 16)}–{closeTime}
@@ -306,7 +314,7 @@ function HomeTime({ data, scale, openAttendance, attendanceAnchor, attendanceOpe
 
 export function HomeScreen({
   data, talkState, fallback, onTalk, onGuardian, onLogout, onRefresh, logoutDisabled, logoutFeedback,
-  animateRegistrationEntry = false, reduceMotion,
+  animateRegistrationEntry = false, refreshing = false, reduceMotion,
 }: HomeScreenProps) {
   const window = useWindowDimensions();
   const homeEntrance = useEntranceMotion(animateRegistrationEntry, {
@@ -325,15 +333,16 @@ export function HomeScreen({
   const availableWidth = size.width || window.width;
   const availableHeight = size.height || window.height;
   const scale = Math.min(availableWidth / designWidth, availableHeight / designHeight);
+  const sceneWidth = designWidth * scale;
   const attendanceHeight = Math.min(560 * scale + 60 * Math.max(0, window.fontScale - 1), availableHeight - 24);
-  const sceneTop = (availableHeight - designHeight * scale) / 2;
   const statusHeight = Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 24;
-  const controlsTop = Math.max(24 * scale, statusHeight + 5 - sceneTop);
+  const controlsTop = statusHeight + 20;
+  const controlsSide = (availableWidth - sceneWidth) / 2 + 32 * scale;
   const hasRoom = data !== undefined;
 
   useEffect(() => {
     const target = returnFocus.current;
-    if (!hasRoom || attendanceOpen || upcomingMenu || !target) return;
+    if (!hasRoom || refreshing || attendanceOpen || upcomingMenu || !target) return;
     const frame = requestAnimationFrame(() => {
       if (returnFocus.current !== target) return;
       const anchor = target === 'attendance' ? attendanceAnchor.current : menuAnchors.current.get(target);
@@ -343,7 +352,7 @@ export function HomeScreen({
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [attendanceOpen, hasRoom, upcomingMenu]);
+  }, [attendanceOpen, hasRoom, refreshing, upcomingMenu]);
 
   if (upcomingMenu) return <UpcomingNotice menu={upcomingMenu} onClose={closeUpcoming} />;
 
@@ -356,11 +365,7 @@ export function HomeScreen({
   function renderRoom(data: HomeData, talkState: HomeTalkState | 'checking') {
     const talkAllowed = talkState === 'start' || talkState === 'resume';
     const talkLabel = talkState === 'resume' ? '이어하기' : '대화하기';
-    const talkPress = { active: talkAllowed && talkPressed, onChange: setTalkPressed };
-    const nicknamePrefix = `${data.child.nickname}, `;
-    const greeting = data.greeting.startsWith(nicknamePrefix)
-      ? `${data.child.nickname},\n${data.greeting.slice(nicknamePrefix.length)}`
-      : data.greeting.includes(data.child.nickname) ? data.greeting : `${data.child.nickname}\n${data.greeting}`;
+    const talkPress = { active: talkAllowed && !attendanceOpen && talkPressed, onChange: setTalkPressed };
     const largeText = window.fontScale > 1.25;
     const speechWidth = largeText ? 260 : 175;
     let talkNote: string | undefined;
@@ -369,10 +374,17 @@ export function HomeScreen({
     if (talkState === 'checking') talkNote = '이용 가능 시간을 확인하고 있어요.';
 
     return (
-      <Animated.View {...backgroundAccessibility}
-        style={[{ width: designWidth * scale, height: designHeight * scale }, homeEntrance]}>
+      <View pointerEvents="box-none" style={{ width: sceneWidth, height: designHeight * scale }}>
         <View pointerEvents="none" importantForAccessibility="no-hide-descendants" accessibilityElementsHidden
           style={StyleSheet.absoluteFill}>
+          {talkPress.active && (
+            <View testID="home-character-press-glow"
+              style={[styles.characterPressGlow, position(516, 608, scale), { width: 248 * scale, height: 76 * scale }]} />
+          )}
+          <View style={position(characterBox.left, characterBox.top, scale)}>
+            <CharacterMotionPlayer state="home" size={characterBox.size * scale}
+              active={!attendanceOpen} reduceMotion={reduceMotion} />
+          </View>
           {homeIllustrations.map(({ source, box, flip }) =>
             <IllustrationLayer key={`${box[0]}-${box[1]}`} source={source} box={box} flip={flip} scale={scale} />)}
           <View style={[position(815, 538, scale), { width: 240 * scale, height: 240 * scale, overflow: 'hidden' }]}>
@@ -384,39 +396,22 @@ export function HomeScreen({
           <IllustrationLayer source={sparkle} box={[1032, 576, 14, 17]} scale={scale} />
           <IllustrationLayer source={smallSparkle} box={[840, 580, 11, 14]} scale={scale} flip />
         </View>
-        <View style={[position(32, 24, scale), { top: controlsTop }]}>
-          <HomeTime data={data} scale={scale} attendanceAnchor={attendanceAnchor} attendanceOpen={attendanceOpen} openAttendance={() => {
-            returnFocus.current = 'attendance';
-            setAttendanceOpen(true);
-          }} />
-        </View>
-        <View style={[styles.guardianActions, { right: 32 * scale, top: controlsTop }]}>
-          <HomeButton label="로그아웃" scale={scale} disabled={logoutDisabled} blocked={attendanceOpen} onPress={onLogout} />
-          <HomeButton label="보호자 모드" scale={scale} blocked={attendanceOpen} onPress={onGuardian} style={{ minWidth: 163 * scale }} />
-        </View>
-        {logoutFeedback && (
-          <View style={[styles.logoutFeedback, { right: 32 * scale, top: controlsTop + Math.max(44, 48 * scale) + 4,
-            width: 300 * scale }]}>
-            <ErrorMessage message={logoutFeedback} />
-          </View>
-        )}
-
         <View style={[position(640, 155, scale), { alignItems: 'center', width: 215 * scale, marginLeft: -107.5 * scale }]}>
           <HomeButton label={talkLabel} onPress={onTalk} pairedPress={talkPress}
             disabled={!talkAllowed} blocked={attendanceOpen} scale={scale} />
           {talkState === 'closing' && <HomeButton label="다시 확인" onPress={onRefresh} scale={scale} blocked={attendanceOpen} />}
         </View>
         <HomeArtButton label={`도담이 캐릭터로 ${talkLabel}`} hitBox={[510, 226, 237, 423]}
-          feedback={characterFeedback} scale={scale} disabled={!talkAllowed} blocked={attendanceOpen}
+          scale={scale} disabled={!talkAllowed} blocked={attendanceOpen}
           pairedPress={talkPress} onPress={onTalk} />
         <View pointerEvents="none" style={[styles.speech, position(701, 195, scale), {
           width: speechWidth * scale, minHeight: 109 * scale,
           paddingHorizontal: (largeText ? 40 : 22) * scale, paddingVertical: (largeText ? 44 : 24) * scale,
         }]} onLayout={event => setSpeechHeight(event.nativeEvent.layout.height)}>
-          <Image source={speech} accessible={false} resizeMode="stretch" style={[
-            position(0, 0, scale), { width: speechWidth * scale, height: speechHeight || 109 * scale },
+          <Image source={speech} testID="home-speech-bubble" accessible={false} resizeMode="stretch" style={[
+            position(0, 0, scale), { width: speechWidth * scale, height: speechHeight || 109 * scale, tintColor: colors.surfaceWhite },
           ]} />
-          <AppText style={[styles.greeting, { fontSize: 17 * scale }]}>{greeting}</AppText>
+          <AppText style={[styles.greeting, { fontSize: 17 * scale }]}>{'안녕 오늘은 무슨  이야기를 해볼까?'}</AppText>
           {talkNote && <AppText style={[styles.availability, { fontSize: 14 * scale }]}>{talkNote}</AppText>}
           {talkState === 'outside' && data.availability.nextOpensAt && (
             <AppText style={[styles.availability, { fontSize: 14 * scale }]}>
@@ -437,7 +432,7 @@ export function HomeScreen({
               setUpcomingMenu(menu);
             }} />
         ))}
-      </Animated.View>
+      </View>
     );
   }
 
@@ -447,7 +442,27 @@ export function HomeScreen({
       setSize(current => current.width === width && current.height === height ? current : { width, height });
     }}>
       {(data || attendanceOpen) && <Animated.Image source={room} accessible={false} style={[styles.room, homeEntrance]} resizeMode="stretch" />}
-      {data ? renderRoom(data, talkState) : !attendanceOpen && <View style={styles.fallback}>{fallback}</View>}
+      {data ? (
+        <Animated.View {...backgroundAccessibility} style={[styles.roomContent, homeEntrance]}>
+          <View testID="home-top-controls" pointerEvents="box-none"
+            style={[styles.topControls, { top: controlsTop, left: controlsSide, right: controlsSide }]}>
+            <HomeTime data={data} scale={scale} attendanceAnchor={attendanceAnchor} attendanceOpen={attendanceOpen} openAttendance={() => {
+              returnFocus.current = 'attendance';
+              setAttendanceOpen(true);
+            }} />
+            <View style={styles.guardianControls}>
+              <View style={styles.guardianActions}>
+                <HomeButton label="로그아웃" scale={scale} disabled={logoutDisabled} blocked={attendanceOpen} onPress={onLogout} />
+                <HomeButton label="보호자 모드" scale={scale} disabled={refreshing} blocked={attendanceOpen} onPress={onGuardian} />
+              </View>
+              {logoutFeedback && <View style={{ marginTop: 4, width: 300 * scale }}>
+                <ErrorMessage message={logoutFeedback} />
+              </View>}
+            </View>
+          </View>
+          {renderRoom(data, talkState)}
+        </Animated.View>
+      ) : !attendanceOpen && <View style={styles.fallback}>{fallback}</View>}
       {attendanceOpen && <AttendanceNotice scale={scale} height={attendanceHeight} onClose={closeAttendance} />}
     </View>
   );
@@ -457,6 +472,8 @@ const styles = StyleSheet.create({
   screen: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surfaceWarm },
   fallback: { flex: 1, alignSelf: 'stretch' },
   room: { ...StyleSheet.absoluteFill, width: '100%', height: '100%' },
+  roomContent: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center' },
+  topControls: { position: 'absolute', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', zIndex: 1 },
   pill: {
     backgroundColor: colors.surfaceWarm, borderRadius: 99, alignItems: 'center', justifyContent: 'center',
     boxShadow: '0px 2px 5px rgba(0, 0, 0, 0.05)',
@@ -465,9 +482,15 @@ const styles = StyleSheet.create({
   confirmLabel: { color: colors.surfaceWhite },
   disabled: { backgroundColor: '#E6DBC9' },
   pressed: { opacity: 0.82 },
-  pressEdge: { tintColor: '#FFE7A0' },
+  pressEdge: { tintColor: pressHighlightColor },
   captionBorder: { borderWidth: 2, borderColor: 'transparent' },
-  captionHighlight: { borderColor: '#D99639', boxShadow: '0px 0px 8px rgba(255, 218, 130, 0.55)' },
+  captionHighlight: {
+    borderColor: pressHighlightColor,
+    boxShadow: `0px 0px 4px ${pressHighlightColor}, 0px 0px 12px rgba(255, 218, 112, 0.9)`,
+  },
+  characterPressGlow: {
+    experimental_backgroundImage: 'radial-gradient(ellipse closest-side, rgba(255, 231, 160, 0.86) 0%, rgba(255, 207, 89, 0.44) 50%, rgba(255, 207, 89, 0) 100%)',
+  },
   upcomingScreen: { flex: 1, backgroundColor: colors.surfaceWarm },
   upcomingContent: {
     flexGrow: 1, justifyContent: 'center', alignItems: 'center', gap: 16, padding: 24,
@@ -480,14 +503,13 @@ const styles = StyleSheet.create({
   dateLabel: { color: colors.textSecondary, fontFamily: fonts.bold, flexShrink: 1 },
   daysTogether: { color: '#4F971D', fontFamily: fonts.extraBold, flexShrink: 1 },
   week: { flexDirection: 'row', justifyContent: 'space-between', backgroundColor: '#FFF7E7' },
-  day: { alignItems: 'center', gap: 4 },
-  dayMarker: { backgroundColor: '#F3E7D1', borderRadius: 99 },
+  day: { alignItems: 'center' },
   dayLabel: { fontFamily: fonts.regular, color: colors.textPrimary },
   speech: { justifyContent: 'center', gap: 4 },
   greeting: { fontFamily: fonts.extraBold, color: colors.textBubble, textAlign: 'center' },
   availability: { fontFamily: fonts.bold, color: colors.textSecondary, textAlign: 'center' },
-  guardianActions: { position: 'absolute', flexDirection: 'row', gap: 10 },
-  logoutFeedback: { position: 'absolute', zIndex: 1 },
+  guardianControls: { alignItems: 'flex-end' },
+  guardianActions: { flexDirection: 'row', gap: 10 },
   dim: {
     ...StyleSheet.absoluteFill, backgroundColor: 'rgba(24, 18, 6, 0.62)',
     alignItems: 'center', justifyContent: 'center', padding: 12,
