@@ -7,6 +7,8 @@ import { EntrySessionContext } from '../navigation/entrySession';
 import { HomeEntry } from './HomeEntry';
 import { createHomeFixture, MOCK_CHILD_ID } from './homeFixture';
 
+jest.mock('expo-image', () => ({ Image: 'ExpoImage' }));
+
 const homeResponse = () => new Response(JSON.stringify({ data: createHomeFixture({
   serverTime: '2026-11-25T12:00:00+09:00', closing: true,
 }) }), { headers: { 'Content-Type': 'application/json' } });
@@ -45,19 +47,37 @@ test.each([
     await render(homeVisit(fetchHome, animateRegistrationEntry, reduceMotion));
     expect(fetchHome).toHaveBeenCalledWith(`https://api.example.invalid/api/v1/children/${MOCK_CHILD_ID}/home`, expect.objectContaining({ method: 'GET' }));
     expect(screen.getByLabelText('홈 정보 확인 중')).toBeVisible();
-    expect(screen.queryByText('별이, 오늘도 반가워!')).not.toBeOnTheScreen();
+    expect(screen.queryByText('함께한 시간')).not.toBeOnTheScreen();
     expect(timing).not.toHaveBeenCalled();
 
     await act(() => { resolveHome(homeResponse()); });
-    await screen.findByText('별이, 오늘도 반가워!');
+    await screen.findByText('함께한 시간');
     expect(timing.mock.calls.map(([, config]) => config.duration)).toEqual(expected);
     expect(preference).not.toHaveBeenCalled();
     await fireEvent.press(screen.getByRole('button', { name: '다시 확인' }));
-    await screen.findByText('별이, 오늘도 반가워!');
+    await screen.findByText('함께한 시간');
     expect(fetchHome).toHaveBeenCalledTimes(2);
     expect(timing.mock.calls.map(([, config]) => config.duration)).toEqual(expected);
   } finally {
     timing.mockRestore();
     preference.mockRestore();
   }
+});
+
+test('홈을 다시 조회하는 동안 대화하기를 막고 재생 중인 인사·Idle 모션을 유지한다', async () => {
+  let resolveRefresh!: (response: Response) => void;
+  const refresh = new Promise<Response>(resolve => { resolveRefresh = resolve; });
+  const fetchHome = jest.fn<ApiFetch>().mockImplementationOnce(async () => homeResponse()).mockReturnValueOnce(refresh);
+  await render(homeVisit(fetchHome, false, false));
+  const refreshButton = await screen.findByRole('button', { name: '다시 확인' });
+  const hidden = { includeHiddenElements: true };
+  const motion = screen.getByTestId('character-motion-home', hidden);
+
+  await fireEvent.press(refreshButton);
+  expect(screen.getByRole('button', { name: '대화하기' })).toBeDisabled();
+  expect(screen.getByTestId('character-motion-home', hidden)).toBe(motion);
+
+  await act(() => { resolveRefresh(homeResponse()); });
+  expect(await screen.findByRole('button', { name: '다시 확인' })).toBeVisible();
+  expect(screen.getByTestId('character-motion-home', hidden)).toBe(motion);
 });

@@ -36,7 +36,7 @@
 
 가로 iPad 시안에서 홈 인사와 Idle 반복을 확인했다. 테스트 버튼으로 듣기와 대기를 전환하고 로컬 인사 음성으로 말하기 박자와 최대 10px 입 모양을 검토했다. 종료 동작과 홈 복귀를 확인했으며, 이 문서의 에셋은 승인한 iPad 시안과 바이트 단위로 대조했다.
 
-공통 재생 모듈과 플랫폼별 재생 검증은 SCRUM-135에서 진행한다. 약 21MB인 홈 모션의 첫 표시와 반복 성능은 모듈 검증에 포함한다. 실제 홈·대화 상태와 답변 음성 연결은 SCRUM-142에서 진행한다. [SCRUM-135](https://dodamdodam.atlassian.net/browse/SCRUM-135) · [SCRUM-142](https://dodamdodam.atlassian.net/browse/SCRUM-142)
+공통 재생 모듈과 독립 기기 검증은 SCRUM-135가 맡는다. SCRUM-193에서는 아이 홈의 기존 캐릭터 자리에 이 모듈을 연결하고, 약 21MB인 인사·Idle 에셋의 첫 표시와 반복을 일반 앱 진입 경로에서 검증한다. 대화 상태와 답변 음성 연결은 SCRUM-142의 범위다. [SCRUM-135](https://dodamdodam.atlassian.net/browse/SCRUM-135) · [SCRUM-193](https://dodamdodam.atlassian.net/browse/SCRUM-193) · [SCRUM-142](https://dodamdodam.atlassian.net/browse/SCRUM-142)
 
 ## 공통 재생 모듈
 
