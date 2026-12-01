@@ -7,7 +7,7 @@
 
 이번 스프린트의 FE 작업을 구현할 때 각 Jira 완료 기준에서 정상 동작, 핵심 오류, 경계 조건을 테스트로 연결한다. **각 기능의 최소 동작을 구현한 직후 해당 기능의 테스트를 만들고, 같은 Subtask를 완료하거나 PR을 올리기 전에 통과시킨다.** 여러 기능이 이어져야 가능한 연결·기기·실서버 검증은 선행 기능이 준비된 뒤 수행한다. 로컬에서 먼저 검사하고, 같은 코드를 깨끗한 CI 환경에서도 검사한다.
 
-- 현재 기준 기술은 Expo `57.0.33`, React Native `0.86.3`, React `19.2.3`, TypeScript `6.0.3`, Node `24.20.0`, npm `11.19.0`이다. 실제 기준은 변경 시 [`package.json`](../package.json), [`.nvmrc`](../.nvmrc), lockfile에서 다시 확인한다.
+- 현재 기준 기술은 Expo `57.0.34`, React Native `0.86.3`, React `19.2.3`, TypeScript `6.0.3`, Node `24.20.0`, npm `11.19.0`이다. 실제 기준은 변경 시 [`package.json`](../package.json), [`.nvmrc`](../.nvmrc), lockfile에서 다시 확인한다.
 - 현재 `package.json`에는 `start`·`android`·`ios`와 실제 실행한 `lint`·`typecheck`·`test` 스크립트가 있다. 공통 `build` 스크립트는 없으며, 이 React Native 앱의 빌드는 Android·iOS별 네이티브 명령으로 검증한다. [CI 구성](../.github/workflows/ci.yml)은 필수 파일·스크립트, JS 검사·양 플랫폼 export, Android·iOS 네이티브 빌드의 실패·취소·건너뜀을 `frontend-quality` 실패로 연결한다. [PR #29의 실행 결과](https://github.com/DodamDodam-Capstone/frontend/actions/runs/38769299920)에서 JS·Android·iOS와 최종 집계가 모두 통과했다.
 - 로컬 SCRUM-159의 1~5단계는 완료됐다. Pixel Tablet(Android API 36)과 iPad Pro 11형(iOS 26.5)에서 development build 컴파일·설치·가로 화면·재실행을 확인했다. 변경된 lockfile에서 설치·lint·typecheck·최소 화면 테스트와 Android·iOS JS export를 실행했다. 첫 PR의 온라인 Expo 검사는 `57.0.29` 대신 `~57.0.30`을 요구해 실패했고, 패치 갱신 후 로컬 온라인 검사와 깨끗한 checkout의 양쪽 네이티브 빌드, PR 원격 CI가 통과했다. Jira 상태와 로컬 단계 완료는 별개다.
 - 이번 스프린트 범위는 [SCRUM-121](https://dodamdodam.atlassian.net/browse/SCRUM-121), [SCRUM-123](https://dodamdodam.atlassian.net/browse/SCRUM-123), [SCRUM-122](https://dodamdodam.atlassian.net/browse/SCRUM-122), [SCRUM-125](https://dodamdodam.atlassian.net/browse/SCRUM-125), [SCRUM-124](https://dodamdodam.atlassian.net/browse/SCRUM-124), [SCRUM-136](https://dodamdodam.atlassian.net/browse/SCRUM-136)의 부모 6개와 자식 19개다. 실제 서버 왕복은 별도 [SCRUM-129](https://dodamdodam.atlassian.net/browse/SCRUM-129)에서 검증한다.
@@ -1331,7 +1331,7 @@ NODE_OPTIONS=--dns-result-order=ipv4first EXPO_NO_DOTENV=1 npx --no-install expo
 | 162~164 | 162의 원본 대조, 163의 상태별 RNTL 상호작용 테스트 | 164에서 초기 화면 조합의 시각·키보드·포커스 기기 확인 |
 | 172~174 | 172~173의 로그인·로그아웃 RNTL/공통 API 경계 테스트 | 174에서 정상·실패·만료 상태 전달 확인 |
 | 169~171 | 169~170의 온보딩·상태별 진입 RNTL 테스트 | 171에서 설치된 앱의 완전 종료 후 실행·백그라운드 복귀·세션 만료 확인 |
-| 175~177 | 기기 조사 범위 확정과 양쪽 OS의 권한·녹음·재생 직접 시험 | 177에서 환경별 성공·실패·차단·미검증 결과 정리 |
+| 136 | 기기 조사 범위 확정과 양쪽 OS의 권한·녹음·재생 직접 시험 | 같은 티켓에서 환경별 결과와 D13·D14 질문 인계 |
 | 129 | 실제 서버·시험 계정·데이터 초기화가 준비된 뒤 서버 왕복 시험 | mock 결과와 분리해 HTTP/code·requestId 및 네이티브 OAuth·세션 결과 확인 |
 
 자동 검사는 `CI=true npm run test`가 실제 테스트를 발견·실행해야 하며, 수동 기기 확인은 기기/OS/빌드와 기대·실제 결과를 PR 검증란이나 기존 Jira 작업 기록에 남긴다. 해당 환경이 없어 필수 검증을 못했다면 이유·확인 담당·다음 확인 시점을 남기고 완료로 표시하지 않는다.
@@ -1579,15 +1579,36 @@ iPad에서 홈을 보다가 제스처로 전환기를 열고 같은 앱으로 �
 
 ### 6. 음성 환경 조사 — SCRUM-136
 
-| Subtask | 검사 방법과 완료 증거 |
+11월 28일부터 [SCRUM-136](https://dodamdodam.atlassian.net/browse/SCRUM-136) 한 건에서 두 네이티브 태블릿 환경의 결과를 관리한다. 조사 상한은 4시간이다. 환경 확정 30분, 시험 화면 준비 45분, 가로 iPad 실기기 60분, 가로 Pixel Tablet 에뮬레이터 60분, 판정·인계 45분으로 배분한다. iPad 시험을 마친 뒤 Android를 호스트 GPU로 실행한다. WebView와 브라우저는 사용하지 않는다.
+
+1. 기존 개발 앱을 Metro에 연결해 [음성 검증 화면](../scripts/audio-verification/preview.tsx)을 연다. 독립 번들 경로는 `/scripts/audio-verification/preview.bundle`이며 README의 공통 UI 미리보기와 같은 방식으로 플랫폼을 지정한다. Android 마이크 시험에서는 Mac 마이크 접근과 에뮬레이터의 호스트 마이크 입력을 켠다.
+2. 기준 음원으로 출력 경로를 확인한다. 시스템 마이크 권한을 거부한 뒤 녹음 버튼의 안내와 새 파일이 생겼는지 확인한다. 권한을 허용한 뒤 앱의 권한 표시를 다시 확인한다.
+3. ‘도담이 마이크 테스트입니다’를 녹음하고 정지한다. 같은 기기에서 방금 만든 파일을 재생해 문장을 식별한다. 파일 이름을 대조해 해당 원본만 회수하고 MIME·코덱·샘플레이트·채널 수·길이·바이트를 기록한다.
+4. 환경별 입력·출력 경로와 관찰 결과, 샘플 또는 재현 가능한 실패 근거, 권장 녹음 방식을 남긴다. 필수 환경을 실행하지 못하면 사유와 다음 점검일을 기록한다. D13·D14의 허용 형식·한도·시간·표시 정책은 담당과 다음 확인 시점을 정해 인계한다.
+
+**2026-11-28 검증 결과.** FE 기준 커밋은 `836b7b4`, 두 환경의 앱은 0.2.0(빌드 1)이다. OS 마이크 권한을 거부하면 양쪽 모두 녹음을 차단하고 새 파일을 만들지 않았다. 다시 허용하면 앱이 권한 변경을 반영했다.
+
+| 환경 | 기준 음원과 실녹음 재생 | 원본에서 측정한 MIME · 코덱 · 샘플레이트 · 채널 · 길이 · 바이트 |
+| --- | --- | --- |
+| 가로 iPad Air 11형(M3), iPadOS 27.2.1 | 사용자가 인사 음원과 직접 녹음한 시험 문구를 기기에서 듣고 확인했다. | `audio/x-m4a` · AAC · 44,100 Hz · 2채널 · 5.038730초 · 106,246 B |
+| 가로 Pixel Tablet 에뮬레이터 37.2.12, Android 16/API 36 ARM64, Apple M4 호스트 GPU | 기준 인사를 재생 출력에서 식별했다. 사용자가 Mac 마이크에 직접 말한 뒤 에뮬레이터에서 녹음을 재생하고 정상 동작을 확인했다. 마지막 재생 요청 화면에 표시된 파일 이름과 회수한 원본을 대조했다. | `video/mp4` · AAC 오디오 트랙 1개 · 44,100 Hz · 1채널 · 4.668662초 · 59,410 B |
+
+앞서 Mac 스피커에서 합성 시험 문구를 틀어 같은 Mac 마이크로 녹음한 세 번의 시도에서는 문구를 식별하기 어려웠다. 첫 두 시도는 녹음 원본의 일부 구간을 재생 출력에서 확인했다. 세 번째는 호스트 입력 옵션 `-allow-host-audio`를 명시해 재실행하고 시험했다.
+
+FE 녹음은 `expo-audio`의 `RecordingPresets.HIGH_QUALITY`로 만든 M4A/AAC를 우선 사용한다. iPad 실기기와 Mac 마이크를 연결한 Android 에뮬레이터에서 직접 발화 녹음과 재생을 확인했다. Android 실물 태블릿의 수음 품질은 미검증이다. macOS `file`이 Android 원본을 `video/mp4`로 분류했고, `ffprobe`에서 오디오 트랙 1개를 확인했다. 두 OS의 채널 수와 탐지 MIME이 다르므로 업로드 형식과 변환 여부는 BE·AI가 두 원본으로 확인해야 한다.
+
+원본과 기기·CI 로그는 원래 체크아웃의 `build/scrum-136/evidence/`에 있다. 직접 발화한 대표 샘플은 `samples/ipad.m4a`와 `samples/android-direct-voice.m4a`다. `android-direct-voice-ui.txt`에 마지막 재생 요청과 파일 이름이 남아 있다. `REPORT.md`에서 권한 거부 화면, 샘플별 측정값, 앞선 합성 문구 시험의 녹음과 재생 파형을 확인할 수 있다.
+
+| D13·D14 미확정 항목 | 다음 확인 담당과 조치 |
 | --- | --- |
-| [175](https://dodamdodam.atlassian.net/browse/SCRUM-175) 환경·상한 | 대상 OS·브라우저·버전과 에뮬레이터/시뮬레이터/실기기 여부를 기록한다. 네이티브 앱에 브라우저 항목이 해당하지 않으면 Jira/설계와 대조해 `N/A` 근거를 남긴다. 전체 조사 시간 상한·단계별 배분·중단 시 미확인 항목을 정하고, 확인하지 않은 환경을 지원 완료로 표시하지 않는다. |
-| [176](https://dodamdodam.atlassian.net/browse/SCRUM-176) 권한·녹음·재생 | 기기에서 마이크 허용/거부, 녹음, 재생을 확인하고 아동 정보가 없는 시험 음성의 MIME/codec/sample rate/channels/duration/bytes를 기록한다. Jest의 네이티브 mock은 이 결과를 대신하지 않는다. |
-| [177](https://dodamdodam.atlassian.net/browse/SCRUM-177) 호환성 정리 | 환경별 성공/실패/차단/미검증 표와 권장 방식을 남긴다. D13/D14의 미확정 제한값은 임의 숫자로 채우지 않고 확인 담당·다음 확인 시점을 남긴다. |
+| 업로드 MIME·코덱·채널과 샘플레이트, 길이·바이트 한도, 변환 위치 | FE 고영준이 원본 측정값을 제공하고 BE 조재진·AI STT 조희연이 허용 형식과 변환 필요성을 대조한다. |
+| AI 단계별·전체 처리 기한, 상태 조회 간격, 응답 음성 형식·임시 음성 TTL·기산점, 텍스트 저장·표시 범위 | BE 조재진과 AI 측이 API 명세를 대조한다. AI TTS 담당자는 미지정이다. FE 고영준은 결과를 녹음·재생 및 화면 처리에 반영할 항목으로 정리한다. |
+
+BE·AI 자료 필요일은 미확정이다. FE의 다음 확인일은 **2026-11-30 KST**이며, SCRUM-138 착수가 더 빠르면 그 전에 확인한다. [BE 업로드](https://dodamdodam.atlassian.net/browse/SCRUM-87) · [BE 임시 음성](https://dodamdodam.atlassian.net/browse/SCRUM-105) · [AI STT](https://dodamdodam.atlassian.net/browse/SCRUM-120) · [AI TTS](https://dodamdodam.atlassian.net/browse/SCRUM-18) · [FE 녹음·전송](https://dodamdodam.atlassian.net/browse/SCRUM-138)
 
 ### 7. 아이 홈 — SCRUM-132
 
-[SCRUM-132](https://dodamdodam.atlassian.net/browse/SCRUM-132)는 인증을 확인한 뒤 같은 아이 ID로 홈을 조회한다. 홈은 서버의 애칭·인사·함께한 날·이용시간을 표시한다. 대화 시작·이어하기·종료 처리 중·시간외 상태와 자정·오전 8시 재조회는 [홈 조회 명세 §7.2](https://github.com/DodamDodam-Capstone/backend/blob/38cae80339b90500ef2b6673d6fa8e119f8533e1/docs/p0/api/06-conversations.md#section-7-2)에 맞춘다.
+[SCRUM-132](https://dodamdodam.atlassian.net/browse/SCRUM-132)는 인증을 확인한 뒤 같은 아이 ID로 홈을 조회한다. 당시 홈은 서버의 애칭·인사·함께한 날·이용시간을 표시했다. 대화 시작·이어하기·종료 처리 중·시간외 상태와 자정·오전 8시 재조회는 [홈 조회 명세 §7.2](https://github.com/DodamDodam-Capstone/backend/blob/38cae80339b90500ef2b6673d6fa8e119f8533e1/docs/p0/api/06-conversations.md#section-7-2)에 맞춘다.
 
 | 확인 항목 | 증거 |
 | --- | --- |
@@ -1604,7 +1625,64 @@ iPad의 로컬 시연에서는 기존 임시 보호자 계정으로 로그인하
 
 로그인·가입 표시와 시간 경계·포커스를 보완한 뒤 lint, typecheck, Jest 54개 스위트·1,099개 테스트, 환경 설정 14개 조합과 양 플랫폼 단일 워커 Hermes export를 다시 통과했다.
 
-[SCRUM-131](https://dodamdodam.atlassian.net/browse/SCRUM-131)에서 아이 등록을 구현하면 등록 성공 뒤 공통 `refreshEntry`로 현재 계정을 다시 확인한다. 테스트는 가입 후 아이 없음 → 아이 등록 성공 → `/auth/me`에 등록한 아이 ID 반영 → 같은 아이의 홈 조회 순서로 이어간다. 그때 기기 시연용 계정의 사전 등록 데이터도 신규 등록 흐름에 맞춘다. 실제 서버의 가입부터 아이 홈까지는 [SCRUM-133](https://dodamdodam.atlassian.net/browse/SCRUM-133)에서 검증한다.
+[SCRUM-131](https://dodamdodam.atlassian.net/browse/SCRUM-131)의 신규 등록 확인은 아래 절에서 이어간다. 기존 아이 시연 데이터와 신규 등록용 가상 계정은 각각의 경로를 검증하는 데 사용한다.
+
+#### SCRUM-193 아이 홈 배경, 인사·Idle 반복과 앱 아이콘
+
+가상 아이 계정으로 일반 앱의 홈에 진입해 SCRUM-134의 에셋과 SCRUM-135의 공통 플레이어를 함께 검증한다. [SCRUM-193](https://dodamdodam.atlassian.net/browse/SCRUM-193) · [모션과 정적 대체 규칙](CHARACTER_MOTION_ASSETS.md)
+
+| 확인 항목 | 검증 방법 |
+| --- | --- |
+| 앱 아이콘 | Expo로 iOS와 Android의 네이티브 아이콘 리소스를 생성한다. iPad 홈 화면과 Pixel Tablet 앱 목록에 손을 흔드는 도담이가 표시되고, 기기 마스크 안에 얼굴과 손이 보이는지 확인한다. Android 일반·원형 런처 리소스가 모두 새 단색 아이콘을 참조하는지 확인한다. |
+| 배경 교체 | 일반 앱의 아이 홈에서 1586×992 공부방 PNG를 표시한다. 두 가로 태블릿에서 도담이의 발이 러그 위에 있고 말풍선과 메뉴가 읽히며 터치가 가능한지 확인한다. |
+| 말풍선 | 흰색 말풍선에 애칭 없이 `안녕 오늘은 무슨  이야기를 해볼까?`를 표시하는지 확인한다. |
+| 메뉴의 누름 효과 | 준비 중 메뉴를 누르는 동안 그림과 글자 버튼의 노란 발광 테두리가 함께 표시된다. Pixel Tablet에서 세 메뉴의 누름과 손을 뗀 뒤 안내 화면 진입을 확인했다. |
+| 도담이의 누름 효과 | 도담이를 누르는 동안 러그 위의 발밑 후광과 대화 버튼 강조가 함께 표시된다. Pixel Tablet에서 누름과 대화 진입 후 복귀를 확인했다. 컴포넌트 테스트에서 누르기 전후의 WebP 플레이어가 같은 인스턴스인지 검증한다. |
+| 오늘의 출석 표시 | 홈 응답의 한국 날짜에 맞는 요일 한 칸에 [Figma 새싹](https://www.figma.com/design/4Io68b0WC6AKwKKC8JqHls?node-id=835-12684)을 표시한다. 나머지 칸에는 Figma의 빈 원을 표시한다. 일요일에서 월요일로 넘어가는 테스트와 양쪽 내보내기에 세 원본 에셋이 포함되는지를 확인했다. 가로 iPad에는 일요일, Pixel Tablet에는 기기 날짜와 다른 월요일 가상 응답을 주고 해당 칸에만 새싹이 표시되는 것을 확인했다. |
+| 재생과 복귀 | 인사 → Idle 두 번이 15,126ms마다 반복되는 장면을 확인한다. 홈 재확인 중에는 같은 재생을 유지하고 대화 접근을 잠근다. 출석 안내를 열면 정적 도담이를 표시하고, 닫거나 홈에 재진입하면 인사부터 재생한다. |
+| 정적 대체와 조작 | 동작 줄이기와 에셋 로딩 실패를 각각 검증한다. 정적 캐릭터의 발이 같은 위치에 놓이고, 캐릭터와 ‘대화하기’·‘이어하기’ 버튼에 기존 이용 가능 조건이 적용되는지 확인한다. 버튼을 누르는 동안 움직이는 손 뒤에 고정 윤곽이 남는지도 살핀다. |
+| 시험 환경과 증빙 | 홈 컴포넌트 테스트에서 상태 전환과 터치 동작을 검증한다. 가로 iPad 실기기를 먼저 확인한 뒤 호스트 GPU의 가로 Android 태블릿 에뮬레이터에서 같은 홈을 연다. 화면 녹화나 시간별 캡처로 머리·손끝·발과 말풍선 배치, 반복과 화면 복귀를 확인한다. |
+
+첫 공부방 PNG를 적용한 가로 iPad Air 11형(M3)과 Pixel Tablet(API 36, 호스트 GPU Metal)의 실제 홈에서 도담이의 두 발이 러그 위에 있고 메뉴와 말풍선이 읽히는 것을 확인했다. Pixel Tablet에서는 준비 중 메뉴 세 곳, 캐릭터 탭으로 대화 진입, 홈 복귀 후 이어하기 버튼을 검증했다. 첫 배경 교체 후 lint, typecheck, Jest 1,205개, 환경 주입 검사와 양 플랫폼 Expo export가 통과했다.
+
+최종 제공 파일 `background.png`를 `assets/images/home/room.png`로 교체한 뒤 같은 두 기기의 가로 홈에서 러그 위의 발 위치와 말풍선·메뉴 배치를 다시 확인했다. Pixel Tablet에서 캐릭터 탭으로 대화 화면을 열고 홈으로 돌아와 이어하기 표시를 확인했다. iOS·Android Expo export에 원본과 바이트가 같은 PNG가 포함됐다.
+
+상단 카드는 로그아웃·보호자 모드 버튼과 같은 줄에 배치하고, 위쪽 간격은 전체 화면의 상태 표시줄을 기준으로 맞췄다. 가로 iPad와 Pixel Tablet에서 상단 배치를 확인했고, Pixel Tablet의 mock 홈에서 출석 안내 열기·닫기, 보호자 모드 열기·홈 복귀, 로그아웃 후 보호자 로그인 진입을 확인했다. 배치 회귀 테스트와 전체 Jest 1,206개, lint, 타입 검사, 환경 주입, iOS·Android Expo export가 통과했다.
+
+Node 24.20.0과 npm 11.19.0에서 프로젝트 설정 검사, 워크플로 테스트 26개, Expo 온라인 의존성 검사, lint, typecheck, Jest 64개 스위트·1,205개 테스트, 환경 주입 14개 및 양 플랫폼 Expo export가 통과했다. 최종 Astra 리뷰에서 추가 지적 사항이 없었다.
+
+2026-11-29 KST에 등록된 가상 아이와 KST 정오의 mock 응답을 사용하는 일반 앱에서 기기를 순서대로 검증했다. 가로 iPad Air 11형(M3)은 Xcode의 원격 화면 녹화를 지원하지 않아 시간별 캡처를 남겼다. 36초 구간에서 인사가 세 번 나타났고, 그 사이에 호흡과 눈 깜빡임이 보였다. 실기기에서 캐릭터를 눌러 대화 화면이 열리는 것도 확인했다. Pixel Tablet(Android API 36, 호스트 GPU Metal)의 36초 영상에서 반복을 확인했다. 캐릭터 탭으로 대화에 들어간 뒤 홈으로 돌아오니 인사가 다시 재생됐고, 이어하기 버튼으로 다시 진입했다. 손을 흔드는 중 누름을 유지했을 때 버튼이 강조됐고 손 뒤에 고정 윤곽이 보이지 않았다. Android 동작 줄이기에서는 정적 캐릭터를 확인한 뒤 원래 설정을 복원했다.
+
+### 8. 아이 프로필 등록 — SCRUM-131
+
+가상 미등록 계정으로 일반 앱 진입 → 프로필 입력 → 등록 확인 → 등록 → 홈을 검증한다. 가로 화면의 왼쪽에는 프로필 입력과 등록 확인 두 단계를 표시하고 현재 단계를 강조한다. 생년월일 칸을 탭하면 년·월·일을 각각 스크롤할 수 있는 선택창이 열린다. 선택창의 확인에서만 날짜를 반영하며, 취소하면 기존 날짜를 유지한다. 성별 옵션을 열고 닫거나 관심사 태그 줄이 늘어나도 가로 화면에서 캐릭터 미리보기의 상단 위치를 유지한다. 관심사 안내는 입력란 안에 표시하고 포커스가 들어오면 숨긴다. 키보드의 완료로 직접 입력한 태그를 추가한다. 출처는 [아이 프로필](https://www.figma.com/design/4Io68b0WC6AKwKKC8JqHls?node-id=835-3282)과 [등록 확인](https://www.figma.com/design/4Io68b0WC6AKwKKC8JqHls?node-id=835-3661)이다.
+
+| 검증 항목 | 확인하는 동작 |
+| --- | --- |
+| 입력과 확인 | 이름·애칭 Unicode 코드포인트 길이, KST 날짜·윤일·휠의 월과 말일 경계, 성별·캐릭터 독립 선택, 관심사 개수·길이·중복·순서, 취소와 확인 화면 왕복을 확인한다. 목 목록의 초기 선택은 여자 도담이다. 등록 확인에는 선택한 도담이의 얼굴과 어깨를 공통 연두색 배경에 표시한다. 관심사가 있으면 안내가 ‘직접 작성할 수도 있어요’로 바뀐다. 등록 확인에서 입력 화면으로 돌아오면 입력값을 유지한다. 입력 화면에서 보호자 로그인으로 나갔다가 재진입하면 입력값을 초기화한다. 확인 화면에서 등록을 누르기 전 등록 전송은 0회다. |
+| 등록과 홈 | 인증 쿠키 전달 설정과 CSRF 헤더를 사용한다. 제출 연타에도 POST 1회이며, 201의 `ChildView`·`Location`을 검증한 뒤 공통 `refreshEntry`로 같은 계정·아이 ID를 확인한다. 동일 ID로 조회한 기존 홈에 입력한 가상 애칭을 표시한다. |
+| 오류와 앱 복귀 | 미지원 캐릭터는 입력을 보존하고 재선택을 안내한다. 409 및 응답 유실은 `GET /children`으로 확인하며, 상태 재확인은 읽기 요청만 수행한다. 계정·아이 ID 불일치에는 등록 성공을 표시하지 않으며, 이전 방문 응답은 새 세션에 반영하지 않는다. |
+
+P0 목 목록에서 등록할 수 있는 캐릭터는 여자 도담이 한 종이다. 남자 도담이 탭은 카드 중앙의 준비 중 안내와 미리보기를 열며, `여자 도담이로 계속`을 누르면 확인 화면과 등록 요청에 여자 도담이가 사용된다. 미리보기 전용 ID는 등록 검증에서 거절한다.
+
+입력과 등록 확인 사이에서는 220ms 동안 본문에만 짧은 좌우 이동과 페이드를 적용한다. 캐릭터 미리보기는 150ms 동안 이미지와 안내가 교차로 나타난다. 연속 탭으로 반대 방향 전환이 가능하며, 확인 화면이 나타나는 동안 같은 자리를 다시 눌러도 등록을 제출하지 않는다. 기기의 동작 줄이기가 켜져 있으면 두 전환을 즉시 표시한다.
+
+iPad에서 키보드가 열릴 때 본문 스크롤만 키보드 높이를 반영한다. 하단 버튼은 화면 아래에 고정되어 도킹된 키보드에 가려진다. 키보드를 닫으면 같은 위치에서 다시 보인다.
+
+보호자 화면과 아이 프로필 사이에는 180ms 방향 이동을 적용한다. 생년월일 선택창은 160ms 페이드로 열리고, 성별 메뉴는 150ms 동안 펼쳐지면서 화살표가 함께 회전한다.
+
+등록 직후에는 `/auth/me` 재확인과 등록한 아이의 홈 조회가 끝나면 처음 준비된 홈에만 180ms 페이드를 적용한다. 기기의 동작 줄이기가 켜져 있으면 각 화면을 즉시 표시한다. 선택·닫기·포커스와 백그라운드에서의 개인정보 가림은 애니메이션 완료를 기다리지 않는다.
+
+BE `development` `eee7806f`의 [캐릭터 허용 목록](https://github.com/DodamDodam-Capstone/backend/blob/eee7806f2ffb18aa626546b36b0ff8bbbbd68a0d/src/main/java/com/dodamdodam/backend/child/application/ChildService.java#L19-L48)은 비어 있다. 실제 ID·표시 이름·기본값·폐기 ID 처리는 [등록 명세의 J-04](https://github.com/DodamDodam-Capstone/backend/blob/eee7806f2ffb18aa626546b36b0ff8bbbbd68a0d/docs/p0/api/03-children.md#section-6-10)에서 확인한다. `src/childRegistration/childRegistrationData.ts`의 `TEST_CHILD_CHARACTERS`는 mock 전용이며, `App.tsx`의 목록 선택과 등록 화면의 캐릭터 에셋 연결이 교체 위치다. 테스트 목록을 공식 목록으로 교체한 뒤 [SCRUM-133](https://dodamdodam.atlassian.net/browse/SCRUM-133)에서 실제 서버의 가입부터 아이 홈까지 검증한다.
+
+회귀 테스트로 등록과 복구의 계정·세션 대조, 새 활성 세대의 503·429 재조회, 휠 정지 전 확정 방지, 선택창의 개인정보 보호, 빠른 홈 응답의 첫 페이드와 재조회 시 재생 방지를 검증한다.
+
+2026-11-26 [SCRUM-192의 Expo 57.0.34 패치](https://github.com/DodamDodam-Capstone/frontend/pull/57)가 반영된 `development`에서 깨끗한 `npm ci`와 온라인 Expo 의존성 검사를 통과했다. 전체 Jest 60개 스위트·1,172개 테스트, CI 스크립트 테스트 26개, 프로젝트 설정 검사, lint, typecheck, 공개 환경 설정 14개 조합과 iOS·Android Expo export도 통과했다.
+
+| 기기 | 실행 결과 |
+| --- | --- |
+| 가로 iPad Air 11형(M3), iPadOS 27.2.1, USB | 11월 25일 무음 상태에서 생년월일 필드를 열고 세 휠을 움직여 날짜가 입력란에 반영되는 모습을 확인했다. 11월 26일 초기 폼과 성별 메뉴가 펼쳐진 화면을 확인했다. 등록 후 홈까지의 실기기 동작은 미확인이다. |
+| 가로 Android Pixel Tablet 에뮬레이터, API 36, host GPU | 11월 25일 iPad 시험 앱과 Metro를 종료한 뒤 확인했다. 휠 스와이프, 취소·확정, 키보드 입력, 관심사 추가, 뒤로 가기 후 입력 유지, 가상 애칭을 표시하는 홈까지 검증했다. 성별 메뉴 전후의 캐릭터 선택 버튼 좌표와 미리보기 영역 픽셀이 일치했다. |
 
 ## SCRUM-179: Dependabot Jira 검사 회귀 — 2026-10-26
 

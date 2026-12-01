@@ -1,9 +1,12 @@
 import { expect, jest, test } from '@jest/globals';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { AccessibilityInfo, BackHandler, StyleSheet } from 'react-native';
+import { AccessibilityInfo, BackHandler, Platform, StatusBar, StyleSheet } from 'react-native';
 
 import type { HomeData } from './homeData';
+import { createHomeFixture } from './homeFixture';
 import { HomeScreen } from './HomeScreen';
+
+jest.mock('expo-image', () => ({ Image: 'ExpoImage' }));
 
 const data: HomeData = {
   child: {
@@ -31,16 +34,54 @@ const data: HomeData = {
 
 function homeProps() {
   return {
-    data, logoutDisabled: false, onTalk: jest.fn(), onGuardian: jest.fn(),
+    data, logoutDisabled: false, reduceMotion: true, onTalk: jest.fn(), onGuardian: jest.fn(),
     onLogout: jest.fn(), onRefresh: jest.fn(),
   };
 }
 
-test('서버 날짜·함께한 날·애칭 인사를 표시하고 출석 안내에서 배경 동작을 막는다', async () => {
+test('한국 날짜가 일요일에서 월요일로 바뀌면 오늘 요일에만 출석 새싹을 표시한다', async () => {
+  const props = homeProps();
+  const sunday = createHomeFixture({ serverTime: '2026-11-29T00:30:00+09:00' });
+  await render(<HomeScreen {...props} data={sunday} talkState="outside" />);
+  expect(screen.getByLabelText('오늘 일요일 출석')).toContainElement(screen.getByTestId('home-attendance-sprout'));
+
+  const monday = createHomeFixture({ serverTime: '2026-11-30T00:30:00+09:00' });
+  await screen.rerender(<HomeScreen {...props} data={monday} talkState="outside" />);
+  expect(screen.queryByLabelText('오늘 일요일 출석')).not.toBeOnTheScreen();
+  expect(screen.getByLabelText('오늘 월요일 출석')).toContainElement(screen.getByTestId('home-attendance-sprout'));
+  expect(screen.queryByText('✓')).not.toBeOnTheScreen();
+});
+
+test('상단 카드는 상태 표시줄 기준으로 배치하고 두 버튼은 같은 높이와 좌우 여백을 사용한다', async () => {
   const props = homeProps();
   await render(<HomeScreen {...props} talkState="start" />);
 
-  expect(screen.getByText('별이, 오늘도 반가워!')).toBeVisible();
+  const topControls = screen.getByTestId('home-top-controls');
+  const statusHeight = Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 24;
+  expect(topControls.parent).toHaveStyle({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 });
+  expect(topControls).toHaveStyle({ top: statusHeight + 20, position: 'absolute' });
+  expect(topControls).toContainElement(screen.getByText('함께한 시간'));
+  const logout = screen.getByRole('button', { name: '로그아웃' });
+  const guardian = screen.getByRole('button', { name: '보호자 모드' });
+  expect(topControls).toContainElement(logout);
+  expect(topControls).toContainElement(guardian);
+  const logoutStyle = StyleSheet.flatten(logout.props.style);
+  expect(guardian).toHaveStyle({ minHeight: logoutStyle.minHeight, paddingHorizontal: logoutStyle.paddingHorizontal });
+  expect(StyleSheet.flatten(guardian.props.style).minWidth).toBeUndefined();
+
+  await fireEvent.press(guardian);
+  await fireEvent.press(logout);
+  expect(props.onGuardian).toHaveBeenCalledTimes(1);
+  expect(props.onLogout).toHaveBeenCalledTimes(1);
+});
+
+test('서버 날짜와 함께한 날, 애칭 없는 홈 인사말을 표시하고 출석 안내에서 배경 동작을 막는다', async () => {
+  const props = homeProps();
+  await render(<HomeScreen {...props} talkState="start" />);
+
+  expect(screen.getByText('안녕 오늘은 무슨  이야기를 해볼까?', { normalizer: text => text })).toBeVisible();
+  expect(screen.queryByText(data.child.nickname, { exact: false })).not.toBeOnTheScreen();
+  expect(screen.getByTestId('home-speech-bubble')).toHaveStyle({ tintColor: '#FFFFFF' });
   expect(screen.getByText('1일째')).toBeVisible();
   expect(screen.getByText('8월 5일 수요일')).toBeVisible();
   expect(screen.getByText('이용시간 08:00–24:00')).toBeVisible();
@@ -164,39 +205,91 @@ test.each<[string, 'button' | 'system']>([
 });
 
 test.each([
-  ['도담이 캐릭터로 대화하기', 'character-press-outline.png'],
-  ['대화하기', 'character-press-outline.png'],
+  ['도담이 캐릭터로 대화하기', null],
+  ['대화하기', null],
+  ['도담이 캐릭터로 이어하기', null],
+  ['이어하기', null],
   ['도담이 꾸미기 · 준비 중', 'dress-up-outline.png'],
   ['추억 다시보기 · 준비 중', 'memories-outline.png'],
   ['같이 놀기 · 준비 중', 'play-outline.png'],
-])('%s 터치 중에 그림과 글자 테두리를 함께 표시하고 취소하면 없앤다', async (label, outline) => {
+])('%s 터치 중에 알맞은 강조를 표시하고 취소하면 없앤다', async (label, outline) => {
   jest.useFakeTimers();
   try {
     const props = homeProps();
-    await render(<HomeScreen {...props} talkState="start" />);
+    const talkState = label.endsWith('이어하기') ? 'resume' : 'start';
+    await render(<HomeScreen {...props} reduceMotion={false} talkState={talkState} />);
     const artwork = screen.getByRole('button', { name: label });
-    const tintedImages = () => screen.container.queryAll(
-      element => Boolean(StyleSheet.flatten(element.props.style)?.tintColor),
+    const hidden = { includeHiddenElements: true };
+    const motion = screen.getByTestId('character-motion-home', hidden);
+    const highlightedArtwork = () => screen.container.queryAll(
+      element => StyleSheet.flatten(element.props.style)?.tintColor === '#FFE7A0',
     );
     const highlightedCaptions = () => screen.container.queryAll(
-      element => StyleSheet.flatten(element.props.style)?.borderColor === '#D99639',
+      element => StyleSheet.flatten(element.props.style)?.borderColor === '#FFE7A0',
     );
-    expect(tintedImages()).toHaveLength(0);
+    expect(highlightedArtwork()).toHaveLength(0);
     expect(highlightedCaptions()).toHaveLength(0);
+    expect(screen.queryByTestId('home-character-press-glow', hidden)).not.toBeOnTheScreen();
 
     const touch = { persist: jest.fn(), nativeEvent: { touches: [], pageX: 0, pageY: 0 }, currentTarget: { measure: jest.fn() } };
     await fireEvent(artwork, 'responderGrant', touch);
-    const [edge] = tintedImages();
-    expect(tintedImages()).toHaveLength(1);
-    expect(edge.props.source.testUri.split('/').at(-1)).toBe(outline);
-    expect(highlightedCaptions()).toHaveLength(1);
+    expect(highlightedArtwork().map(edge => edge.props.source.testUri.split('/').at(-1))).toEqual(outline ? [outline] : []);
+    const captions = highlightedCaptions();
+    expect(captions).toHaveLength(1);
+    expect(StyleSheet.flatten(captions[0].props.style).boxShadow).toContain('0px 0px 12px');
+    const glow = screen.queryByTestId('home-character-press-glow', hidden);
+    if (outline) expect(glow).not.toBeOnTheScreen();
+    else expect(StyleSheet.flatten(glow?.props.style)?.experimental_backgroundImage).toContain('radial-gradient');
+    expect(screen.getByTestId('character-motion-home', hidden)).toBe(motion);
 
     await fireEvent(artwork, 'responderTerminate', touch);
     await act(() => { jest.advanceTimersByTime(150); });
-    expect(tintedImages()).toHaveLength(0);
+    expect(highlightedArtwork()).toHaveLength(0);
     expect(highlightedCaptions()).toHaveLength(0);
+    expect(screen.queryByTestId('home-character-press-glow', hidden)).not.toBeOnTheScreen();
     expect(props.onTalk).not.toHaveBeenCalled();
   } finally {
     jest.useRealTimers();
   }
+});
+
+test('홈에서만 모션을 재생하고 다른 화면을 다녀오면 새로 시작한다', async () => {
+  const props = { ...homeProps(), reduceMotion: false, talkState: 'start' as const };
+  await render(<HomeScreen {...props} />);
+  const motion = screen.getByTestId('character-motion-home', { includeHiddenElements: true });
+  expect(motion).toHaveProp('autoplay', true);
+  expect(screen.queryByRole('image', { name: '도담이' })).not.toBeOnTheScreen();
+
+  await fireEvent.press(screen.getByRole('button', { name: '같이 놀기 · 준비 중' }));
+  expect(screen.queryByTestId('character-motion-home', { includeHiddenElements: true })).not.toBeOnTheScreen();
+  await fireEvent.press(screen.getByRole('button', { name: '홈으로 돌아가기' }));
+  expect(screen.getByTestId('character-motion-home', { includeHiddenElements: true })).not.toBe(motion);
+});
+
+test('출석 안내를 열면 재생을 멈추고 닫으면 처음부터 재생한다', async () => {
+  await render(<HomeScreen {...homeProps()} reduceMotion={false} talkState="start" />);
+  const hidden = { includeHiddenElements: true };
+  const motion = screen.getByTestId('character-motion-home', hidden);
+
+  await fireEvent.press(screen.getByRole('button', { name: '출석 · 준비 중' }));
+  expect(screen.queryByTestId('character-motion-home', hidden)).not.toBeOnTheScreen();
+  expect(screen.getByTestId('character-motion-home-static', hidden)).toBeOnTheScreen();
+
+  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  expect(screen.getByTestId('character-motion-home', hidden)).not.toBe(motion);
+});
+
+test('동작 줄이기와 에셋 로드 오류에서 정적인 도담이와 대화 버튼을 표시한다', async () => {
+  const props = homeProps();
+  await render(<HomeScreen {...props} talkState="start" />);
+  const hidden = { includeHiddenElements: true };
+  expect(screen.getByTestId('character-motion-home-static', hidden)).toBeOnTheScreen();
+  expect(screen.queryByTestId('character-motion-home', hidden)).not.toBeOnTheScreen();
+
+  await screen.rerender(<HomeScreen {...props} reduceMotion={false} talkState="start" />);
+  await fireEvent(screen.getByTestId('character-motion-home', hidden), 'error');
+  expect(screen.getByTestId('character-motion-home-static', hidden)).toBeOnTheScreen();
+  expect(screen.queryByTestId('character-motion-home', hidden)).not.toBeOnTheScreen();
+  await fireEvent.press(screen.getByRole('button', { name: '도담이 캐릭터로 대화하기' }));
+  expect(props.onTalk).toHaveBeenCalledTimes(1);
 });
