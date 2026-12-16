@@ -7,7 +7,7 @@ const childId = '33333333-3333-4333-8333-333333333333';
 const requestId = '22222222-2222-4222-8222-222222222222';
 const location = `/api/v1/children/${childId}`;
 const input = {
-  name: '가상', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE', interests: ['그림'], characterId: 'test-character',
+  name: '가상', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE', interests: ['그림'], characterId: 'dodam-girl',
 } as const;
 const draft = { ...input, interests: [...input.interests] };
 const child = { ...draft, childId, createdAt: '2026-11-04T10:00:00+09:00' };
@@ -39,6 +39,15 @@ function withPost(response: Response) {
 }
 
 afterEach(() => { jest.restoreAllMocks(); });
+
+it.each(['dodam-boy', 'test-dodam-girl', 'test-dodam-boy', 'unknown', ''])(
+  'rejects unsupported character %j before any network request', async characterId => {
+    const { client, controls, send } = withPost(json({ data: child }, 201, { Location: location }));
+    expect(await requestChildRegistration(client, { ...draft, characterId }, controls))
+      .toMatchObject({ kind: 'rejected', errors: { characterId: expect.any(String) } });
+    expect(send).not.toHaveBeenCalled();
+  },
+);
 
 it('sends a single credentialed POST and confirms the validated response identity', async () => {
   const { client, controls, send } = withPost(json({ data: child }, 201, { Location: location }));

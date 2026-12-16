@@ -14,7 +14,7 @@ import { colors, typography } from '../theme/tokens';
 import { BirthDatePicker, pickerStartDate } from './BirthDatePicker';
 import { ChildCharacterChoice, childCharacterImages } from './ChildCharacterChoice';
 import {
-  addChildInterest, TEST_CHILD_CHARACTERS, UPCOMING_TEST_CHILD_CHARACTER,
+  addChildInterest, CHILD_CHARACTERS, UPCOMING_CHILD_CHARACTER,
   type ChildCharacter, type ChildDraft, type ChildFieldErrors,
 } from './childRegistrationData';
 
@@ -48,7 +48,7 @@ const transitionEasing = Easing.out(Easing.cubic);
 
 export function ChildRegistrationForm({
   draft, errors, confirmation, busy, feedback, retryWaiting, checkOnly, charactersAvailable,
-  characters = TEST_CHILD_CHARACTERS, onChange, onNext, onBack, onSubmit,
+  characters: suppliedCharacters = CHILD_CHARACTERS, onChange, onNext, onBack, onSubmit,
 }: ChildRegistrationFormProps) {
   const { width, height, fontScale } = useWindowDimensions();
   const [genderOpen, setGenderOpen] = useState(false);
@@ -70,11 +70,11 @@ export function ChildRegistrationForm({
   const pickerTrigger = useRef<View>(null);
   const birthDateText = draft.birthDate.replaceAll('-', '.');
   const selectedGender = genders.find(gender => gender.id === draft.gender);
+  const characters = suppliedCharacters.filter(character => character.id !== UPCOMING_CHILD_CHARACTER.id);
   const selectedCharacter = characters.find(character => character.id === draft.characterId);
   const portrait = selectedCharacter && childCharacterImages.get(selectedCharacter.id);
-  const upcoming = characters.some(character => character.id === TEST_CHILD_CHARACTERS[0].id)
-    && !characters.some(character => character.id === UPCOMING_TEST_CHILD_CHARACTER.id)
-    ? UPCOMING_TEST_CHILD_CHARACTER : undefined;
+  const upcoming = characters.some(character => character.id === CHILD_CHARACTERS[0].id)
+    ? UPCOMING_CHILD_CHARACTER : undefined;
   const previewingUpcoming = showUpcoming && upcoming !== undefined;
   const missingRequired = !draft.name.trim() || !draft.nickname.trim() || !draft.birthDate || !draft.gender || !selectedCharacter;
   const pendingInterest = pendingTag.trim().length > 0;

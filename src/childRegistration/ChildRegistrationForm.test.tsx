@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react-n
 import { AccessibilityInfo, Animated, BackHandler, Dimensions, KeyboardAvoidingView, Platform, StyleSheet } from 'react-native';
 
 import { ChildRegistrationForm } from './ChildRegistrationForm';
-import type { ChildDraft } from './childRegistrationData';
+import { CHILD_CHARACTERS, UPCOMING_CHILD_CHARACTER, type ChildDraft } from './childRegistrationData';
 
 beforeEach(() => {
   jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(true);
@@ -13,7 +13,7 @@ afterEach(() => { jest.restoreAllMocks(); });
 
 const draft = {
   name: '가상이', nickname: '새싹', birthDate: '2024-02-29', gender: 'FEMALE' as const,
-  interests: ['그림'], characterId: 'test-dodam-girl',
+  interests: ['그림'], characterId: 'dodam-girl',
 };
 
 function props() {
@@ -112,14 +112,35 @@ test('동작 줄이기가 켜져 있으면 확인 화면을 즉시 사용할 수
   }
 });
 
-test.each([
-  { characterId: 'test-dodam-girl', gender: 'MALE', fileName: 'preview-girl.png' },
-  { characterId: 'test-dodam-boy', gender: 'FEMALE', fileName: 'preview-boy.png' },
-] as const)('등록 확인 이미지는 아이 성별과 별개로 $characterId 캐릭터를 표시한다', async ({ characterId, gender, fileName }) => {
-  await render(<ChildRegistrationForm {...props()} confirmation draft={{ ...draft, characterId, gender }}
-    characters={[{ id: characterId, label: '도담이' }]} />);
+test('남자 도담이가 목록에 섞여도 연속 탭은 잠긴 미리보기만 열고 등록값을 바꾸지 않는다', async () => {
+  const settings = props();
+  await render(<ChildRegistrationForm {...settings} characters={[...CHILD_CHARACTERS, UPCOMING_CHILD_CHARACTER]} />);
+  const preview = screen.getByRole('button', { name: '남자 도담이' });
+  await fireEvent.press(preview);
+  await fireEvent.press(preview);
+
+  expect(screen.getByRole('button', { name: '남자 도담이', expanded: true })).not.toBeSelected();
+  expect(screen.getByRole('button', { name: '여자 도담이' })).toBeSelected();
+  expect(screen.getByTestId('child-upcoming-lock')).toBeVisible();
+  expect(settings.onChange).not.toHaveBeenCalled();
+  expect(settings.onNext).not.toHaveBeenCalled();
+  expect(settings.onSubmit).not.toHaveBeenCalled();
+});
+
+test.each(['MALE', 'FEMALE'] as const)('아이 성별이 %s여도 남자 도담이 미리보기 후 여자 도담이로 등록을 확인한다', async gender => {
+  const settings = { ...props(), draft: { ...draft, gender } };
+  await render(<ChildRegistrationForm {...settings} />);
+  await fireEvent.press(screen.getByRole('button', { name: '남자 도담이' }));
+  expect(screen.getByText('준비 중이에요')).toBeVisible();
+  await fireEvent.press(screen.getByRole('button', { name: '여자 도담이로 계속' }));
+  expect(settings.onNext).toHaveBeenCalledTimes(1);
+  expect(settings.onChange).not.toHaveBeenCalled();
+
+  await screen.rerender(<ChildRegistrationForm {...settings} confirmation />);
+  expect(settings.onSubmit).not.toHaveBeenCalled();
+  expect(screen.getByText('아이 이름 가상이 · 여자 도담이')).toBeVisible();
   const portrait = screen.getByTestId('child-confirmation-portrait');
-  expect(portrait).toHaveProp('source', expect.objectContaining({ testUri: expect.stringContaining(fileName) }));
+  expect(portrait).toHaveProp('source', expect.objectContaining({ testUri: expect.stringContaining('preview-girl.png') }));
   expect(portrait).toHaveProp('resizeMode', 'contain');
   expect(portrait).toHaveStyle({ width: '192%', height: '192%' });
 });
@@ -230,7 +251,7 @@ test('날짜 선택을 취소하면 입력을 보존하고 다시 열어 확인�
   expect(settings.onChange).toHaveBeenCalledWith({ birthDate: '2024-02-28' });
 });
 
-test('캐릭터 목록 없는 환경에서는 테스트 선택지를 막고 재확인 화면은 등록 버튼 없이 표시된다', async () => {
+test('캐릭터 목록이 없으면 선택지를 숨기고 재확인 화면은 등록 버튼 없이 표시된다', async () => {
   const settings = props();
   await render(<ChildRegistrationForm {...settings} charactersAvailable={false} />);
   expect(screen.queryByRole('button', { name: '여자 도담이' })).not.toBeOnTheScreen();
