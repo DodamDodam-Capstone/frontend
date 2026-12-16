@@ -607,7 +607,7 @@ test.each(['복귀 전', '복귀 후'])('로그인 응답이 %s 도착해도 현
   expect(screen.getByLabelText('로그인 상태 확인 중')).toBeVisible();
   await act(() => { login.resolve(response(200, { data: account })); });
   await changeAppState('active');
-  expect(await screen.findByRole('header', { name: '아이 등록' })).toBeVisible();
+  expect(await screen.findByRole('header', { name: '아이 프로필' })).toBeVisible();
   expect(screen.queryByLabelText('비밀번호')).not.toBeOnTheScreen();
   const posts = fetchCall.mock.calls.filter(([url]) => String(url).endsWith('/auth/login'));
   expect(posts).toHaveLength(1);
@@ -885,7 +885,7 @@ test('복귀 조회가 503이면 이전 아이 등록 화면을 가린 채 재�
   realFetch(response(200, { data: { ...account, childId: null } }), authError(503, 'AUTH_STATE_UNAVAILABLE'));
   await render(<App />);
   await finishSplash();
-  expect(await screen.findByRole('header', { name: '아이 등록' })).toBeVisible();
+  expect(await screen.findByRole('header', { name: '아이 프로필' })).toBeVisible();
 
   await changeAppState('background');
   await changeAppState('active');
@@ -1079,11 +1079,11 @@ test('등록된 아이의 ID로 일반 앱 진입에서 홈을 한 번만 조회
   expect(server.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
     '/api/v1/auth/csrf', '/api/v1/auth/me', homePath,
   ]);
-  expect(screen.queryByRole('header', { name: '아이 등록' })).not.toBeOnTheScreen();
+  expect(screen.queryByRole('header', { name: /^아이 (프로필|등록)$/ })).not.toBeOnTheScreen();
 });
 
 test.each([
-  [response(200, { data: { ...account, childId: null } }), '아이 등록'],
+  [response(200, { data: { ...account, childId: null } }), '아이 프로필'],
   [authError(401, 'AUTHENTICATION_REQUIRED'), '보호자 로그인'],
 ])('%# 홈 진입 대상이 아니면 홈 요청을 보내지 않는다', async (accountResponse, heading) => {
   markers.set(marker, 'true');
@@ -1157,7 +1157,7 @@ test.each([
   await finishSplash();
   expect(await screen.findByRole('header', { name: heading })).toBeVisible();
   if (heading === '홈') expect(await screen.findByRole('alert')).toBeVisible();
-  expect(screen.queryByRole('header', { name: '아이 등록' })).not.toBeOnTheScreen();
+  expect(screen.queryByRole('header', { name: /^아이 (프로필|등록)$/ })).not.toBeOnTheScreen();
 });
 
 test('홈 재확인에서 401 본문을 기다리는 중에는 이전 아이의 홈을 숨긴다', async () => {
@@ -1377,7 +1377,7 @@ test('첫 실행에서 임시 보호자 계정으로 로그인에 성공한 뒤 
   expect(server.calls('/auth/me')).toHaveLength(2);
   expect(server.calls('/home')).toHaveLength(1);
   expect(server.calls('/children')).toHaveLength(0);
-  expect(screen.queryByRole('header', { name: '아이 등록' })).not.toBeOnTheScreen();
+  expect(screen.queryByRole('header', { name: /^아이 (프로필|등록)$/ })).not.toBeOnTheScreen();
 });
 
 const registeredChildId = '44444444-4444-4444-8444-444444444444';
@@ -1401,10 +1401,13 @@ function registrationServer(reply?: (request: ExampleRequest, handle: () => Prom
   return { requests, trace, network };
 }
 
-async function openRegistrationConfirmation(previewUpcoming = false) {
+async function openRegistrationProfile() {
   await render(<App />);
   await finishSplash();
   expect(await screen.findByRole('header', { name: '아이 프로필' })).toBeVisible();
+}
+
+async function fillRegistrationProfile() {
   await fireEvent.changeText(screen.getByLabelText('아이 이름'), '가상');
   await fireEvent.changeText(screen.getByLabelText('아이 애칭'), '새싹');
   const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2020-02-29T03:00:00Z'));
@@ -1416,12 +1419,19 @@ async function openRegistrationConfirmation(previewUpcoming = false) {
   const interestInput = screen.getByLabelText('직접 입력');
   await fireEvent.changeText(interestInput, ' 그림 ');
   await fireEvent(interestInput, 'submitEditing');
-  if (previewUpcoming) {
-    await fireEvent.press(screen.getByRole('button', { name: '남자 도담이' }));
-    expect(screen.getByRole('button', { name: '남자 도담이', expanded: true })).toBeVisible();
-    expect(screen.getByText('준비 중이에요')).toBeVisible();
-    expect(screen.getByTestId('child-upcoming-lock')).toBeVisible();
-  }
+}
+
+async function previewUpcomingCharacter() {
+  await fireEvent.press(screen.getByRole('button', { name: '남자 도담이' }));
+  expect(screen.getByRole('button', { name: '남자 도담이', expanded: true })).toBeVisible();
+  expect(screen.getByText('준비 중이에요')).toBeVisible();
+  expect(screen.getByTestId('child-upcoming-lock')).toBeVisible();
+}
+
+async function openRegistrationConfirmation(previewUpcoming = false) {
+  await openRegistrationProfile();
+  await fillRegistrationProfile();
+  if (previewUpcoming) await previewUpcomingCharacter();
   await fireEvent.press(screen.getByRole('button', { name: previewUpcoming ? '여자 도담이로 계속' : '다음으로' }));
   expect(await screen.findByRole('header', { name: '등록 확인' })).toBeVisible();
 }
@@ -1434,8 +1444,96 @@ const registrationStart = ['GET /auth/csrf', 'GET /auth/me'];
 
 const expectedRegistration = {
   name: '가상', nickname: '새싹', birthDate: '2020-02-29', gender: 'MALE',
-  interests: ['그림'], characterId: 'test-dodam-girl',
+  interests: ['그림'], characterId: 'dodam-girl',
 };
+
+function realRegistrationServer() {
+  markers.set(marker, 'true');
+  const handlers = jest.spyOn(mockApi, 'registerExampleHandlers');
+  const registration = pendingResponse();
+  let childId: string | null = null;
+  const fetchCall = jest.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (init?.credentials !== 'include') throw new Error('Missing credentials');
+    switch (`${init.method} ${path}`) {
+      case 'GET /api/v1/auth/csrf':
+        return response(200, { headerName: 'X-XSRF-TOKEN', parameterName: '_csrf', token: 'registration-fixture' });
+      case 'GET /api/v1/auth/me':
+        return response(200, { data: { ...account, childId } });
+      case 'POST /api/v1/children': {
+        const result = await registration.promise;
+        if (result.status === 201) childId = registeredChildId;
+        return result;
+      }
+      case `GET /api/v1${newHomePath}`:
+        return response(200, { data: createHomeFixture({ ...expectedRegistration, childId: registeredChildId }) });
+      default:
+        throw new Error('Unexpected registration request');
+    }
+  });
+  const trace = () => fetchCall.mock.calls.map(([url, init]) =>
+    `${init?.method} ${new URL(String(url)).pathname.replace(/^\/api\/v1/, '')}`);
+  return { handlers, registration, fetchCall, trace };
+}
+
+test('real 모드에서 남자 도담이를 미리 봐도 최종 등록에만 여자 도담이를 한 번 보내고 같은 아이의 홈을 연다', async () => {
+  const server = realRegistrationServer();
+  await openRegistrationProfile();
+  expect(screen.getByRole('button', { name: '여자 도담이', selected: true })).toBeVisible();
+  expect(screen.getByRole('button', { name: '남자 도담이', expanded: false })).toBeVisible();
+  await fillRegistrationProfile();
+  await previewUpcomingCharacter();
+  expect(screen.getByRole('button', { name: '여자 도담이' })).toBeSelected();
+  expect(server.trace()).toEqual(registrationStart);
+
+  await fireEvent.press(screen.getByRole('button', { name: '여자 도담이로 계속' }));
+  expect(await screen.findByRole('header', { name: '등록 확인' })).toBeVisible();
+  expect(screen.getByText('아이 이름 가상 · 여자 도담이')).toBeVisible();
+  expect(server.trace()).toEqual(registrationStart);
+
+  const register = screen.getByRole('button', { name: '등록하고 시작' });
+  await fireEvent.press(register);
+  await waitFor(() => expect(server.trace()).toEqual([...registrationStart, 'POST /children']));
+  expect(register).toBeDisabled();
+  await fireEvent.press(register);
+  expect(server.trace()).toEqual([...registrationStart, 'POST /children']);
+  const [, init] = server.fetchCall.mock.calls[2];
+  expect(new Headers(init?.headers).get('X-XSRF-TOKEN')).toBe('registration-fixture');
+  expect(JSON.parse(String(init?.body))).toEqual(expectedRegistration);
+
+  await act(() => {
+    server.registration.resolve(response(201, {
+      data: { ...expectedRegistration, childId: registeredChildId, createdAt: '2026-12-01T12:00:00+09:00' },
+    }, { Location: `/api/v1/children/${registeredChildId}` }));
+  });
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
+  expect(server.trace()).toEqual([...registrationStart, 'POST /children', 'GET /auth/me', `GET ${newHomePath}`]);
+  expect(server.handlers).not.toHaveBeenCalled();
+});
+
+test('real 모드에서 캐릭터가 거절되면 입력값을 보존하고 등록을 자동으로 재전송하지 않는다', async () => {
+  const server = realRegistrationServer();
+  await openRegistrationConfirmation();
+  expect(server.trace()).toEqual(registrationStart);
+  await pressRegister();
+  await act(() => {
+    server.registration.resolve(response(400, { error: {
+      code: 'VALIDATION_FAILED', message: 'fixture', requestId: '33333333-3333-4333-8333-333333333333',
+      fields: [{ field: 'characterId', reason: 'unsupported' }],
+    } }));
+  });
+  expect(await screen.findByText('지원되는 캐릭터를 선택해 주세요.')).toBeVisible();
+  expect(screen.getByLabelText('아이 이름')).toHaveDisplayValue('가상');
+  expect(screen.getByLabelText('아이 애칭')).toHaveDisplayValue('새싹');
+  expect(screen.getByRole('button', { name: '생년월일 선택' })).toHaveTextContent('2020.02.29');
+  expect(screen.getByRole('button', { name: '성별' })).toHaveAccessibilityValue({ text: '남자' });
+  expect(screen.getByRole('button', { name: '그림 관심사 제거' })).toBeVisible();
+  expect(screen.getByRole('button', { name: '여자 도담이' })).toBeSelected();
+  expect(screen.queryByRole('header', { name: '홈' })).not.toBeOnTheScreen();
+  expect(server.trace()).toEqual([...registrationStart, 'POST /children']);
+  expect(JSON.parse(String(server.fetchCall.mock.calls[2][1]?.body))).toEqual(expectedRegistration);
+  expect(server.handlers).not.toHaveBeenCalled();
+});
 
 test('새 프로필에서 여자 도담이가 기본으로 선택된다', async () => {
   registrationServer();

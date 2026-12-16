@@ -222,7 +222,8 @@ mock handler를 등록·실행하지 않으며, 수신자가 요청할 때에만
 
 온보딩 완료 표시는 기기 로컬 AsyncStorage에 저장합니다. 마이크 허용 또는 **다음에 할래요**를 누르면 이번 실행의 안내가 끝납니다. 저장에 실패하면 다음 시작 시 안내가 다시 열릴 수 있습니다. 신규 저장 모듈이 포함된 Android·iPad 개발 빌드를 사용합니다.
 
-인증되지 않은 세션은 로그인 화면을 엽니다. 인증된 계정의 `childId`가 null이면 아이 프로필 등록 화면, UUID이면 해당 아이의 홈을 엽니다. 등록 성공 후에는 `refreshEntry`로 현재 계정과 아이를 다시 확인한 뒤 같은 아이의 홈을 조회합니다. 실제 API 모드의 캐릭터 선택은 [캐릭터 목록 확정](docs/FE_TEST_CI_PLAN.md#8-아이-프로필-등록--scrum-131) 후 연결합니다.
+인증되지 않은 세션은 로그인 화면을 엽니다. 인증된 계정의 `childId`가 null이면 아이 프로필 등록 화면, UUID이면 해당 아이의 홈을 엽니다. 등록 성공 후에는 `refreshEntry`로 현재 계정과 아이를 다시 확인한 뒤 같은 아이의 홈을 조회합니다.
+P0에서는 실제 API 모드와 mock 모드 모두 여자 도담이가 기본으로 선택됩니다. 남자 도담이는 ‘준비 중’ 미리보기만 제공합니다. 미리보기를 열거나 등록 확인 화면으로 이동할 때는 등록 요청을 보내지 않습니다. **등록하고 시작**을 누르면 `POST /children` 본문의 `characterId`에 `dodam-girl`만 보냅니다.
 
 [EntryDestination](src/navigation/EntryDestination.tsx)은 경로에 맞는 화면을 열고, [useEntrySession](src/navigation/entrySession.ts)은 공통 client와 경로 갱신 함수를 제공합니다. 보호 요청의 결과는 본문을 소비하기 전에 같은 세션의 `receiveProtectedAuthResult`에 전달합니다. 현재 문맥의 계약상 만료만 로그인으로 이동합니다. 로그인·로그아웃 전환을 마친 후에는 `refreshEntry`로 새 계정 상태를 조회합니다.
 

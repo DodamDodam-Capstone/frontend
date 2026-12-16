@@ -4,7 +4,9 @@ import type { CsrfFailure } from '../api/csrf';
 import { classifyRecovery, readCsrfFailure, type RecoveryDecision } from '../api/recovery';
 import { prepareRequestBody } from '../api/requestBody';
 import { parseApiResponse } from '../api/response';
-import { childFieldMessages, isChildBirthDate, type ChildFieldErrors, type ChildRegistrationInput } from './childRegistrationData';
+import {
+  childFieldMessages, isChildBirthDate, isRegistrableCharacter, type ChildFieldErrors, type ChildRegistrationInput,
+} from './childRegistrationData';
 
 type ChildReadControls = {
   isCurrent: () => boolean;
@@ -85,6 +87,9 @@ export async function requestChildRegistration(
   if (!stillCurrent()) return { kind: 'ignored' };
 
   const { name, nickname, birthDate, gender, interests, characterId } = input;
+  if (!isRegistrableCharacter(characterId)) {
+    return { kind: 'rejected', message: inputMessage, errors: { characterId: childFieldMessages.characterId } };
+  }
   const body = prepareRequestBody({ kind: 'json', value: { name, nickname, birthDate, gender, interests, characterId } });
   if (!body.ok) return { kind: 'rejected', message: inputMessage };
 
