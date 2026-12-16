@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, jest, test } from '@jest/globals';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
-import { AccessibilityInfo, Animated, AppState, type AppStateStatus } from 'react-native';
+import { PermissionStatus } from 'expo';
+import { getRecordingPermissionsAsync, requestRecordingPermissionsAsync } from 'expo-audio';
+import { AccessibilityInfo, Animated, AppState, BackHandler, Linking, PermissionsAndroid, Platform, type AppStateStatus } from 'react-native';
 
 import App from './App';
 import type { ExampleRequest } from './src/api/exampleTransport';
@@ -10,6 +12,11 @@ import { createHomeFixture } from './src/home/homeFixture';
 import type { HomeDestination } from './src/navigation/routes';
 import * as entry from './src/navigation/entryController';
 import { readForegroundGeneration, subscribeToTaskReentry } from './src/navigation/entryPrivacy';
+
+jest.mock('expo-audio', () => ({
+  getRecordingPermissionsAsync: jest.fn(),
+  requestRecordingPermissionsAsync: jest.fn(),
+}));
 
 jest.mock('./src/navigation/entryPrivacy', () => ({
   EntryPrivacySurface: jest.requireActual<typeof import('react-native')>('react-native').View,
@@ -95,7 +102,13 @@ const account = {
   guardianUnlockedUntil: null,
 };
 
+function microphoneStatus(status: PermissionStatus, canAskAgain = true): Awaited<ReturnType<typeof getRecordingPermissionsAsync>> {
+  return { status, granted: status === PermissionStatus.GRANTED, canAskAgain, expires: 'never' };
+}
+
 beforeEach(() => {
+  jest.mocked(getRecordingPermissionsAsync).mockReset().mockResolvedValue(microphoneStatus(PermissionStatus.UNDETERMINED));
+  jest.mocked(requestRecordingPermissionsAsync).mockReset();
   jest.mocked(readForegroundGeneration).mockReset().mockReturnValue(0);
   jest.mocked(subscribeToTaskReentry).mockReset();
   process.env.EXPO_PUBLIC_APP_ENV = 'development';
@@ -272,36 +285,35 @@ function authFlowFetch(gates: {
 }
 
 function signupFixture(createAccount = () => Promise.resolve(response(201, { data: { accountId: account.accountId } }))) {
-  let signedIn = false;
   const challengeId = '12345678-abcd-4abc-8abc-123456789012';
   const futureKst = () => new Date(Date.now() + (9 * 60 + 5) * 60_000).toISOString().replace('Z', '000+09:00');
+  const csrf = jest.fn(async () => response(200, { headerName: 'X-XSRF-TOKEN', parameterName: '_csrf', token: 'signup-test-csrf' }));
+  const session = jest.fn(async () => authError(401, 'AUTHENTICATION_REQUIRED'));
+  const issue = jest.fn(async () => response(200, { data: { challengeId, expiresAt: futureKst() } }));
+  const grant = () => response(200, { data: { verificationToken: challengeId + '.' + 'a'.repeat(43), tokenExpiresAt: futureKst() } });
+  const verify = jest.fn(async () => grant());
   const requests: { path: string; body: unknown }[] = [];
   jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const path = new URL(String(input)).pathname;
-    if (init?.method === 'GET' && path.endsWith('/auth/csrf')) {
-      return response(200, { headerName: 'X-XSRF-TOKEN', parameterName: '_csrf', token: 'signup-test-csrf' });
-    }
-    if (init?.method === 'GET' && path.endsWith('/auth/me')) {
-      return signedIn ? response(200, { data: account }) : authError(401, 'AUTHENTICATION_REQUIRED');
+    if (init?.method === 'GET' && path.endsWith('/auth/csrf')) return csrf();
+    if (init?.method === 'GET' && path.endsWith('/auth/me')) return session();
+    if (init?.method === 'GET' && path === homePath) {
+      return response(200, { data: homeAtNoon });
     }
     if (init?.method !== 'POST' || !new Headers(init.headers).has('X-XSRF-TOKEN') || init.credentials !== 'include') {
       throw new Error('Invalid signup request');
     }
     requests.push({ path, body: JSON.parse(String(init.body)) });
-    if (path === '/api/v1/auth/email-verifications') return response(200, { data: { challengeId, expiresAt: futureKst() } });
-    if (path === '/api/v1/auth/email-verifications/verify') {
-      return response(200, { data: { verificationToken: challengeId + '.' + 'a'.repeat(43), tokenExpiresAt: futureKst() } });
-    }
+    if (path === '/api/v1/auth/email-verifications') return issue();
+    if (path === '/api/v1/auth/email-verifications/verify') return verify();
     if (path === '/api/v1/auth/signup') return createAccount();
     throw new Error('Unexpected signup endpoint');
   });
-  return { requests, challengeId, signIn: () => { signedIn = true; } };
+  return { requests, challengeId, session, csrf, issue, verify, grant };
 }
 
 async function verifySignupEmail() {
-  await openSignupForm();
-  await fireEvent.press(screen.getByRole('button', { name: '인증번호 받기' }));
-  await fireEvent.changeText(await screen.findByLabelText('인증번호 6자리'), '012345');
+  await openCodeEntry();
   await fireEvent.press(screen.getByRole('button', { name: '확인' }));
   await fireEvent.press(await screen.findByRole('button', { name: '비밀번호 설정하기' }));
 }
@@ -316,6 +328,261 @@ async function openSignupForm() {
   await fireEvent.changeText(screen.getByLabelText('이메일'), 'guardian@example.test');
   await fireEvent.press(screen.getByRole('button', { name: '인증하기' }));
 }
+
+async function openCodeEntry(code = '012345') {
+  await openSignupForm();
+  await fireEvent.press(screen.getByRole('button', { name: '인증번호 받기' }));
+  await fireEvent.changeText(await screen.findByLabelText('인증번호 6자리'), code);
+}
+
+test('메일 앱에서 오프라인으로 복귀해도 입력 중인 번호와 원래 만료 시각을 유지한다', async () => {
+  jest.useFakeTimers();
+  const changeAppState = observeAppState();
+  const server = signupFixture();
+  await openCodeEntry('012');
+  await changeAppState('background');
+  expect(screen.queryByLabelText('인증번호 6자리')).not.toBeOnTheScreen();
+  jest.setSystemTime(Date.now() + 73_000);
+  server.session.mockRejectedValueOnce(new TypeError('offline'));
+  jest.mocked(readForegroundGeneration).mockReturnValue(1);
+  await changeAppState('active');
+  expect(screen.getByLabelText('인증번호 6자리')).toHaveDisplayValue('012');
+  expect(screen.getByText(/03:47/)).toBeVisible();
+  expect(server.session).toHaveBeenCalledTimes(2);
+  expect(server.requests).toHaveLength(1);
+  expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+  await fireEvent.changeText(screen.getByLabelText('인증번호 6자리'), '012345');
+  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  expect(screen.getByRole('header', { name: '이메일 인증 완료' })).toBeVisible();
+  expect(server.requests[1].body).toEqual({ challengeId: server.challengeId, code: '012345' });
+});
+
+test('메일 앱에서 만료 시각에 오프라인 복귀하면 이메일만 유지하고 새 번호를 직접 받는다', async () => {
+  jest.useFakeTimers();
+  const changeAppState = observeAppState();
+  const server = signupFixture();
+  await openCodeEntry();
+  await changeAppState('background');
+  jest.setSystemTime(Date.now() + 300_000);
+  server.session.mockRejectedValueOnce(new TypeError('offline'));
+  jest.mocked(readForegroundGeneration).mockReturnValue(1);
+  await changeAppState('active');
+  expect(screen.getByRole('alert')).toHaveTextContent('새 인증번호를 받아주세요.');
+  expect(screen.getByText('guardian@example.test')).toBeVisible();
+  expect(screen.queryByLabelText('인증번호 6자리')).not.toBeOnTheScreen();
+  expect(server.requests).toHaveLength(1);
+  server.issue.mockRejectedValueOnce(new TypeError('offline'));
+  await fireEvent.press(screen.getByRole('button', { name: '새 인증번호 받기' }));
+  expect(screen.getByRole('alert')).toHaveTextContent('인터넷 연결을 확인해 주세요.');
+  expect(server.requests).toHaveLength(2);
+  await fireEvent.press(screen.getByRole('button', { name: '새 인증번호 받기' }));
+  expect(screen.getByLabelText('인증번호 6자리')).toHaveDisplayValue('');
+  expect(server.requests).toHaveLength(3);
+  expect(server.requests[2]).toEqual(server.requests[0]);
+  expect(server.verify).not.toHaveBeenCalled();
+});
+
+test.each([
+  { name: '확인', resume: false },
+  { name: '인증번호 재전송', resume: false },
+  { name: '확인', resume: true },
+  { name: '인증번호 재전송', resume: true },
+])('$name 전 보안 요청이 끊기면 번호를 보존하고 수동 재시도만 전송한다 (복귀 $resume)', async ({ name, resume }) => {
+  jest.useFakeTimers();
+  const changeAppState = observeAppState();
+  const server = signupFixture();
+  await openCodeEntry();
+  if (resume) {
+    // 401로 토큰이 폐기된 경우와 최초 발급 직후 토큰이 남은 경우를 모두 확인한다.
+    await changeAppState('background');
+    jest.mocked(readForegroundGeneration).mockReturnValue(1);
+    await changeAppState('active');
+  }
+  await act(() => { jest.advanceTimersByTime(12_000); });
+  const reads = server.csrf.mock.calls.length;
+  server.csrf.mockRejectedValueOnce(new TypeError('offline'));
+  await fireEvent.press(screen.getByRole('button', { name }));
+  expect(screen.getByRole('alert')).toHaveTextContent('인터넷 연결을 확인해 주세요.');
+  expect(screen.getByLabelText('인증번호 6자리')).toHaveDisplayValue('012345');
+  expect(screen.getByText('남은 시간 04:48')).toBeVisible();
+  expect(server.csrf).toHaveBeenCalledTimes(reads + 1);
+  expect(server.requests).toHaveLength(1);
+  await act(() => { jest.advanceTimersByTime(3_000); });
+  expect(screen.getByText('남은 시간 04:45')).toBeVisible();
+  expect(server.csrf).toHaveBeenCalledTimes(reads + 1);
+  expect(server.requests).toHaveLength(1);
+  await fireEvent.press(screen.getByRole('button', { name }));
+  expect(server.csrf).toHaveBeenCalledTimes(reads + 2);
+  expect(server.requests).toHaveLength(2);
+  if (name === '확인') {
+    expect(server.requests[1].body).toEqual({ challengeId: server.challengeId, code: '012345' });
+    expect(screen.getByRole('header', { name: '이메일 인증 완료' })).toBeVisible();
+  } else {
+    expect(server.requests[1]).toEqual(server.requests[0]);
+    expect(screen.getByLabelText('인증번호 6자리')).toHaveDisplayValue('');
+  }
+});
+
+test.each(['확인', '인증번호 재전송'])('%s 연타 중 새 보안 조회는 한 번뿐이며 만료 뒤 응답으로 전송하지 않는다', async name => {
+  jest.useFakeTimers();
+  const server = signupFixture();
+  await openCodeEntry();
+  const held = pendingResponse();
+  const reads = server.csrf.mock.calls.length;
+  server.csrf.mockReturnValueOnce(held.promise);
+  const button = screen.getByRole('button', { name });
+  await act(async () => {
+    await fireEvent.press(button);
+    await fireEvent.press(button);
+  });
+  expect(server.csrf).toHaveBeenCalledTimes(reads + 1);
+  expect(server.requests).toHaveLength(1);
+  jest.setSystemTime(Date.now() + 300_000);
+  await act(() => held.resolve(response(200, { headerName: 'X-XSRF-TOKEN', parameterName: '_csrf', token: 'fresh-fixture' })));
+  expect(screen.getByRole('alert')).toHaveTextContent('새 인증번호를 받아주세요.');
+  expect(screen.getByRole('button', { name: '새 인증번호 받기' })).toBeEnabled();
+  expect(server.requests).toHaveLength(1);
+  expect(server.csrf).toHaveBeenCalledTimes(reads + 1);
+});
+
+test('보안 조회 중 메일 앱을 다녀오면 이전 확인을 취소하고 진행 중인 조회를 공유한다', async () => {
+  const changeAppState = observeAppState();
+  const server = signupFixture();
+  await openCodeEntry();
+  const held = pendingResponse();
+  const reads = server.csrf.mock.calls.length;
+  server.csrf.mockReturnValueOnce(held.promise);
+  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  expect(server.csrf).toHaveBeenCalledTimes(reads + 1);
+  await changeAppState('background');
+  server.session.mockRejectedValueOnce(new TypeError('offline'));
+  jest.mocked(readForegroundGeneration).mockReturnValue(1);
+  await changeAppState('active');
+  await act(() => held.resolve(response(200, { headerName: 'X-XSRF-TOKEN', parameterName: '_csrf', token: 'fresh-fixture' })));
+  expect(server.csrf).toHaveBeenCalledTimes(reads + 1);
+  expect(server.requests).toHaveLength(1);
+  expect(screen.getByLabelText('인증번호 6자리')).toHaveDisplayValue('012345');
+  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  expect(server.verify).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('header', { name: '이메일 인증 완료' })).toBeVisible();
+});
+
+test('확인 전 공통 보안 조회의 429는 두 동작 모두 막고 기한 후에도 번호를 자동 제출하지 않는다', async () => {
+  jest.useFakeTimers();
+  const server = signupFixture();
+  await openCodeEntry();
+  const reads = server.csrf.mock.calls.length;
+  server.csrf.mockResolvedValueOnce(authError(429, 'RATE_LIMITED', { 'Retry-After': '4' }));
+  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  await act(() => { jest.advanceTimersByTime(3_999); });
+  expect(screen.getByRole('button', { name: '1초 후 확인 가능' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: '인증번호 재전송' })).toBeDisabled();
+  await act(() => { jest.advanceTimersByTime(1); });
+  expect(screen.getByRole('button', { name: '확인' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: '인증번호 재전송' })).toBeEnabled();
+  expect(server.csrf).toHaveBeenCalledTimes(reads + 1);
+  expect(server.requests).toHaveLength(1);
+});
+
+test.each(['확인', '인증번호 재전송'])('%s 요청 뒤 응답 유실 시 같은 팝업에서 새 번호만 직접 받는다', async name => {
+  const server = signupFixture();
+  await openCodeEntry();
+  const action = name === '확인' ? server.verify : server.issue;
+  action.mockRejectedValueOnce(new TypeError('offline'));
+  await fireEvent.press(screen.getByRole('button', { name }));
+  expect(screen.getByRole('alert')).toHaveTextContent('인터넷 연결을 확인해 주세요.');
+  expect(screen.getByText('guardian@example.test')).toBeVisible();
+  expect(screen.queryByLabelText('인증번호 6자리')).not.toBeOnTheScreen();
+  expect(server.requests).toHaveLength(2);
+  await fireEvent.press(screen.getByRole('button', { name: '새 인증번호 받기' }));
+  expect(server.requests).toHaveLength(3);
+  expect(server.requests[2]).toEqual(server.requests[0]);
+  expect(screen.getByLabelText('인증번호 6자리')).toHaveDisplayValue('');
+});
+
+test('최초 발급이 실패하면 새 번호 안내 없이 이메일 확인에서 다시 시도한다', async () => {
+  const server = signupFixture();
+  server.issue.mockRejectedValueOnce(new TypeError('offline'));
+  await openSignupForm();
+  await fireEvent.press(screen.getByRole('button', { name: '인증번호 받기' }));
+  expect(screen.getByRole('alert')).toHaveTextContent('인터넷 연결을 확인해 주세요.');
+  expect(screen.queryByRole('button', { name: '새 인증번호 받기' })).not.toBeOnTheScreen();
+  expect(server.requests).toHaveLength(1);
+  await fireEvent.press(screen.getByRole('button', { name: '인증번호 받기' }));
+  expect(screen.getByLabelText('인증번호 6자리')).toHaveDisplayValue('');
+  expect(server.issue).toHaveBeenCalledTimes(2);
+});
+
+test('재전송과 확인의 429 기한은 독립적이며 만료 시 자동 전송하지 않는다', async () => {
+  jest.useFakeTimers();
+  const server = signupFixture();
+  await openCodeEntry();
+  server.issue.mockResolvedValueOnce(authError(429, 'RATE_LIMITED', { 'Retry-After': '3' }));
+  server.verify.mockResolvedValueOnce(authError(429, 'RATE_LIMITED', { 'Retry-After': '7' }));
+  const resend = () => screen.getByRole('button', { name: '인증번호 재전송' });
+  await fireEvent.press(resend());
+  expect(resend()).toBeDisabled();
+  expect(screen.getByText('3초 후 재전송')).toBeVisible();
+  expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  expect(screen.getByRole('button', { name: '7초 후 확인 가능' })).toBeDisabled();
+  await act(() => { jest.advanceTimersByTime(2_999); });
+  expect(resend()).toBeDisabled();
+  await act(() => { jest.advanceTimersByTime(1); });
+  expect(resend()).toBeEnabled();
+  expect(screen.getByRole('button', { name: '4초 후 확인 가능' })).toBeDisabled();
+  await act(() => { jest.advanceTimersByTime(3_999); });
+  expect(screen.getByRole('button', { name: '1초 후 확인 가능' })).toBeDisabled();
+  await act(() => { jest.advanceTimersByTime(1); });
+  expect(screen.getByRole('button', { name: '확인' })).toBeEnabled();
+  expect(server.requests).toHaveLength(3);
+  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  expect(screen.getByRole('header', { name: '이메일 인증 완료' })).toBeVisible();
+  expect(server.verify).toHaveBeenCalledTimes(2);
+});
+
+test('유효하지 않은 Retry-After는 확인과 재전송에 임의 대기 시간을 만들지 않는다', async () => {
+  const server = signupFixture();
+  await openCodeEntry();
+  server.verify.mockResolvedValueOnce(authError(429, 'RATE_LIMITED', { 'Retry-After': '1.5' }));
+  server.issue.mockResolvedValueOnce(authError(429, 'RATE_LIMITED'));
+  for (const name of ['확인', '인증번호 재전송']) {
+    await fireEvent.press(screen.getByRole('button', { name }));
+    expect(screen.getByRole('button', { name: '확인' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '인증번호 재전송' })).toBeEnabled();
+  }
+  expect(server.requests).toHaveLength(3);
+});
+
+test.each([undefined, '0', '1.5', '9007199254740991'])(
+  '재전송 429의 Retry-After가 %s이면 경고·카운트다운·자동 요청 없이 수동 재시도만 허용한다',
+  async header => {
+    jest.useFakeTimers();
+    const server = signupFixture();
+    await openCodeEntry();
+    server.issue.mockResolvedValueOnce(authError(429, 'RATE_LIMITED', header ? { 'Retry-After': header } : {}));
+    const resend = () => screen.getByRole('button', { name: '인증번호 재전송' });
+    await fireEvent.press(resend());
+    const reads = server.csrf.mock.calls.length;
+    function expectManualRetry() {
+      expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+      expect(screen.queryByText(/초 후 재전송/)).not.toBeOnTheScreen();
+      expect(resend()).toHaveTextContent('인증번호 재전송');
+      expect(resend()).toBeEnabled();
+      expect(screen.getByRole('button', { name: '확인' })).toBeEnabled();
+      expect(screen.getByLabelText('인증번호 6자리')).toHaveDisplayValue('012345');
+      expect(server.csrf).toHaveBeenCalledTimes(reads);
+      expect(server.requests).toHaveLength(2);
+    }
+    expectManualRetry();
+    await act(() => { jest.advanceTimersByTime(60_000); });
+    expectManualRetry();
+    await fireEvent.press(resend());
+    expect(server.issue).toHaveBeenCalledTimes(3);
+    expect(server.verify).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('인증번호 6자리')).toHaveDisplayValue('');
+  },
+);
 
 test('실제 가입 진입 후 메일 앱에서 돌아와 발급받은 번호를 확인하고 인증 완료 폼으로 돌아온다', async () => {
   const changeAppState = observeAppState();
@@ -341,19 +608,67 @@ test('실제 가입 진입 후 메일 앱에서 돌아와 발급받은 번호를
   expect(AsyncStorage.setItem).not.toHaveBeenCalled();
 });
 
-test('복귀 조회에서 로그인한 계정이 확인되면 가입 진행을 폐기한다', async () => {
+test.each([
+  { childId: null, destination: '아이 프로필' },
+  { childId: account.childId, destination: '홈' },
+])('복귀 조회에서 로그인한 계정이 확인되면 가입 진행을 폐기하고 $destination 화면을 연다', async ({ childId, destination }) => {
   const changeAppState = observeAppState();
   const server = signupFixture();
-  await openSignupForm();
-  await fireEvent.press(screen.getByRole('button', { name: '인증번호 받기' }));
-  expect(await screen.findByLabelText('인증번호 6자리')).toBeVisible();
+  await openCodeEntry();
   await changeAppState('background');
-  server.signIn();
+  server.session.mockResolvedValueOnce(response(200, { data: { ...account, childId } }));
   jest.mocked(readForegroundGeneration).mockReturnValue(1);
   await changeAppState('active');
-  expect(await screen.findByRole('header', { name: '홈' })).toBeVisible();
+  if (childId) {
+    expect(await screen.findByText('함께한 시간')).toBeVisible();
+    expect(screen.getByText(`${homeAtNoon.daysTogether}일째`)).toBeVisible();
+  } else {
+    expect(await screen.findByRole('header', { name: destination })).toBeVisible();
+  }
   expect(screen.queryByLabelText('인증번호 6자리')).not.toBeOnTheScreen();
+  expect(screen.queryByRole('header', { name: '보호자 계정 만들기' })).not.toBeOnTheScreen();
   expect(server.requests).toHaveLength(1);
+  expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+});
+
+test('확인 연타와 키보드 제출을 한 번만 전송하고 계정 전환 뒤 도착한 이전 인증 성공을 무시한다', async () => {
+  const changeAppState = observeAppState();
+  const server = signupFixture();
+  const held = pendingResponse();
+  server.verify.mockReturnValueOnce(held.promise);
+  await openCodeEntry();
+  const confirm = screen.getByRole('button', { name: '확인' });
+  const code = screen.getByLabelText('인증번호 6자리');
+  await act(async () => {
+    await fireEvent.press(confirm);
+    await fireEvent(code, 'submitEditing');
+    await fireEvent.press(confirm);
+  });
+  expect(server.verify).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('button', { name: '인증번호 재전송' })).toBeDisabled();
+  await changeAppState('background');
+  server.session.mockResolvedValueOnce(response(200, { data: account }));
+  jest.mocked(readForegroundGeneration).mockReturnValue(1);
+  await changeAppState('active');
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
+  await act(() => held.resolve(server.grant()));
+  expect(screen.getByText('함께한 시간')).toBeVisible();
+  expect(screen.queryByRole('header', { name: '이메일 인증 완료' })).not.toBeOnTheScreen();
+  expect(server.requests).toHaveLength(2);
+});
+
+test('인증번호 오류는 수정하면 사라지고 변경한 번호만 다시 확인한다', async () => {
+  const server = signupFixture();
+  server.verify.mockResolvedValueOnce(authError(400, 'VERIFICATION_INVALID'));
+  await openCodeEntry();
+  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  expect(screen.getByRole('alert')).toHaveTextContent('인증번호 6자리를 다시 확인해 주세요.');
+  await fireEvent.changeText(screen.getByLabelText('인증번호 6자리'), '012346');
+  expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+  expect(server.verify).toHaveBeenCalledTimes(1);
+  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  expect(server.requests[2].body).toEqual({ challengeId: server.challengeId, code: '012346' });
+  expect(screen.getByRole('header', { name: '이메일 인증 완료' })).toBeVisible();
 });
 
 test('일반 앱에서 인증과 가입을 분리하고 가입 완료 뒤 기존 로그인으로 이동한다', async () => {
@@ -379,24 +694,53 @@ test('일반 앱에서 인증과 가입을 분리하고 가입 완료 뒤 기존
   expect(AsyncStorage.setItem).not.toHaveBeenCalled();
 });
 
-test('가입 응답을 기다리는 중 앱을 떠나면 복귀한 화면에서 이전 성공을 표시하지 않는다', async () => {
-  const changeAppState = observeAppState();
-  const held = pendingResponse();
-  const server = signupFixture(() => held.promise);
+async function submitSignupForm() {
   await verifySignupEmail();
   await fireEvent.changeText(screen.getByLabelText('비밀번호'), 'a'.repeat(15));
   await fireEvent.changeText(screen.getByLabelText('비밀번호 확인'), 'a'.repeat(15));
   await fireEvent.press(screen.getByRole('button', { name: '계정 만들기' }));
+}
+
+test('가입 이메일이 중복되면 로그인과 다른 이메일 사용을 제공하고 새 인증 없이 다시 제출할 수 없다', async () => {
+  const server = signupFixture(async () => authError(409, 'ACCOUNT_ALREADY_EXISTS'));
+  await submitSignupForm();
+  expect(screen.getByRole('alert')).toHaveTextContent('이미 가입한 이메일이에요.');
+  expect(screen.getByRole('button', { name: '로그인하기' })).toBeEnabled();
+  await fireEvent.press(screen.getByRole('button', { name: '다른 이메일 사용' }));
+  expect(screen.getByLabelText('이메일')).toHaveDisplayValue('');
+  expect(screen.getByLabelText('비밀번호')).toHaveDisplayValue('');
+  expect(screen.getByRole('button', { name: '계정 만들기' })).toBeDisabled();
+  expect(server.requests).toHaveLength(3);
+});
+
+test('가입 응답을 기다리는 중 앱을 떠나면 이전 성공을 무시하고 비밀번호를 지운 뒤 로그인만 허용한다', async () => {
+  const changeAppState = observeAppState();
+  const back = jest.spyOn(BackHandler, 'addEventListener');
+  const held = pendingResponse();
+  const server = signupFixture(() => held.promise);
+  await submitSignupForm();
   expect(server.requests).toHaveLength(3);
   await changeAppState('background');
   jest.mocked(readForegroundGeneration).mockReturnValue(1);
   await changeAppState('active');
   await act(() => held.resolve(response(201, { data: { accountId: account.accountId } })));
-  expect(screen.queryByText('가입 완료!')).not.toBeOnTheScreen();
-  expect(await screen.findByLabelText('비밀번호')).toHaveDisplayValue('');
-  expect(screen.getByRole('alert')).toHaveTextContent(/가입 결과를 확인할 수 없어요/);
-  expect(screen.getByRole('button', { name: '계정 만들기' })).toBeDisabled();
-  expect(screen.getByRole('button', { name: '로그인하기' })).toBeEnabled();
+  expect(screen.queryByRole('header', { name: '보호자 계정이 만들어졌어요!' })).not.toBeOnTheScreen();
+  const hidden = { includeHiddenElements: true };
+  for (const field of ['비밀번호', '비밀번호 확인']) {
+    expect(screen.queryByLabelText(field)).not.toBeOnTheScreen();
+    expect(screen.getByLabelText(field, hidden)).toHaveDisplayValue('');
+  }
+  expect(screen.getByRole('button', { name: '계정 만들기', ...hidden })).toBeDisabled();
+  expect(screen.getByRole('alert')).toHaveTextContent('회원가입 결과를 확인할 수 없어요');
+  expect(screen.getAllByRole('button')).toHaveLength(1);
+  expect(screen.queryByRole('button', { name: '닫기' })).not.toBeOnTheScreen();
+  await fireEvent.press(screen.getByRole('alert'));
+  expect(back.mock.lastCall?.[0]).toBe('hardwareBackPress');
+  await act(() => { expect(back.mock.lastCall?.[1]({ type: 'hardwareBackPress', timeStamp: 0 })).toBe(true); });
+  expect(screen.getByRole('alert')).toBeVisible();
+  await fireEvent.press(screen.getByRole('button', { name: '로그인하기' }));
+  expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  expect(screen.getByLabelText('비밀번호')).toHaveDisplayValue('');
   expect(server.requests).toHaveLength(3);
 });
 
@@ -501,7 +845,8 @@ test('로그인 실패 후 같은 계정에 다시 로그인하면 로그아웃 
 
   await fireEvent.press(screen.getByRole('button', { name: '로그아웃' }));
   await waitFor(() => expect(logout.wait).toHaveBeenCalledTimes(1));
-  expect(screen.getByText('로그아웃 중')).toBeVisible();
+  expect(screen.getByRole('progressbar', { name: '로그아웃 중' })).toBeBusy();
+  expect(screen.getByText('잠시만 기다려 주세요')).toBeVisible();
   expect(screen.queryByText(first)).not.toBeOnTheScreen();
   await act(() => { logout.release(); });
   await expectBlankLogin();
@@ -580,7 +925,8 @@ test('앱에서 로그아웃하면 갱신을 기다리는 동안에도 기존 �
   expect(await screen.findByText('이전 계정 표시')).toBeVisible();
   await fireEvent.press(screen.getByRole('button', { name: '로그아웃' }));
   expect(screen.queryByText('이전 계정 표시')).not.toBeOnTheScreen();
-  expect(screen.getByText('로그아웃 중')).toBeVisible();
+  expect(screen.getByRole('progressbar', { name: '로그아웃 중' })).toBeBusy();
+  expect(screen.getByText('잠시만 기다려 주세요')).toBeVisible();
   await act(() => { logout.resolve(new Response(null, { status: 204 })); });
   expect(await screen.findByRole('header', { name: '보호자 로그인' })).toBeVisible();
   expect(screen.getByRole('button', { name: '로그인' })).toBeDisabled();
@@ -604,7 +950,8 @@ test.each(['복귀 전', '복귀 후'])('로그인 응답이 %s 도착해도 현
   await changeAppState('background');
   jest.mocked(readForegroundGeneration).mockReturnValue(1);
   if (when === '복귀 후') await changeAppState('active');
-  expect(screen.getByLabelText('로그인 상태 확인 중')).toBeVisible();
+  expect(screen.getByRole('progressbar', { name: '로그인 상태 확인 중' })).toBeBusy();
+  expect(screen.getByText('잠시만 기다려 주세요')).toBeVisible();
   await act(() => { login.resolve(response(200, { data: account })); });
   await changeAppState('active');
   expect(await screen.findByRole('header', { name: '아이 프로필' })).toBeVisible();
@@ -635,6 +982,32 @@ test('로그인 200 뒤 토큰 갱신이 429이면 기한 후 수동 확인에�
   expect(retry).toBeEnabled();
   await fireEvent.press(retry);
   expect(await screen.findByRole('header', { name: '홈' })).toBeVisible();
+  expect(fetchCall.mock.calls.filter(([url]) => String(url).endsWith('/auth/login'))).toHaveLength(1);
+  expect(fetchCall.mock.calls.filter(([url]) => String(url).endsWith('/auth/me'))).toHaveLength(2);
+});
+
+test('로그인 보안 오류를 같은 화면에 표시하고 토큰 복구 후 사용자가 재시도해야 다시 전송한다', async () => {
+  const post = jest.fn(() => response(200, { data: account }));
+  post.mockReturnValueOnce(authError(403, 'CSRF_INVALID'));
+  loginFetch(post, response(200, { data: { ...account, childId: null } }));
+  await openLoginForm();
+  await fireEvent.press(screen.getByRole('button', { name: '로그인' }));
+  expect(screen.getByRole('alert')).toHaveTextContent('보안 확인을 다시 마쳤어요. 다시 로그인해 주세요.');
+  expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  expect(post).toHaveBeenCalledTimes(1);
+  await fireEvent.changeText(screen.getByLabelText('비밀번호'), 'retry-password');
+  await fireEvent.press(screen.getByRole('button', { name: '로그인' }));
+  expect(await screen.findByRole('header', { name: '아이 프로필' })).toBeVisible();
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
+test('로그인 응답 유실 뒤 세션도 조회할 수 없으면 로그인 폼에서 안내하고 자동 재제출하지 않는다', async () => {
+  const fetchCall = loginFetch(() => Promise.reject(new TypeError('offline')), authError(503, 'AUTH_STATE_UNAVAILABLE'));
+  await openLoginForm();
+  await fireEvent.press(screen.getByRole('button', { name: '로그인' }));
+  expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  expect(screen.getByRole('alert')).toHaveTextContent('인터넷 연결을 확인한 뒤 다시 시도해 주세요.');
+  expect(screen.getByLabelText('이메일')).toHaveDisplayValue('guardian@example.test');
   expect(fetchCall.mock.calls.filter(([url]) => String(url).endsWith('/auth/login'))).toHaveLength(1);
   expect(fetchCall.mock.calls.filter(([url]) => String(url).endsWith('/auth/me'))).toHaveLength(2);
 });
@@ -770,7 +1143,8 @@ test('홈에서 백그라운드에 다녀오면 새 조회 중 홈을 숨기고 
   expect(screen.queryByRole('header', { name: '홈' })).not.toBeOnTheScreen();
   await changeAppState('active');
   await changeAppState('active');
-  expect(screen.getByLabelText('로그인 상태 확인 중')).toBeVisible();
+  expect(screen.getByRole('progressbar', { name: '로그인 상태 확인 중' })).toBeBusy();
+  expect(screen.getByText('잠시만 기다려 주세요')).toBeVisible();
   expect(screen.queryByRole('header', { name: '홈' })).not.toBeOnTheScreen();
   expect(fetchCall.mock.calls.filter(([url]) => String(url).endsWith('/auth/me'))).toHaveLength(2);
   expect(fetchCall.mock.calls.filter(([url]) => String(url).endsWith('/auth/csrf'))).toHaveLength(1);
@@ -794,7 +1168,8 @@ test('최근 앱 카드를 탭해 Android가 pause 없이 복귀해도 한 번 �
   expect(screen.getByRole('header', { name: '홈' })).toBeVisible();
   await act(() => { onReturn(2); onReturn(2); });
   expect(screen.queryByRole('header', { name: '홈' })).not.toBeOnTheScreen();
-  expect(screen.getByLabelText('로그인 상태 확인 중')).toBeVisible();
+  expect(screen.getByRole('progressbar', { name: '로그인 상태 확인 중' })).toBeBusy();
+  expect(screen.getByText('잠시만 기다려 주세요')).toBeVisible();
   expect(fetchCall.mock.calls.filter(([url]) => String(url).endsWith('/auth/me'))).toHaveLength(2);
   await act(() => { held.resolve(authError(401, 'AUTHENTICATION_REQUIRED')); });
   expect(await screen.findByRole('header', { name: '보호자 로그인' })).toBeVisible();
@@ -869,7 +1244,8 @@ test('첫 조회의 늦은 성공은 복귀 후 확인된 로그인 화면을 �
   realFetch(previous.promise, authError(401, 'AUTHENTICATION_REQUIRED'));
   await render(<App />);
   await finishSplash();
-  expect(screen.getByLabelText('로그인 상태 확인 중')).toBeVisible();
+  expect(screen.getByRole('progressbar', { name: '로그인 상태 확인 중' })).toBeBusy();
+  expect(screen.getByText('잠시만 기다려 주세요')).toBeVisible();
 
   await changeAppState('background');
   await changeAppState('active');
@@ -890,7 +1266,8 @@ test('복귀 조회가 503이면 이전 아이 등록 화면을 가린 채 재�
   await changeAppState('background');
   await changeAppState('active');
   expect(await screen.findByRole('alert')).toBeVisible();
-  expect(screen.queryByRole('header')).not.toBeOnTheScreen();
+  expect(screen.getByRole('header', { name: '연결이 원활하지 않아요' })).toBeVisible();
+  expect(screen.queryByRole('header', { name: /^(아이 프로필|홈|보호자 로그인)$/ })).not.toBeOnTheScreen();
   expect(screen.getByRole('button', { name: '다시 시도' })).toBeEnabled();
 });
 
@@ -913,13 +1290,329 @@ test.each(['missing-url', 'production-mock'])('유효하지 않은 설정 %s는 
   expect(screen.queryByRole('header')).not.toBeOnTheScreen();
 });
 
-async function skipMicrophoneFromOnboarding() {
+async function openOnboardingPermissions() {
   expect(await screen.findByRole('header', { name: '아이의 하루를 들어주는 마음 친구, 도담이' })).toBeVisible();
   await fireEvent.press(screen.getByRole('button', { name: '다음' }));
   await fireEvent.press(screen.getByRole('button', { name: '다음' }));
+  expect(getRecordingPermissionsAsync).not.toHaveBeenCalled();
   await fireEvent.press(screen.getByRole('button', { name: '시작하기' }));
+  expect(getRecordingPermissionsAsync).toHaveBeenCalledTimes(1);
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
+}
+
+async function skipOnboardingPermissions() {
+  await openOnboardingPermissions();
   await fireEvent.press(screen.getByRole('button', { name: '다음에 할래요' }));
 }
+
+function observePermissionActions() {
+  const check = jest.spyOn(PermissionsAndroid, 'check');
+  const single = jest.spyOn(PermissionsAndroid, 'request');
+  const multiple = jest.spyOn(PermissionsAndroid, 'requestMultiple');
+  const settings = jest.spyOn(Linking, 'openSettings').mockResolvedValue();
+  const url = jest.spyOn(Linking, 'openURL');
+  const intent = jest.spyOn(Linking, 'sendIntent');
+  return () => {
+    expect(check).not.toHaveBeenCalled();
+    expect(single).not.toHaveBeenCalled();
+    expect(multiple).not.toHaveBeenCalled();
+    expect(settings).not.toHaveBeenCalled();
+    expect(url).not.toHaveBeenCalled();
+    expect(intent).not.toHaveBeenCalled();
+  };
+}
+
+function expectCheckImage(card: ReturnType<typeof screen.getByRole>, checked: boolean) {
+  expect(card).toBeVisible();
+  const sources = card.queryAll(node => node.props.source !== undefined).map(node => node.props.source);
+  expect(sources).toContainEqual(expect.objectContaining({
+    testUri: expect.stringContaining(checked ? 'check-active.png' : 'check-empty.png'),
+  }));
+}
+
+function expectMicrophoneCheck(checked: boolean) {
+  expectCheckImage(screen.getByRole('checkbox', { name: '마이크 권한', checked }), checked);
+}
+
+function expectFixedPermissionCards() {
+  expect(screen.getAllByRole('checkbox')).toHaveLength(1);
+  expect(screen.queryByRole('button', { name: /카메라|알림|다음 권한 설정하기/ })).not.toBeOnTheScreen();
+  expect(screen.queryByRole('header', { name: /카메라|알림/ })).not.toBeOnTheScreen();
+  for (const name of ['카메라/사진', '알림']) {
+    const card = screen.getByRole('text', { name });
+    expect(card).not.toHaveProp('accessibilityState');
+    expect(card).not.toHaveProp('onPress');
+    expectCheckImage(card, true);
+  }
+}
+
+test('이미 허용된 마이크는 권한 화면에 들어오면 바로 체크되고 시작하기로 로그인까지 이동한다', async () => {
+  const expectNoNativeAction = observePermissionActions();
+  jest.mocked(getRecordingPermissionsAsync).mockResolvedValue(microphoneStatus(PermissionStatus.GRANTED));
+  realFetch(authError(401, 'AUTHENTICATION_REQUIRED'));
+  await render(<App />);
+  await finishSplash();
+  await openOnboardingPermissions();
+  expectMicrophoneCheck(true);
+  expectFixedPermissionCards();
+  expect(screen.queryByRole('header', { name: /마이크 권한|카메라|알림/ })).not.toBeOnTheScreen();
+  expect(screen.queryByRole('button', { name: '권한 설정 시작하기' })).not.toBeOnTheScreen();
+  await fireEvent.press(screen.getByRole('button', { name: '시작하기' }));
+  expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  expect(getRecordingPermissionsAsync).toHaveBeenCalledTimes(1);
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
+  expectNoNativeAction();
+});
+
+test.each([
+  { state: '미결정', status: PermissionStatus.UNDETERMINED },
+  { state: '기존 거부', status: PermissionStatus.DENIED },
+])('$state 상태에서는 권한 화면을 열어도 자동 체크·진행·권한 요청이 없다', async ({ status }) => {
+  jest.mocked(getRecordingPermissionsAsync).mockResolvedValue(microphoneStatus(status, status !== PermissionStatus.DENIED));
+  realFetch(authError(401, 'AUTHENTICATION_REQUIRED'));
+  await render(<App />);
+  await finishSplash();
+  await openOnboardingPermissions();
+  expectMicrophoneCheck(false);
+  expectFixedPermissionCards();
+  expect(screen.getByRole('button', { name: '다음에 할래요' })).toBeEnabled();
+  expect(screen.queryByRole('header', { name: /마이크 권한|카메라|알림/ })).not.toBeOnTheScreen();
+  expect(screen.getByRole('button', { name: '권한 설정 시작하기' })).toBeEnabled();
+  expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
+});
+
+test.each(['미결정', '개별 생략'])('%s 후 복귀할 때 마이크 허용과 철회가 자동 반영되고 다른 두 체크는 고정된다', async state => {
+  const changeAppState = observeAppState();
+  const expectNoNativeAction = observePermissionActions();
+  const read = jest.mocked(getRecordingPermissionsAsync);
+  realFetch(...Array.from({ length: 3 }, () => authError(401, 'AUTHENTICATION_REQUIRED')));
+  await render(<App />);
+  await finishSplash();
+  await openOnboardingPermissions();
+  if (state === '개별 생략') {
+    await fireEvent.press(screen.getByRole('checkbox', { name: '마이크 권한' }));
+    await fireEvent.press(screen.getByRole('button', { name: '건너뛰기' }));
+  }
+  expectMicrophoneCheck(false);
+  expectFixedPermissionCards();
+  const before = read.mock.calls.length;
+  for (const [index, status] of [PermissionStatus.GRANTED, PermissionStatus.DENIED].entries()) {
+    await changeAppState('background');
+    read.mockResolvedValue(microphoneStatus(status, false));
+    jest.mocked(readForegroundGeneration).mockReturnValue(index + 1);
+    await changeAppState('active');
+    await changeAppState('active');
+    expect(read).toHaveBeenCalledTimes(before + index + 1);
+    expectMicrophoneCheck(status === PermissionStatus.GRANTED);
+    expect(screen.getByRole('button', {
+      name: status === PermissionStatus.GRANTED ? '시작하기' : '권한 설정 시작하기',
+    })).toBeEnabled();
+    expectFixedPermissionCards();
+  }
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
+  expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+  expectNoNativeAction();
+});
+
+test('처음 조회가 늦어도 전체 생략할 수 있고 뒤늦은 허용은 로그인을 방해하지 않는다', async () => {
+  const initial = pause();
+  jest.mocked(getRecordingPermissionsAsync).mockImplementationOnce(async () => {
+    await initial.wait();
+    return microphoneStatus(PermissionStatus.GRANTED);
+  });
+  const expectNoNativeAction = observePermissionActions();
+  realFetch(authError(401, 'AUTHENTICATION_REQUIRED'));
+  await render(<App />);
+  await finishSplash();
+  await openOnboardingPermissions();
+  await fireEvent.press(screen.getByRole('button', { name: '다음에 할래요' }));
+  expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  await act(() => { initial.release(); });
+  expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  expect(AsyncStorage.setItem).toHaveBeenCalledTimes(1);
+  expect(getRecordingPermissionsAsync).toHaveBeenCalledTimes(1);
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
+  expectNoNativeAction();
+});
+
+test('복귀 후 조회한 마이크 허용을 이전의 늦은 거부 결과가 덮지 않는다', async () => {
+  const changeAppState = observeAppState();
+  const initial = pause();
+  jest.mocked(getRecordingPermissionsAsync).mockImplementationOnce(async () => {
+    await initial.wait();
+    return microphoneStatus(PermissionStatus.DENIED, false);
+  }).mockResolvedValue(microphoneStatus(PermissionStatus.GRANTED));
+  realFetch(authError(401, 'AUTHENTICATION_REQUIRED'), authError(401, 'AUTHENTICATION_REQUIRED'));
+  await render(<App />);
+  await finishSplash();
+  await openOnboardingPermissions();
+  await changeAppState('background');
+  jest.mocked(readForegroundGeneration).mockReturnValue(1);
+  await changeAppState('active');
+  expectMicrophoneCheck(true);
+  await act(() => { initial.release(); });
+  expectMicrophoneCheck(true);
+  expectFixedPermissionCards();
+  expect(getRecordingPermissionsAsync).toHaveBeenCalledTimes(2);
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
+});
+
+test('마이크 요청 중 앱이 복귀해도 권한을 중복 조회·요청하지 않고 허용 응답으로 자동 체크한다', async () => {
+  jest.replaceProperty(Platform, 'OS', 'android');
+  const changeAppState = observeAppState();
+  const prompt = pause();
+  jest.mocked(requestRecordingPermissionsAsync).mockImplementationOnce(async () => {
+    await prompt.wait();
+    return microphoneStatus(PermissionStatus.GRANTED);
+  });
+  realFetch(authError(401, 'AUTHENTICATION_REQUIRED'), authError(401, 'AUTHENTICATION_REQUIRED'));
+  await render(<App />);
+  await finishSplash();
+  await openOnboardingPermissions();
+  await fireEvent.press(screen.getByRole('checkbox', { name: '마이크 권한' }));
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
+  await fireEvent.press(screen.getByRole('button', { name: '계속' }));
+  await waitFor(() => expect(requestRecordingPermissionsAsync).toHaveBeenCalledTimes(1));
+  const before = jest.mocked(getRecordingPermissionsAsync).mock.calls.length;
+  await changeAppState('background');
+  jest.mocked(readForegroundGeneration).mockReturnValue(1);
+  await changeAppState('active');
+  expect(getRecordingPermissionsAsync).toHaveBeenCalledTimes(before);
+  await act(() => { prompt.release(); });
+  expectMicrophoneCheck(true);
+  expect(requestRecordingPermissionsAsync).toHaveBeenCalledTimes(1);
+});
+
+test('iPad에서 마이크를 건너뛰면 OS 요청과 다음 팝업 없이 시작하기로 로그인까지 이동한다', async () => {
+  if (Platform.OS !== 'ios') throw new Error('iOS 테스트 환경이 필요합니다.');
+  jest.spyOn(Platform, 'isPad', 'get').mockReturnValue(true);
+  const expectNoNativeAction = observePermissionActions();
+  jest.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('offline'));
+  await render(<App />);
+  await finishSplash();
+  await openOnboardingPermissions();
+  await fireEvent.press(screen.getByRole('button', { name: '권한 설정 시작하기' }));
+  expect(screen.getByRole('header', { name: '마이크 권한' })).toBeVisible();
+  expect(screen.getByRole('button', { name: '계속' })).toBeEnabled();
+  const [modal] = screen.container.queryAll(node => node.type === 'Modal');
+  const dismiss = modal.props.onDismiss as () => void;
+  await fireEvent.press(screen.getByRole('button', { name: '건너뛰기' }));
+  await act(() => { dismiss(); });
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
+  expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+  expectMicrophoneCheck(false);
+  expectFixedPermissionCards();
+  await fireEvent.press(screen.getByRole('button', { name: '시작하기' }));
+  expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  expect(getRecordingPermissionsAsync).toHaveBeenCalledTimes(1);
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
+  expectNoNativeAction();
+  expect([...markers]).toEqual([[marker, 'true']]);
+});
+
+test('카메라/사진과 알림은 처음부터 고정 체크이며 터치해도 권한·외부 앱을 열거나 상태를 저장하지 않는다', async () => {
+  jest.replaceProperty(Platform, 'OS', 'android');
+  const expectNoNativeAction = observePermissionActions();
+  const fetchCall = realFetch(authError(401, 'AUTHENTICATION_REQUIRED'));
+  await render(<App />);
+  await finishSplash();
+  await openOnboardingPermissions();
+  const before = fetchCall.mock.calls.length;
+  const labels = ['마이크 권한', '카메라/사진', '알림'];
+  expect(screen.container.queryAll(node => labels.includes(node.props.accessibilityLabel))
+    .map(node => node.props.accessibilityLabel)).toEqual(labels);
+  expectFixedPermissionCards();
+  for (const name of ['알림', '카메라/사진']) {
+    await fireEvent.press(screen.getByRole('text', { name }));
+    expectFixedPermissionCards();
+    expectMicrophoneCheck(false);
+    expect(screen.getByRole('button', { name: '권한 설정 시작하기' })).toBeEnabled();
+    expectNoNativeAction();
+  }
+  expect(fetchCall).toHaveBeenCalledTimes(before);
+  expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+  await fireEvent.press(screen.getByRole('button', { name: '다음에 할래요' }));
+  expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  expect(AsyncStorage.setItem).toHaveBeenCalledTimes(1);
+  expect([...markers]).toEqual([[marker, 'true']]);
+  expect(getRecordingPermissionsAsync).toHaveBeenCalledTimes(1);
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
+  expectNoNativeAction();
+});
+
+test.each([true, false])('마이크 허용 여부(%s)와 무관하게 시작하기로 오프라인 로그인 화면을 연다', async granted => {
+  jest.replaceProperty(Platform, 'OS', 'android');
+  const expectNoNativeAction = observePermissionActions();
+  jest.mocked(requestRecordingPermissionsAsync).mockResolvedValue({
+    status: granted ? PermissionStatus.GRANTED : PermissionStatus.DENIED, granted, canAskAgain: true, expires: 'never',
+  });
+  jest.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('offline'));
+  await render(<App />);
+  await finishSplash();
+  await openOnboardingPermissions();
+  await fireEvent.press(screen.getByRole('button', { name: '권한 설정 시작하기' }));
+  expect(screen.getByRole('header', { name: '마이크 권한' })).toBeVisible();
+  await fireEvent.press(screen.getByRole('button', { name: '계속' }));
+  expect(await screen.findByRole('checkbox', { name: '마이크 권한', checked: granted, disabled: false })).toBeVisible();
+  expectMicrophoneCheck(granted);
+  expectFixedPermissionCards();
+  await fireEvent.press(screen.getByRole('button', { name: '시작하기' }));
+  expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+  expect(requestRecordingPermissionsAsync).toHaveBeenCalledTimes(1);
+  expectNoNativeAction();
+  expect([...markers]).toEqual([[marker, 'true']]);
+});
+
+test('첫 실행에서 서버에 연결할 수 없어도 전체 생략 후 입력하고 로그인할 때만 연결 오류를 본다', async () => {
+  const fetchCall = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('offline'));
+  await render(<App />);
+  await finishSplash();
+  await skipOnboardingPermissions();
+  expect(getRecordingPermissionsAsync).toHaveBeenCalledTimes(1);
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
+  expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  await fillLoginForm('guardian@example.test', 'fixture-password');
+  expect(screen.getByLabelText('이메일')).toHaveDisplayValue('guardian@example.test');
+  expect(screen.getByLabelText('비밀번호')).toHaveDisplayValue('fixture-password');
+  expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+  const before = fetchCall.mock.calls.length;
+  await fireEvent.press(screen.getByRole('button', { name: '로그인' }));
+  expect(screen.getByText('인터넷 연결을 확인한 뒤 다시 시도해 주세요.')).toBeVisible();
+  expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  expect(fetchCall.mock.calls.length).toBeGreaterThan(before);
+  expect(fetchCall.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+});
+
+test('첫 실행의 계정 조회가 늦어도 입력할 수 있고 뒤늦은 401이 입력을 지우지 않는다', async () => {
+  const held = pendingResponse();
+  const fetchCall = realFetch(held.promise);
+  await render(<App />);
+  await finishSplash();
+  await skipOnboardingPermissions();
+  await fillLoginForm('guardian@example.test', 'fixture-password');
+  await act(() => held.resolve(authError(401, 'AUTHENTICATION_REQUIRED')));
+  expect(screen.getByLabelText('이메일')).toHaveDisplayValue('guardian@example.test');
+  expect(screen.getByLabelText('비밀번호')).toHaveDisplayValue('fixture-password');
+  expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+  expect(fetchCall.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+});
+
+test('첫 실행에서 입력 중 확인된 로그인 세션이 우선하고 입력한 비밀번호를 전송하지 않는다', async () => {
+  const held = pendingResponse();
+  const fetchCall = realFetch(held.promise);
+  await render(<App />);
+  await finishSplash();
+  await skipOnboardingPermissions();
+  await fillLoginForm('guardian@example.test', 'fixture-password');
+  await fireEvent.press(screen.getByRole('button', { name: '로그인' }));
+  expect(fetchCall.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+  await act(() => held.resolve(response(200, { data: { ...account, childId: null } })));
+  expect(screen.getByRole('header', { name: '아이 프로필' })).toBeVisible();
+  expect(screen.queryByLabelText('비밀번호')).not.toBeOnTheScreen();
+  expect(fetchCall.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+});
 
 test('첫 실행 중 먼저 도착한 401은 온보딩 완료 뒤 로그인으로 이어지고 재실행 때 안내를 건너뛴다', async () => {
   const fetchCall = realFetch(authError(401, 'AUTHENTICATION_REQUIRED'), authError(401, 'AUTHENTICATION_REQUIRED'));
@@ -930,7 +1623,7 @@ test('첫 실행 중 먼저 도착한 401은 온보딩 완료 뒤 로그인으�
   expect(screen.queryByRole('header', { name: '보호자 로그인' })).not.toBeOnTheScreen();
 
   await finishSplash();
-  await skipMicrophoneFromOnboarding();
+  await skipOnboardingPermissions();
   expect(await screen.findByRole('header', { name: '보호자 로그인' })).toBeVisible();
   expect([...markers]).toEqual([[marker, 'true']]);
 
@@ -940,6 +1633,8 @@ test('첫 실행 중 먼저 도착한 401은 온보딩 완료 뒤 로그인으�
   expect(await screen.findByRole('header', { name: '보호자 로그인' })).toBeVisible();
   expect(screen.queryByRole('header', { name: '아이의 하루를 들어주는 마음 친구, 도담이' })).not.toBeOnTheScreen();
   expect(AsyncStorage.setItem).toHaveBeenCalledTimes(1);
+  expect(getRecordingPermissionsAsync).toHaveBeenCalledTimes(1);
+  expect(requestRecordingPermissionsAsync).not.toHaveBeenCalled();
 });
 
 test('저장소 오류가 있어도 안내를 볼 수 있고 쓰기가 실패한 뒤 이번 실행의 목적지로 이동한다', async () => {
@@ -948,7 +1643,7 @@ test('저장소 오류가 있어도 안내를 볼 수 있고 쓰기가 실패한
   realFetch(response(200, { data: account }), response(200, { data: account }));
   await render(<App />);
   await finishSplash();
-  await skipMicrophoneFromOnboarding();
+  await skipOnboardingPermissions();
   expect(await screen.findByRole('header', { name: '홈' })).toBeVisible();
   expect(markers.size).toBe(0);
 
@@ -958,14 +1653,12 @@ test('저장소 오류가 있어도 안내를 볼 수 있고 쓰기가 실패한
   expect(await screen.findByRole('header', { name: '아이의 하루를 들어주는 마음 친구, 도담이' })).toBeVisible();
 });
 
-test('마이크 안내 중 앱 상태가 바뀌어도 같은 안내를 유지하고 복귀 조회는 한 번만 한다', async () => {
+test('권한 안내 중 앱 상태가 바뀌어도 같은 안내를 유지하고 복귀 조회는 한 번만 한다', async () => {
   const changeAppState = observeAppState();
   const fetchCall = realFetch(response(200, { data: account }), response(200, { data: account }));
   await render(<App />);
   await finishSplash();
-  await fireEvent.press(await screen.findByRole('button', { name: '다음' }));
-  await fireEvent.press(screen.getByRole('button', { name: '다음' }));
-  await fireEvent.press(screen.getByRole('button', { name: '시작하기' }));
+  await openOnboardingPermissions();
 
   await changeAppState('inactive');
   await changeAppState('active');
@@ -1204,7 +1897,8 @@ test.each([200, 401])('로그아웃 전 홈 %s 본문이 늦어도 새 계정 �
   await waitFor(() => expect(body.wait).toHaveBeenCalledTimes(1));
 
   await fireEvent.press(screen.getByRole('button', { name: '로그아웃' }));
-  expect(await screen.findByText('로그아웃 중')).toBeVisible();
+  expect(await screen.findByRole('progressbar', { name: '로그아웃 중' })).toBeBusy();
+  expect(screen.getByText('잠시만 기다려 주세요')).toBeVisible();
   expect(screen.queryByText(firstDays)).not.toBeOnTheScreen();
   await act(() => { logout.release(); });
   await expectBlankLogin();
@@ -1361,7 +2055,7 @@ test('첫 실행에서 임시 보호자 계정으로 로그인에 성공한 뒤 
   });
   await render(<App />);
   await finishSplash();
-  await skipMicrophoneFromOnboarding();
+  await skipOnboardingPermissions();
   expect(await screen.findByRole('header', { name: '보호자 로그인' })).toBeVisible();
   expect(server.calls('/home')).toHaveLength(0);
 

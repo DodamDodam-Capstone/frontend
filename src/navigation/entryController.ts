@@ -31,6 +31,7 @@ type EntryAttempt = {
   context: AuthContext;
   registrationAccountId?: string;
   account?: EntryRoute | EntryError;
+  accountCheck?: Promise<void>;
   csrf?: { kind: 'ready' } | EntryError;
   expired?: boolean;
 };
@@ -104,7 +105,8 @@ export function createEntryController(
   let homeRetry: (HomeIdentity & { retryAt: number }) | undefined;
   let loginPending = false;
   let loginRetryAt = 0;
-  let loginFeedback: LoginFeedback | undefined;
+  // 공개 화면을 복원할 수 있는 경우만 세션 조회 실패를 화면 안에서 처리한다.
+  let entryMode: 'checking' | 'public' | 'protected' = 'checking';
   let logoutPending = false;
   let logoutRetryAt = 0;
   let logoutFeedback: string | undefined;
@@ -143,11 +145,21 @@ export function createEntryController(
   function openSignup() {
     if (!mounted || suspended || !isForegroundGeneration() || snapshot.kind !== 'route'
       || snapshot.route !== ROUTES.login || signup || loginPending || logoutPending || loginCsrfRecovery) return;
+    const signupMount = mountId;
     const flow: EmailVerificationFlow = createEmailVerification(client, 'SIGNUP', {
       isActive: () => mounted && !suspended && isForegroundGeneration() && signup === flow
         && snapshot.kind === 'route' && snapshot.signup === flow,
+      // /me 401은 조회를 종료하지만 이전 문맥에서 시작한 CSRF는 아직 끝나지 않을 수 있다.
+      // 그 응답의 제한을 반영한 뒤 새 문맥에서만 번호 확인·재전송을 준비한다.
+      entryAccount: () => currentAttempt?.accountCheck ?? entryCsrf,
       entryCsrf: () => entryCsrf,
       onCsrfLimited: (deadline, announce) => waitToRetryLogin(deadline, true, announce),
+      onDetachedCsrfLimited: deadline => {
+        if (mounted && !suspended && mountId === signupMount && isForegroundGeneration() && signup !== flow
+          && snapshot.kind === 'route' && snapshot.route === ROUTES.login) {
+          waitToRetryLogin(deadline, true, false);
+        }
+      },
     });
     flow.deferUntil(retryAt);
     flow.deferUntil(signupIssueRetryAt, 'issue');
@@ -204,13 +216,9 @@ export function createEntryController(
     const loginState = next.kind === 'route' && next.route === ROUTES.login ? {
       ...loginControls(),
       ...(signup ? { signup } : {}),
-      ...(loginFeedback ? { loginFeedback } : {}),
     } : undefined;
-    if (next.kind === 'route') {
-      loginFeedback = undefined;
-      if (homeRetry && (next.child?.accountId !== homeRetry.accountId
-        || next.child?.childId !== homeRetry.childId)) homeRetry = undefined;
-    }
+    if (next.kind === 'route' && homeRetry && (next.child?.accountId !== homeRetry.accountId
+      || next.child?.childId !== homeRetry.childId)) homeRetry = undefined;
     homeIdentity = next.kind === 'route' ? next.child : undefined;
     const controls = next.kind === 'route' ? loginState ?? logoutControls() : undefined;
     setSnapshot(next.kind === 'route' ? {
@@ -274,7 +282,20 @@ export function createEntryController(
     });
   }
 
+  function showPublicEntry() {
+    if (snapshot.kind !== 'route' || snapshot.route !== ROUTES.login) {
+      publish({ kind: 'route', route: ROUTES.login });
+    }
+  }
+
+  function completeOnboarding() {
+    if (!mounted || entryMode === 'protected') return;
+    entryMode = 'public';
+    if (!suspended && isForegroundGeneration()) showPublicEntry();
+  }
+
   function confirmSignedOut() {
+    entryMode = 'public';
     cancelAttempt();
     clearRegistration();
     logoutFeedback = undefined;
@@ -305,6 +326,11 @@ export function createEntryController(
     // 계정 응답을 기다리는 동안 CSRF 실패는 알리되, 보호 화면은 두 결과가 모두 준비된 뒤에 결정한다.
     client.commitIfCurrent(attempt.context, () => {
       retryAt = Math.max(retryAt, failure?.retryAt ?? 0);
+      if (failure && entryMode === 'public') {
+        // 조회 불가는 세션 만료가 아니다. 입력 중인 폼과 인증 문맥을 그대로 둔다.
+        if (account) showPublicEntry();
+        return;
+      }
       publish(next);
     });
   }
@@ -337,7 +363,11 @@ export function createEntryController(
           publishAttempt(attempt);
           return;
         }
-        if (route) discardSignup();
+        if (route) {
+          entryMode = 'protected';
+          discardSignup();
+          if (!attempt.csrf && snapshot.kind === 'route' && snapshot.route === ROUTES.login) publish(loading);
+        }
         attempt.account = route ?? rateLimit(decision, receivedAt) ?? {
           kind: 'error', reason: decision.kind === 'auth_state_unavailable' ? 'auth_state_unavailable' : 'invalid_response',
         };
@@ -360,12 +390,18 @@ export function createEntryController(
       return;
     }
     if (retryAt > Date.now()) {
+      if (entryMode === 'public' && nextGeneration >= 0) {
+        generation = nextGeneration;
+        showPublicEntry();
+        return;
+      }
       if (snapshot.kind !== 'error' || snapshot.retryAt !== retryAt) {
         publish({ kind: 'error', reason: 'rate_limited', retryAt });
       }
       return;
     }
-    discardAttempt();
+    if (entryMode === 'public' && snapshot.kind === 'route' && snapshot.route === ROUTES.login) cancelAttempt();
+    else discardAttempt();
     // 복귀가 먼저 처리되어도 인증 전환이 끝날 때까지 계정 조회를 보류한다.
     generation = nextGeneration;
     if (loginPending || generation < 0) return;
@@ -399,7 +435,9 @@ export function createEntryController(
         publishAttempt(attempt);
       });
       entryCsrf = csrf;
-      await Promise.race([Promise.all([csrf, checkAccount(attempt)]), cancelled]);
+      const account = checkAccount(attempt);
+      attempt.accountCheck = Promise.race([account, cancelled]);
+      await Promise.race([Promise.all([csrf, account]), cancelled]);
     } finally {
       if (currentAttempt === attempt) currentAttempt = undefined;
     }
@@ -407,6 +445,7 @@ export function createEntryController(
 
   function start(): Promise<void> {
     mounted = true;
+    entryMode = 'checking';
     return refresh();
   }
 
@@ -415,7 +454,6 @@ export function createEntryController(
     suspended = true;
     signup?.suspend();
     registrationOperation = undefined;
-    loginFeedback = undefined;
     // 화면이 바뀌어도 동일 세션의 로그아웃 또는 토큰 재획득 결과는 이어 받는다.
     if (!logoutPending && !retryingLogoutCsrf) client.discardRequestContexts();
     cancelAttempt();
@@ -426,7 +464,13 @@ export function createEntryController(
   async function resume() {
     if (!suspended) return;
     suspended = false;
-    if (snapshot.kind !== 'error') await refresh();
+    if (snapshot.kind === 'error') {
+      // 기존 오류를 자동 재조회하지 않아도 온보딩 완료는 현재 전경에서 처리한다.
+      generation = readForegroundGeneration();
+      if (entryMode === 'public' && generation >= 0) showPublicEntry();
+      return;
+    }
+    await refresh();
   }
 
   function reenterTask(returnedGeneration: number) {
@@ -451,15 +495,21 @@ export function createEntryController(
     loginPending = true;
     let result;
     try {
-      if (entryCsrf) await entryCsrf;
+      // 온보딩이 먼저 끝났어도 이미 로그인된 계정의 진입이 로그인 POST보다 우선한다.
+      if (currentAttempt?.accountCheck) await currentAttempt.accountCheck;
+      if (entryCsrf && isSameForm()) await entryCsrf;
       if (loginRetryAt > Date.now() && isSameForm()) {
         return { message: '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.', retryAt: loginRetryAt };
       }
-      if (isSameForm()) result = await submitEmailLogin(client, email, password);
+      if (isSameForm()) {
+        result = await submitEmailLogin(client, email, password, () => isSameForm() && loginRetryAt <= Date.now());
+      }
     } finally {
       loginPending = false;
     }
     if (!mounted) return;
+    if (!result && entryMode === 'protected') return;
+    if (result?.kind === 'accepted') entryMode = 'protected';
     if (result?.kind === 'rejected') {
       if (result.retryAt !== undefined) waitToRetryLogin(result.retryAt, result.csrfLimited);
       if (isSameForm()) return { ...result.feedback, retryAt: result.retryAt };
@@ -470,7 +520,10 @@ export function createEntryController(
         : { kind: 'error', reason: 'rate_limited', retryAt });
       return;
     } else if (result?.kind === 'uncertain' && isSameForm()) {
-      loginFeedback = result.feedback;
+      // POST 결과가 유실됐어도 입력을 유지하고 GET으로만 세션을 대조한다.
+      await refresh();
+      if (isSameForm()) return result.feedback;
+      return;
     }
 
     // 화면이 이미 사라졌어도 현재 진입이 조회를 이어 간다. 네이티브가 먼저
@@ -554,7 +607,6 @@ export function createEntryController(
     suspended = false;
     mountId += 1;
     entryCsrf = undefined;
-    loginFeedback = undefined;
     logoutFeedback = undefined;
     showSignedOutOnResume = false;
     loginCsrfRecovery = false;
@@ -680,7 +732,7 @@ export function createEntryController(
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    start, suspend, resume, reenterTask, refresh, retry, stop, receiveProtectedAuthResult, submitLogin, submitLogout, retryLogoutCsrf,
+    start, completeOnboarding, suspend, resume, reenterTask, refresh, retry, stop, receiveProtectedAuthResult, submitLogin, submitLogout, retryLogoutCsrf,
     openSignup, closeSignup, isHomeVisitCurrent, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
   };
 }

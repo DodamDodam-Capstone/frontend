@@ -5,7 +5,8 @@ import { AppText } from '../components/AppText';
 import { Button } from '../components/Button';
 import { ErrorMessage } from '../components/ErrorMessage';
 import { TextField } from '../components/TextField';
-import { useRetryWaiting } from '../components/useRetryWaiting';
+import { AuthNotice } from './AuthNotice';
+import { useVerificationClock } from './VerificationPanel';
 import { colors, fonts, typography } from '../theme/tokens';
 import type { LoginFeedback } from './emailLogin';
 
@@ -21,7 +22,7 @@ type LoginScreenProps = {
 };
 
 const symbol = require('../../assets/images/login/symbol.png');
-const requestLimited = '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.';
+const rateLimitMessage = '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.';
 
 function LoginFrame({ children }: { children: ReactNode }) {
   return (
@@ -65,7 +66,9 @@ export function LoginScreen({ submit, retryAt, initialFeedback, blocked = false,
   const passwordInput = useRef<TextInput>(null);
   const inFlight = useRef(false);
   const mounted = useRef(false);
-  const waiting = useRetryWaiting(retryAt);
+  const now = useVerificationClock(undefined, undefined, undefined, retryAt);
+  const seconds = Math.max(0, Math.ceil(((retryAt ?? now) - now) / 1000));
+  const waiting = seconds > 0;
   const signupDisabled = !openSignup || submitting || blocked || !!retrySecurity;
 
   useEffect(() => {
@@ -99,10 +102,12 @@ export function LoginScreen({ submit, retryAt, initialFeedback, blocked = false,
     }
   }
 
-  const message = waiting ? requestLimited : retrySecurity ? '보안 확인을 완료하지 못했어요.'
-    : feedback?.retryAt === undefined ? feedback?.message : undefined;
+  const message = waiting ? '요청이 많아요. ' + seconds + '초 후에 다시 시도해 주세요.'
+    : retrySecurity ? '인터넷 연결을 확인한 뒤 다시 시도해 주세요.'
+    : feedback?.retryAt !== undefined ? undefined
+      : feedback?.message === rateLimitMessage ? '요청이 많아요. 잠시 후 다시 시도해 주세요.' : feedback?.message;
   const credentialError = !waiting && !retrySecurity && feedback?.kind === 'credentials' && message;
-  const fieldErrors = feedback?.fields;
+  const fieldErrors = feedback?.fields ?? (credentialError ? { email: message, password: message } : undefined);
   const inlineMessage = fieldErrors?.email && fieldErrors.password ? message : fieldErrors?.email ?? fieldErrors?.password ?? message;
   return (
     <LoginFrame>
@@ -111,21 +116,21 @@ export function LoginScreen({ submit, retryAt, initialFeedback, blocked = false,
           onChangeText={(value) => { setEmail(value); clearFieldError('email'); }}
           keyboardType="email-address" autoComplete="username" autoCapitalize="none" autoCorrect={false}
           returnKeyType="next" submitBehavior="submit" onSubmitEditing={() => { passwordInput.current?.focus(); }}
-          error={fieldErrors?.email} showMessage={false} disabled={submitting} />
+          authError error={fieldErrors?.email} showMessage={false} disabled={submitting} />
         <TextField ref={passwordInput} label="비밀번호" placeholder="비밀번호를 입력해주세요." value={password}
           onChangeText={(value) => { setPassword(value); clearFieldError('password'); }}
           secureTextEntry autoComplete="current-password" autoCapitalize="none" autoCorrect={false}
           returnKeyType="go" onSubmitEditing={() => { void submitForm(); }}
-          error={fieldErrors?.password} showMessage={false} disabled={submitting} />
+          authError error={fieldErrors?.password} showMessage={false} disabled={submitting} />
       </View>
-      <View style={styles.helpRow}>
-        {credentialError && inlineMessage && <ErrorMessage message={inlineMessage} inline />}
+      <View style={[styles.helpRow, !credentialError && message && styles.aboveNotice]}>
+        {credentialError && inlineMessage && <AuthNotice message={inlineMessage} start />}
         <Pressable accessibilityRole="button" accessibilityState={{ disabled: true }} disabled style={[styles.reset, styles.unavailable]}>
           <AppText style={styles.resetLabel}>비밀번호를 잊으셨나요?</AppText>
         </Pressable>
       </View>
-      <View style={styles.actions}>
-        {!credentialError && message && <ErrorMessage message={message} />}
+      <View style={[styles.actions, !credentialError && message && styles.noticeActions]}>
+        {!credentialError && message && <AuthNotice message={message} countdown={waiting} />}
         <Button label="로그인" onPress={() => { void submitForm(); }} loading={submitting}
           disabled={waiting || blocked || !!retrySecurity} />
         {retrySecurity && <Button label="보안 확인 다시 시도" variant="secondary" disabled={waiting} loading={blocked}
@@ -165,6 +170,8 @@ const styles = StyleSheet.create({
   title: { ...typography.title, color: colors.textPrimary, textAlign: 'center' },
   fields: { gap: 16 },
   helpRow: { flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 44, marginTop: 12 },
+  aboveNotice: { marginTop: 2 },
+  noticeActions: { marginTop: 0 },
   reset: { minHeight: 44, maxWidth: '48%', marginLeft: 'auto', justifyContent: 'center' },
   resetLabel: {
     ...typography.label, fontFamily: fonts.regular, color: colors.textSecondary, textAlign: 'right', textDecorationLine: 'underline',

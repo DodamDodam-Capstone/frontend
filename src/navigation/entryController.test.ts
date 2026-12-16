@@ -502,3 +502,321 @@ it('가입에서 나갔다 다시 들어가도 서버가 지정한 재시도 시
     now.mockRestore();
   }
 });
+
+describe('SCRUM-204 공개 인증 화면 복구', () => {
+  it('온보딩 완료 시 계정 조회가 느려도 로그인 폼을 열고 연결 실패 시 같은 방문을 유지한다', async () => {
+    const me = deferred<Response>();
+    const fetchImpl = jest.fn<ApiFetch>(async url => {
+      if (url.endsWith('/auth/me')) await me.promise;
+      throw new Error('offline');
+    });
+    const api = client(fetchImpl);
+    const entry = controllerForTest(api);
+    const checking = entry.start();
+    const context = api.captureCurrentContext();
+    entry.completeOnboarding();
+    const form = entry.getSnapshot();
+    expect(form).toMatchObject({ kind: 'route', route: '/login' });
+    me.resolve(json({}));
+    await checking;
+    expect(entry.getSnapshot()).toBe(form);
+    expect(api.isCurrentContext(context)).toBe(true);
+    expect(await entry.submitLogin(account.email, 'pass')).toEqual({
+      message: '인터넷 연결을 확인한 뒤 다시 시도해 주세요.', retryAt: undefined,
+    });
+    expect(fetchImpl.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(0);
+  });
+
+  it('온보딩보다 먼저 실패한 조회도 첫 완료 시에만 공개 로그인으로 대체한다', async () => {
+    const entry = controllerForTest(client(async () => { throw new Error('offline'); }));
+    await entry.start();
+    expect(entry.getSnapshot().kind).toBe('error');
+    entry.completeOnboarding();
+    expect(entry.getSnapshot()).toMatchObject({ kind: 'route', route: '/login' });
+  });
+
+  it.each(['login', 'signup'])('온보딩 완료 후 %s 요청보다 늦은 계정 확인이 우선하며 CSRF가 준비돼야 홈을 연다', async action => {
+    const me = deferred<Response>();
+    const security = deferred<Response>();
+    const requested = deferred<void>();
+    const fetchImpl = jest.fn<ApiFetch>(async url => {
+      if (url.endsWith('/csrf')) return security.promise;
+      requested.resolve();
+      return me.promise;
+    });
+    const entry = controllerForTest(client(fetchImpl));
+    const checking = entry.start();
+    await requested.promise;
+    entry.completeOnboarding();
+    async function issue() {
+      entry.openSignup();
+      const state = entry.getSnapshot();
+      if (state.kind !== 'route' || !state.signup) throw new Error('missing signup');
+      state.signup.setEmail(account.email);
+      state.signup.openEmail();
+      await state.signup.issue();
+      expect(state.signup.getSnapshot().email).toBe('');
+    }
+    const submission = action === 'login' ? entry.submitLogin(account.email, 'pass') : issue();
+    me.resolve(json({ data: { ...account, childId } }));
+    await submission;
+    expect(entry.getSnapshot()).toEqual({ kind: 'loading' });
+    security.resolve(csrf());
+    await checking;
+    expect(entry.getSnapshot()).toMatchObject({ kind: 'route', route: '/home', childId });
+    expect(fetchImpl.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'GET']);
+  });
+
+  it('로그인 자체 CSRF 발급 중 화면을 떠나면 이전 비밀번호를 전송하지 않는다', async () => {
+    const waiting = deferred<void>();
+    const security = deferred<Response>();
+    let csrfCount = 0;
+    let generation = 0;
+    const fetchImpl = jest.fn<ApiFetch>(async url => {
+      if (url.endsWith('/me')) return error(401, 'AUTHENTICATION_REQUIRED');
+      if (++csrfCount === 2) {
+        waiting.resolve();
+        return security.promise;
+      }
+      return csrf();
+    });
+    const entry = controllerForTest(client(fetchImpl), () => generation);
+    await entry.start();
+    const login = entry.submitLogin(account.email, 'pass');
+    await waiting.promise;
+    entry.suspend();
+    generation++;
+    await entry.resume();
+    security.resolve(csrf());
+    await login;
+    expect(fetchImpl.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(0);
+    expect(entry.getSnapshot()).toMatchObject({ kind: 'route', route: '/login', generation });
+  });
+
+  it('로그인 POST 유실 뒤 조회 실패는 같은 입력 화면에서 알리고 사용자 재시도로만 다시 전송한다', async () => {
+    let posts = 0;
+    const entry = controllerForTest(client(async url => {
+      if (url.endsWith('/csrf')) return csrf();
+      if (url.endsWith('/login')) posts++;
+      if (posts === 0) return error(401, 'AUTHENTICATION_REQUIRED');
+      if (posts === 1) throw new Error('offline');
+      return json({ data: account });
+    }));
+    await entry.start();
+    const form = entry.getSnapshot();
+    expect(await entry.submitLogin(account.email, 'pass')).toEqual({ message: '인터넷 연결을 확인한 뒤 다시 시도해 주세요.' });
+    expect(entry.getSnapshot()).toBe(form);
+    expect(posts).toBe(1);
+    await entry.submitLogin(account.email, 'pass');
+    expect(posts).toBe(2);
+    expect(entry.getSnapshot()).toMatchObject({ kind: 'route', route: '/children/register' });
+  });
+
+  it('인증번호 입력 중 메일 앱에서 오프라인 복귀한 뒤 계정이 확인되면 가입 정보를 지운다', async () => {
+    let generation = 0;
+    const entry = controllerForTest(client(async url => {
+      if (url.endsWith('/csrf')) return csrf();
+      if (url.endsWith('/email-verifications')) return json({ data: {
+        challengeId: requestId, expiresAt: '2099-01-01T00:00:00+09:00',
+      } });
+      if (!generation) return error(401, 'AUTHENTICATION_REQUIRED');
+      if (generation === 1) throw new Error('offline');
+      return json({ data: account });
+    }), () => generation);
+    await entry.start();
+    entry.openSignup();
+    const state = entry.getSnapshot();
+    if (state.kind !== 'route' || !state.signup) throw new Error('missing signup');
+    const flow = state.signup;
+    flow.setEmail(account.email);
+    flow.openEmail();
+    await flow.issue();
+    flow.setCodeDraft('012');
+    const draft = flow.getSnapshot();
+    entry.suspend();
+    generation++;
+    await entry.resume();
+    expect(entry.getSnapshot()).toMatchObject({ kind: 'route', route: '/login', generation, signup: flow });
+    expect(flow.getSnapshot()).toEqual(draft);
+    expect(draft.codeDraft).toBe('012');
+    entry.suspend();
+    generation++;
+    await entry.resume();
+    expect(entry.getSnapshot()).toMatchObject({ kind: 'route', route: '/children/register', generation });
+    expect(flow.getSnapshot()).toEqual({ step: 'form', busy: false, email: '' });
+  });
+});
+
+describe('온보딩과 메일 인증 복귀 순서', () => {
+  it.each(['저장 중 복귀', '백그라운드 저장 완료'])('오프라인 첫 조회 실패 후 %s 시 새 세대에서 로그인한다', async timing => {
+    let generation = 0;
+    const fetchImpl = jest.fn<ApiFetch>(async () => { throw new Error('offline'); });
+    const entry = controllerForTest(client(fetchImpl), () => generation);
+    await entry.start();
+    expect(entry.getSnapshot().kind).toBe('error');
+    entry.suspend();
+    if (timing === '백그라운드 저장 완료') entry.completeOnboarding();
+    generation++;
+    await entry.resume();
+    if (timing === '저장 중 복귀') entry.completeOnboarding();
+    expect(entry.getSnapshot()).toMatchObject({ kind: 'route', route: '/login', generation });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(await entry.submitLogin(account.email, 'pass')).toMatchObject({ message: '인터넷 연결을 확인한 뒤 다시 시도해 주세요.' });
+    expect(fetchImpl.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(0);
+  });
+
+  it('보호 경로의 조회 실패는 복귀 후에도 자동 재시도 없이 오류를 유지한다', async () => {
+    let generation = 0;
+    const fetchImpl = jest.fn<ApiFetch>(async url => {
+      if (url.endsWith('/csrf')) return csrf();
+      if (generation) throw new Error('offline');
+      return json({ data: account });
+    });
+    const entry = controllerForTest(client(fetchImpl), () => generation);
+    await entry.start();
+    entry.suspend();
+    generation++;
+    await entry.resume();
+    const previous = entry.getSnapshot();
+    expect(previous).toMatchObject({ kind: 'error', reason: 'request_failed' });
+    entry.suspend();
+    generation++;
+    await entry.resume();
+    expect(entry.getSnapshot()).toBe(previous);
+    expect(fetchImpl.mock.calls.filter(([url]) => url.endsWith('/me'))).toHaveLength(2);
+  });
+
+  it.each(['success', 'limited', 'expired', 'cancelled', 'native'])('복귀 401 뒤 늦은 이전 CSRF %s 결과를 기다리고 현재 요청만 보낸다', async outcome => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(Date.parse('2030-10-01T01:00:00Z'));
+      const previous = deferred<Response>();
+      let csrfRequests = 0;
+      const token = (value: string) => json({ headerName: 'X-XSRF-TOKEN', parameterName: '_csrf', token: value });
+      const fetchImpl = jest.fn<ApiFetch>(async url => {
+        if (url.endsWith('/csrf')) return ++csrfRequests === 3 ? previous.promise : token('current');
+        if (url.endsWith('/me')) return error(401, 'AUTHENTICATION_REQUIRED');
+        if (url.endsWith('/verify')) return error(400, 'VERIFICATION_INVALID');
+        return json({ data: { challengeId: requestId, expiresAt: '2030-10-01T10:01:00+09:00' } });
+      });
+      let generation = 0;
+      const entry = controllerForTest(client(fetchImpl), () => generation);
+      await entry.start();
+      entry.openSignup();
+      const state = entry.getSnapshot();
+      if (state.kind !== 'route' || !state.signup) throw new Error('missing signup');
+      const flow = state.signup;
+      flow.setEmail(account.email);
+      flow.openEmail();
+      await flow.issue();
+      flow.setCodeDraft('012345');
+      // 첫 복귀의 401로 기존 캐시가 무효화되어 다음 복귀에서 CSRF GET과 /me가 병행된다.
+      entry.suspend();
+      await entry.resume();
+      entry.suspend();
+      await entry.resume();
+      expect(csrfRequests).toBe(3);
+      const checking = flow.verify('012345');
+      const checks = () => fetchImpl.mock.calls.filter(([url]) => url.endsWith('/verify'));
+      expect(checks()).toHaveLength(0);
+      if (outcome === 'expired') jest.advanceTimersByTime(60_000);
+      if (outcome === 'cancelled') entry.suspend();
+      if (outcome === 'native') generation++;
+      previous.resolve(outcome === 'limited' ? error(429, 'RATE_LIMITED', { 'Retry-After': '11' }) : token('old'));
+      await checking;
+      expect(csrfRequests).toBe(outcome === 'success' ? 4 : 3);
+      expect(checks()).toHaveLength(outcome === 'success' ? 1 : 0);
+      if (outcome === 'success') expect(new Headers(checks()[0][1].headers).get('X-XSRF-TOKEN')).toBe('current');
+      if (outcome === 'limited') expect(flow.getSnapshot()).toMatchObject({
+        issueRetryAt: Date.now() + 11_000, verifyRetryAt: Date.now() + 11_000, codeDraft: '012345',
+      });
+      if (outcome === 'expired') expect(flow.getSnapshot()).toMatchObject({ step: 'email', reissue: true });
+      if (outcome === 'native') entry.suspend();
+      if (outcome === 'cancelled' || outcome === 'native') {
+        expect(flow.getSnapshot()).toMatchObject({ step: 'code', codeDraft: '012345' });
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('가입 화면 종료 뒤 도착한 공통 CSRF 제한', () => {
+  const now = 1_900_000_000_000;
+  afterEach(() => { jest.restoreAllMocks(); });
+
+  async function leaveSignup() {
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+    const late = deferred<Response>();
+    let csrfCount = 0;
+    const send = jest.fn<ApiFetch>(async url => {
+      if (url.endsWith('/csrf')) return ++csrfCount === 3 ? late.promise : csrf();
+      if (url.endsWith('/me')) return error(401, 'AUTHENTICATION_REQUIRED');
+      if (url.endsWith('/login')) return json({ data: account });
+      return json({ data: { challengeId: requestId, expiresAt: '2099-01-01T00:00:00+09:00' } });
+    });
+    const api = client(send);
+    const entry = controllerForTest(api);
+    await entry.start();
+    function enter(email: string) {
+      entry.openSignup();
+      const state = entry.getSnapshot();
+      if (state.kind !== 'route' || !state.signup) throw new Error('missing signup');
+      state.signup.setEmail(email);
+      state.signup.openEmail();
+      return state.signup;
+    }
+    const old = enter(account.email);
+    await old.issue();
+    const checking = old.verify('012345');
+    expect(csrfCount).toBe(3);
+    old.closeDialog();
+    entry.closeSignup(old);
+    await checking;
+    async function release() {
+      late.resolve(error(429, 'RATE_LIMITED', { 'Retry-After': '7' }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    return { old, entry, api, enter, release, send, clock };
+  }
+
+  it.each(['이전', '이후'])('429 도착 %s에 재가입해도 기한 뒤 직접 누를 때만 새 번호를 발급한다', async timing => {
+    const { old, entry, enter, release, send, clock } = await leaveSignup();
+    const email = 'new@example.test';
+    if (timing === '이후') await release();
+    const next = enter(email);
+    if (timing === '이전') await release();
+    expect(old.getSnapshot()).toEqual({ step: 'form', email: '', busy: false });
+    expect(entry.getSnapshot()).toMatchObject({ route: '/login', loginRetryAt: now + 7000 });
+    expect(next.getSnapshot()).toMatchObject({
+      step: 'email', email, issueRetryAt: now + 7000, verifyRetryAt: now + 7000, signupRetryAt: now + 7000,
+    });
+    expect(next.getSnapshot().challengeId).toBeUndefined();
+    const before = send.mock.calls.length;
+    clock.mockReturnValue(now + 6999);
+    await next.issue();
+    clock.mockReturnValue(now + 7000);
+    next.syncTime();
+    expect(send).toHaveBeenCalledTimes(before);
+    await next.issue();
+    expect(next.getSnapshot().step).toBe('code');
+    expect(send.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(2);
+    expect(send.mock.calls.some(([url]) => url.endsWith('/verify'))).toBe(false);
+  });
+
+  it.each(['expire', 'discard', 'transition', 'remount'])('%s 후 이전 제한을 로그인과 새 가입 흐름에 적용하지 않는다', async change => {
+    const { old, entry, api, enter, release } = await leaveSignup();
+    if (change === 'expire') api.expireIfCurrent(api.captureCurrentContext(), () => undefined);
+    if (change === 'discard') api.discardRequestContexts();
+    const login = change === 'transition' ? api.authTransition({ method: 'POST', path: '/auth/login' }, () => 'changed') : undefined;
+    if (change === 'remount') entry.stop();
+    await release();
+    if (login) await login;
+    if (change === 'remount') await entry.start();
+    const next = enter('new@example.test');
+    expect(entry.getSnapshot()).not.toHaveProperty('loginRetryAt');
+    expect(next.getSnapshot().issueRetryAt).toBeUndefined();
+    expect(next.getSnapshot().verifyRetryAt).toBeUndefined();
+    expect(old.getSnapshot()).toEqual({ step: 'form', email: '', busy: false });
+  });
+});
