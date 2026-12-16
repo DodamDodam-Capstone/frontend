@@ -154,3 +154,19 @@ describe('SCRUM-172 이메일 로그인 API 연결', () => {
     expect(requests()).toEqual([csrfGet, loginPost, csrfGet]);
   });
 });
+
+it.each(['preflight', 'post', 'recover'] as const)('연결 실패 %s 단계에 맞춰 전송 여부를 구분하고 자동 재전송하지 않는다', async phase => {
+  const offline = () => { throw new Error('offline'); };
+  const { api, requests } = client(
+    phase === 'preflight' ? offline : () => csrf('before'),
+    phase === 'post' ? offline : () => error(403, 'CSRF_INVALID'),
+    offline,
+  );
+  const result = await submitEmailLogin(api, account.email, 'x');
+  expect(result).toMatchObject({
+    kind: phase === 'post' ? 'uncertain' : 'rejected',
+    feedback: { message: '인터넷 연결을 확인한 뒤 다시 시도해 주세요.' },
+  });
+  expect(requests()).toEqual(phase === 'preflight' ? [csrfGet]
+    : phase === 'post' ? [csrfGet, loginPost] : [csrfGet, loginPost, csrfGet]);
+});

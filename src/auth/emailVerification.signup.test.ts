@@ -203,7 +203,8 @@ it('keeps a manual retry available after 403 CSRF recovery without replaying sig
   signup.mockResolvedValueOnce(error(403, 'CSRF_INVALID'));
   await flow.submitSignup(password, password);
   expect(flow.getSnapshot().step).toBe('verified');
-  expect(csrf).toHaveBeenCalledTimes(2);
+  // 최초 발급과 확인 직전 조회, 가입 403 뒤 복구가 각각 한 번이다.
+  expect(csrf).toHaveBeenCalledTimes(3);
   expect(signup).toHaveBeenCalledTimes(1);
   await flow.submitSignup(password, password);
   expect(flow.getSnapshot().signupStatus).toBe('complete');

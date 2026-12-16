@@ -5,7 +5,8 @@ import {
 } from 'react-native';
 
 import { AppText } from '../components/AppText';
-import { ErrorMessage } from '../components/ErrorMessage';
+import { Button } from '../components/Button';
+import { AuthNotice } from './AuthNotice';
 import { TextField } from '../components/TextField';
 import { colors, fonts, typography } from '../theme/tokens';
 import type { EmailVerificationFlow } from './emailVerification';
@@ -14,16 +15,17 @@ import { SignupProgress } from './SignupProgress';
 import { validateSignupPassword } from './signupPassword';
 import { VerificationPanel, useVerificationClock } from './VerificationPanel';
 
-type ScreenFlow = Pick<EmailVerificationFlow, 'getSnapshot' | 'subscribe' | 'setEmail' | 'clearInvalidEmail' | 'openEmail' | 'issue' |
-  'verify' | 'closeDialog' | 'finish' | 'syncTime' | 'submitSignup'>;
+type ScreenFlow = Pick<EmailVerificationFlow, 'getSnapshot' | 'subscribe' | 'setEmail' | 'openEmail' | 'issue' |
+  'verify' | 'closeDialog' | 'finish' | 'syncTime' | 'submitSignup'> & Partial<Pick<EmailVerificationFlow, 'setCodeDraft'>>;
 type SignupSnapshot = ReturnType<ScreenFlow['getSnapshot']>;
 
-function SignupPasswordForm({ state, now, scroll, onSubmit, onBack }: {
+function SignupPasswordForm({ state, now, scroll, onSubmit, onBack, changeEmail }: {
   state: SignupSnapshot;
   now: number;
   scroll: RefObject<ScrollView | null>;
   onSubmit: ScreenFlow['submitSignup'];
   onBack: () => void;
+  changeEmail: () => void;
 }) {
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
@@ -36,7 +38,8 @@ function SignupPasswordForm({ state, now, scroll, onSubmit, onBack }: {
   const mismatch = confirmation !== '' && confirmation !== password ? '비밀번호가 일치하지 않아요.' : undefined;
   const canSubmit = canEdit && password !== '' && !passwordError && confirmation === password
     && (state.signupRetryAt ?? 0) <= now;
-  const canGoToLogin = state.signupStatus === 'exists' || state.signupStatus === 'uncertain';
+  const duplicate = state.signupStatus === 'exists';
+  const passwordMessage = passwordError ?? (edited ? undefined : state.signupPasswordError);
   const scrollToFocusedPassword = useCallback(() => {
     if (!Keyboard.isVisible()) return;
     requestAnimationFrame(() => {
@@ -66,25 +69,28 @@ function SignupPasswordForm({ state, now, scroll, onSubmit, onBack }: {
           secureTextEntry autoCapitalize="none" autoCorrect={false} autoComplete="new-password"
           returnKeyType="next" submitBehavior="submit" onSubmitEditing={() => confirmationInput.current?.focus()}
           onFocus={scrollToFocusedPassword}
-          disabled={!canEdit} error={passwordError ?? (edited ? undefined : state.signupPasswordError)} />
+          disabled={!canEdit} authError showMessage={false} error={passwordMessage} />
+        {passwordMessage && <AuthNotice start message={passwordMessage} />}
         <TextField ref={confirmationInput} label="비밀번호 확인" value={confirmation}
           placeholder="같은 비밀번호를 다시 입력해 주세요." onChangeText={setConfirmation}
           secureTextEntry autoCapitalize="none" autoCorrect={false} autoComplete="off"
-          returnKeyType="done" onFocus={scrollToFocusedPassword} disabled={!canEdit} error={mismatch} />
-        {state.signupMessage && <ErrorMessage message={state.signupMessage} />}
+          returnKeyType="done" onFocus={scrollToFocusedPassword} disabled={!canEdit} authError showMessage={false} error={mismatch} />
+        {mismatch && <AuthNotice start message={mismatch} />}
+        {!duplicate && state.signupStatus !== 'uncertain' && state.signupMessage && <AuthNotice message={state.signupMessage} />}
       </View>
       <View style={styles.footer}>
         <View style={styles.footerActions}>
-          <Pressable accessibilityRole="button" onPress={onBack} style={styles.backAction}>
-            <AppText style={styles.backText}>{canGoToLogin ? '로그인하기' : '뒤로 가기'}</AppText>
+          <Pressable accessibilityRole="button" onPress={duplicate ? changeEmail : onBack} style={styles.backAction}>
+            <AppText style={styles.backText}>{duplicate ? '다른 이메일 사용' : '뒤로 가기'}</AppText>
           </Pressable>
+          {duplicate ? <Button label="로그인하기" onPress={onBack} /> :
           <Pressable accessibilityRole="button" disabled={!canSubmit}
             accessibilityState={{ disabled: !canSubmit, busy: submitting }}
             style={({ pressed }) => [styles.createAction, !canSubmit && styles.createDisabled,
               pressed && canSubmit && styles.createPressed]} onPress={submit}>
             {submitting && <ActivityIndicator color={colors.surfaceWhite} accessible={false} />}
             <AppText style={styles.createText}>{submitting ? '계정 만드는 중' : '계정 만들기'}</AppText>
-          </Pressable>
+          </Pressable>}
         </View>
       </View>
     </>
@@ -97,6 +103,12 @@ export function SignupVerificationScreen({ flow, onBack }: { flow: ScreenFlow; o
   const railWidth = Math.min(215, width * 215 / 1280);
   const verified = state.step === 'success' || state.step === 'verified';
   const panel = state.step === 'email' || state.step === 'code' || state.step === 'success';
+  const uncertain = state.signupStatus === 'uncertain';
+  const duplicate = state.signupStatus === 'exists';
+  const emailError = duplicate ? '이미 가입한 이메일이에요.' : state.emailFormatError;
+  const covered = panel || uncertain;
+  const emailInput = useRef<TextInput>(null);
+  const result = useRef<Text>(null);
   const trigger = useRef<View>(null);
   const heading = useRef<Text>(null);
   const scroll = useRef<ScrollView>(null);
@@ -113,13 +125,18 @@ export function SignupVerificationScreen({ flow, onBack }: { flow: ScreenFlow; o
   }, [flow, onBack, panel]);
 
   useEffect(() => {
-    const back = BackHandler.addEventListener('hardwareBackPress', () => { close(); return true; });
+    const back = BackHandler.addEventListener('hardwareBackPress', () => { if (!uncertain) close(); return true; });
     return () => back.remove();
-  }, [close]);
+  }, [close, uncertain]);
 
   useEffect(() => {
-    if (state.emailFormatError) AccessibilityInfo.announceForAccessibility(state.emailFormatError);
-  }, [state.emailFormatError]);
+    if (!uncertain) return;
+    Keyboard.dismiss();
+    const frame = requestAnimationFrame(() => {
+      if (result.current) AccessibilityInfo.sendAccessibilityEvent(result.current, 'focus');
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [uncertain]);
 
   useEffect(() => {
     if (previousPanel.current && !panel) {
@@ -134,8 +151,8 @@ export function SignupVerificationScreen({ flow, onBack }: { flow: ScreenFlow; o
 
   return (
     <View style={styles.root}>
-      <View style={styles.layout} accessibilityElementsHidden={panel}
-        importantForAccessibility={panel ? 'no-hide-descendants' : 'auto'} pointerEvents={panel ? 'none' : 'auto'}>
+      <View style={styles.layout} accessibilityElementsHidden={covered}
+        importantForAccessibility={covered ? 'no-hide-descendants' : 'auto'} pointerEvents={covered ? 'none' : 'auto'}>
         <SignupProgress step={verified ? 'password' : 'email'} width={railWidth} />
         <KeyboardAvoidingView style={styles.formColumn} behavior="padding" enabled={Platform.OS === 'android'}>
           <ScrollView ref={scroll} bounces={false} testID="signup-form-scroll" keyboardShouldPersistTaps="handled"
@@ -146,15 +163,16 @@ export function SignupVerificationScreen({ flow, onBack }: { flow: ScreenFlow; o
                 <AppText style={styles.subheading}>{verified ? '인증을 마쳤어요. 비밀번호를 설정해 주세요.'
                   : '이메일을 인증하고 비밀번호를 설정해 주세요.'}</AppText>
               </View>
-              <TextField label="이메일" value={state.email} onChangeText={flow.setEmail} disabled={emailLocked}
+              <TextField ref={emailInput} label="이메일" value={state.email} onChangeText={flow.setEmail} disabled={emailLocked}
                 placeholder="이메일을 입력해주세요." keyboardType="email-address" autoComplete="email"
-                error={state.emailFormatError} showErrorInInput onPress={flow.clearInvalidEmail} onFocus={flow.clearInvalidEmail}
+                error={emailError} authError showMessage={false}
                 autoCapitalize="none" autoCorrect={false} returnKeyType="done" />
+              {emailError && <AuthNotice start message={emailError} />}
               <View style={styles.fieldGroup}>
                 <AppText style={styles.label}>이메일 인증  *필수</AppText>
                 <View style={styles.verificationRow}>
                   <View style={styles.statusBox}><AppText style={styles.statusText}>{verified
-                    ? '이메일 인증이 완료되었어요.' : '이메일 인증을 완료해 주세요.'}</AppText></View>
+                    ? '이메일 인증이 완료되었어요.' : duplicate ? '다른 이메일을 입력하면 인증할 수 있어요.' : '이메일 인증을 완료해 주세요.'}</AppText></View>
                   <Pressable ref={trigger} accessibilityRole="button" disabled={verifyDisabled}
                     accessibilityState={{ disabled: verifyDisabled }}
                     style={[styles.verifyTrigger, verified && styles.verifiedTrigger]}
@@ -162,15 +180,26 @@ export function SignupVerificationScreen({ flow, onBack }: { flow: ScreenFlow; o
                     <AppText style={[styles.triggerText, verified && styles.verifiedText]}>{verified ? '인증 완료' : '인증하기'}</AppText>
                   </Pressable>
                 </View>
-                {!panel && state.message && state.message !== state.signupMessage && <ErrorMessage message={state.message} />}
+                {!panel && state.message && state.message !== state.signupMessage && <AuthNotice message={state.message} />}
               </View>
             </View>
             <SignupPasswordForm key={state.step === 'verified' ? state.email : state.step}
+              changeEmail={() => { flow.setEmail(''); emailInput.current?.focus(); }}
               state={state} now={now} scroll={scroll} onBack={close} onSubmit={flow.submitSignup} />
           </ScrollView>
         </KeyboardAvoidingView>
       </View>
+      {uncertain && <View style={styles.overlay} accessibilityViewIsModal importantForAccessibility="yes">
+        <ScrollView bounces={false} style={styles.result}>
+          <AppText accessibilityRole="alert" ref={result} style={styles.resultTitle}>회원가입 결과를 확인할 수 없어요</AppText>
+          <View style={styles.resultBody}>
+            <AppText style={styles.resultCopy}>{'이미 가입이 완료되었을 수 있어요.\n입력하신 이메일과 비밀번호로 로그인해 주세요.'}</AppText>
+            <Button label="로그인하기" onPress={close} />
+          </View>
+        </ScrollView>
+      </View>}
       {panel && <VerificationPanel step={state.step} email={state.email} busy={state.busy}
+        codeDraft={state.codeDraft} onDraft={flow.setCodeDraft} fieldCodeError={state.fieldCodeError} reissue={state.reissue}
         challengeId={state.challengeId} expiresAt={state.expiresAt} message={state.message}
         issueRetryAt={state.issueRetryAt} verifyRetryAt={state.verifyRetryAt} now={now} onClose={close}
         onIssue={flow.issue} onVerify={flow.verify} onFinish={flow.finish} />}
@@ -180,6 +209,12 @@ export function SignupVerificationScreen({ flow, onBack }: { flow: ScreenFlow; o
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.surface },
+  overlay: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(0,0,0,0.70)', alignItems: 'center', justifyContent: 'center', padding: 16 },
+  result: { width: '100%', maxWidth: 516, flexGrow: 0, borderRadius: 36, overflow: 'hidden', backgroundColor: colors.surface },
+  resultTitle: { ...typography.body, color: colors.textPrimary, textAlign: 'center', fontFamily: fonts.extraBold,
+    padding: 19, backgroundColor: colors.surfaceWhite },
+  resultBody: { padding: 28, gap: 22 },
+  resultCopy: { ...typography.input, textAlign: 'center', fontFamily: fonts.bold, color: colors.textSecondary },
   layout: { flex: 1, flexDirection: 'row' },
   formColumn: { flex: 1 },
   formScroll: { flexGrow: 1, justifyContent: 'center', paddingHorizontal: '3%', paddingVertical: 24 },

@@ -15,12 +15,13 @@ export type TextFieldProps = Pick<TextInputProps,
   helperText?: string;
   showMessage?: boolean;
   showErrorInInput?: boolean;
+  authError?: boolean;
   error?: string;
   disabled?: boolean;
 };
 
 export const TextField = forwardRef<TextInput, TextFieldProps>(function TextField(
-  { label, value, onChangeText, helperText, showMessage = true, showErrorInInput = false, error, disabled = false,
+  { label, value, onChangeText, helperText, showMessage = true, showErrorInInput = false, authError, error, disabled = false,
     onFocus, placeholder, ...inputProps }, ref,
 ) {
   const labelId = useId();
@@ -46,7 +47,7 @@ export const TextField = forwardRef<TextInput, TextFieldProps>(function TextFiel
         onBlur={() => setFocused(false)}
         placeholderTextColor={inputError ? colors.textError : colors.textPlaceholder}
         selectionColor={colors.textLabel}
-        style={[styles.input, !!error && styles.error, focused && !disabled && styles.focused, disabled && styles.disabled]}
+        style={[styles.input, !!error && styles.error, focused && !disabled && styles.focused, authError && !!error && styles.authError, disabled && styles.disabled]}
       />
       {showMessage && !inputError && !!message && <AppText style={styles.message} accessibilityLiveRegion="polite">{message}</AppText>}
     </View>
@@ -62,6 +63,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18, paddingVertical: 14,
   },
   error: { borderColor: colors.textLabel },
+  authError: { borderColor: colors.textError, borderWidth: 2, paddingHorizontal: 18, paddingVertical: 14 },
   focused: { borderColor: colors.textPrimary, borderWidth: 3, paddingHorizontal: 17, paddingVertical: 13 },
   disabled: { backgroundColor: colors.border, color: colors.textSecondary },
   message: { ...typography.label, fontFamily: typography.input.fontFamily, color: colors.textLabel },

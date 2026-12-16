@@ -7,7 +7,10 @@ declare const authContextBrand: unique symbol;
 export type AuthContext = { readonly [authContextBrand]: true };
 
 export type ApiFetch = (url: string, init: RequestInit) => Promise<Response>;
-export type ApiRequest = { method: 'GET' | 'POST'; path: string; headers?: HeadersInit; body?: BodyInit; signal?: AbortSignal };
+export type ApiRequest = {
+  method: 'GET' | 'POST'; path: string; headers?: HeadersInit; body?: BodyInit; signal?: AbortSignal;
+  freshCsrf?: boolean;
+};
 export type ApiResult =
   | { kind: 'response'; response: Response; readonly context: AuthContext }
   | { kind: 'not_sent'; reason: 'invalid_request' | 'auth_transition' | 'cancelled' }
@@ -37,8 +40,10 @@ export type ApiClient = {
   commitIfCurrent(context: AuthContext | undefined, apply: () => undefined): boolean;
   expireIfCurrent(context: AuthContext | undefined, onExpired: (next: AuthContext) => undefined): boolean;
   discardRequestContexts(): void;
-  request(request: ApiRequest, beforeSend?: () => boolean): Promise<ApiResult>;
-  authTransition(request: ApiRequest, classify: (response: Response) => AuthOutcome | Promise<AuthOutcome>): Promise<AuthTransitionResult>;
+  request(request: ApiRequest, beforeSend?: () => boolean,
+    onCancelledCsrfLimit?: (failure: CsrfFailure) => void): Promise<ApiResult>;
+  authTransition(request: ApiRequest, classify: (response: Response) => AuthOutcome | Promise<AuthOutcome>,
+    beforeSend?: () => boolean): Promise<AuthTransitionResult>;
 };
 type PreparedRequest = ApiRequest & { url: string; headers: Headers };
 
@@ -159,7 +164,7 @@ export function createApiClient(
       let invalidValue = false;
       headers.forEach((headerValue) => { if (/[\u0000-\u001f\u007f]/.test(headerValue)) invalidValue = true; });
       if (invalidValue || ['Cookie', 'Authorization', 'X-XSRF-TOKEN'].some((name) => headers.has(name))) return;
-      return { method, path, body, signal, url, headers };
+      return { method, path, body, signal, url, headers, freshCsrf: value.freshCsrf };
     } catch {
       return;
     }
@@ -168,6 +173,7 @@ export function createApiClient(
   // 인증 전송도 같은 검증·CSRF 설정을 사용한다. 공개 bypass 옵션은 제공하지 않는다.
   async function perform(
     value: PreparedRequest, blocked: () => boolean, context: AuthContext, beforeSend?: () => boolean,
+    onCancelledCsrfLimit?: (failure: CsrfFailure) => void,
   ): Promise<ApiResult> {
     const { method, path, body, signal, url, headers } = value;
     if (signal?.aborted) return { kind: 'not_sent', reason: 'cancelled' };
@@ -175,10 +181,20 @@ export function createApiClient(
       const state = contexts.get(context)!;
       // 이미 기다리던 준비가 끝난 직후 복구가 시작된 경우에도 폐기한 토큰을 보내지 않는다.
       do {
-        const pending = state.source === 'request' ? recoveryPending ?? csrf.prepare() : csrf.prepare();
+        const pending = state.source === 'request' ? recoveryPending ?? csrf.prepare(value.freshCsrf) : csrf.prepare();
         const prepared = await waitForPending(pending, signal);
         if (blocked()) return { kind: 'not_sent', reason: 'auth_transition' };
-        if (signal?.aborted) return { kind: 'not_sent', reason: 'cancelled' };
+        if (signal?.aborted) {
+          // POST 대기는 즉시 끝낸다. 계속 진행 중인 공유 GET의 제한만 같은 문맥에 전달한다.
+          if (onCancelledCsrfLimit) {
+            void pending.then(result => {
+              if (!result.ok && result.reason === 'http' && result.status === 429 && !blocked()) {
+                onCancelledCsrfLimit(result);
+              }
+            });
+          }
+          return { kind: 'not_sent', reason: 'cancelled' };
+        }
         if (!prepared) return { kind: 'not_sent', reason: 'csrf_unavailable' };
         if (!prepared.ok) return { kind: 'not_sent', reason: 'csrf_unavailable', csrf: prepared };
       } while (state.source === 'request' && recoveryPending);
@@ -202,13 +218,14 @@ export function createApiClient(
     }
   }
 
-  async function request(value: ApiRequest, beforeSend?: () => boolean): Promise<ApiResult> {
+  async function request(value: ApiRequest, beforeSend?: () => boolean,
+    onCancelledCsrfLimit?: (failure: CsrfFailure) => void): Promise<ApiResult> {
     const prepared = prepareRequest(value);
     if (!prepared) return { kind: 'not_sent', reason: 'invalid_request' };
     if (transitioning) return { kind: 'not_sent', reason: 'auth_transition' };
     const context = captureContext();
     const blocked = () => !isCurrentContext(context);
-    const operation = perform(prepared, blocked, context, beforeSend);
+    const operation = perform(prepared, blocked, context, beforeSend, onCancelledCsrfLimit);
     inFlight.add(operation);
     try {
       const result = await operation;
@@ -274,7 +291,8 @@ export function createApiClient(
     return { kind: startedHere ? 'refreshed' : 'already_recovered' };
   }
 
-  async function authTransition(value: ApiRequest, classify: (response: Response) => AuthOutcome | Promise<AuthOutcome>): Promise<AuthTransitionResult> {
+  async function authTransition(value: ApiRequest, classify: (response: Response) => AuthOutcome | Promise<AuthOutcome>,
+    beforeSend?: () => boolean): Promise<AuthTransitionResult> {
     const prepared = prepareRequest(value);
     if (!prepared || prepared.method !== 'POST' || typeof classify !== 'function') {
       return { operation: { kind: 'not_sent', reason: 'invalid_request' }, outcome: 'not_attempted' };
@@ -288,7 +306,7 @@ export function createApiClient(
     try {
       // 일반 403도 CSRF 쿠키를 발급하므로 기존 일반 요청과 발급 응답을 모두 기다린다.
       await waitForPending(Promise.allSettled([...inFlight, csrf.settlePending(), recoveryPending]), prepared.signal);
-      const operation = await perform(prepared, blocked, context);
+      const operation = await perform(prepared, blocked, context, beforeSend);
       if (operation.kind === 'not_sent') return { operation, outcome: 'not_attempted', context };
       if (blocked()) return { operation, outcome: 'unknown', context };
       let outcome: AuthOutcome = 'unknown';

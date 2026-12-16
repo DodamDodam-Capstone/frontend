@@ -50,7 +50,15 @@ export function createCsrfManager(load: () => Promise<Response>, expectedUrl: st
     }
   }
 
-  function prepare(): Promise<CsrfResult> {
+  function invalidate() {
+    revision += 1;
+    token = undefined;
+    version = undefined;
+  }
+
+  function prepare(fresh = false): Promise<CsrfResult> {
+    // 진행 중인 발급은 공유하고, 새 조회가 실패해도 이전 토큰으로 전송하지 않는다.
+    if (fresh && !pending && token) invalidate();
     if (token) return Promise.resolve({ ok: true });
     if (!pending) pending = issue().finally(() => { pending = undefined; });
     return pending;
@@ -60,6 +68,6 @@ export function createCsrfManager(load: () => Promise<Response>, expectedUrl: st
     prepare, token: () => token, version: () => version,
     settlePending: () => pending,
     // pending은 유지하여 이미 시작한 쿠키 응답의 대기 순서를 보존한다.
-    invalidate: () => { revision += 1; token = undefined; version = undefined; },
+    invalidate,
   };
 }

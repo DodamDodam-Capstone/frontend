@@ -18,6 +18,7 @@ export type EmailLoginResult =
 
 type LoginDecision = { outcome: AuthOutcome; feedback?: LoginFeedback; retryAt?: number };
 
+const connectionFeedback = { message: '인터넷 연결을 확인한 뒤 다시 시도해 주세요.' };
 const uncertainFeedback = { message: '로그인 결과를 확인할 수 없어요. 로그인 상태를 다시 확인해 주세요.' };
 const csrfFeedback = { message: '로그인 요청을 준비할 수 없어요. 다시 시도해 주세요.' };
 const rateLimitFeedback = { message: '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.' };
@@ -69,7 +70,9 @@ async function csrfRateLimit(result: CsrfResult | undefined, receivedAt: number)
   if (decision.kind === 'rate_limited') return { retryAt: retryAtFor(decision, receivedAt) };
 }
 
-export async function submitEmailLogin(client: ApiClient, email: string, password: string): Promise<EmailLoginResult> {
+export async function submitEmailLogin(
+  client: ApiClient, email: string, password: string, beforeSend?: () => boolean,
+): Promise<EmailLoginResult> {
   const fields: NonNullable<LoginFeedback['fields']> = {};
   if (email.trim() === '') fields.email = '이메일을 입력해 주세요.';
   if (password === '') fields.password = '비밀번호를 입력해 주세요.';
@@ -85,11 +88,13 @@ export async function submitEmailLogin(client: ApiClient, email: string, passwor
   const transition = await client.authTransition({ method: 'POST', path: '/auth/login', ...body.value }, async (response) => {
     classified.result = await classifyLogin(response);
     return classified.result.outcome;
-  });
+  }, beforeSend);
   const { outcome, operation, refresh } = transition;
   const receivedAt = Date.now();
 
-  if (outcome === 'unknown') return { kind: 'uncertain', feedback: uncertainFeedback };
+  if (outcome === 'unknown') {
+    return { kind: 'uncertain', feedback: operation.kind === 'transport_error' ? connectionFeedback : uncertainFeedback };
+  }
 
   const preflightFailed = operation.kind === 'not_sent' && operation.reason === 'csrf_unavailable';
   const limited = await csrfRateLimit(preflightFailed ? operation.csrf : refresh, receivedAt);
@@ -104,6 +109,9 @@ export async function submitEmailLogin(client: ApiClient, email: string, passwor
   }
   if (outcome === 'csrf_invalid' && refresh?.ok) {
     return { kind: 'rejected', feedback: { message: '보안 확인을 다시 마쳤어요. 다시 로그인해 주세요.' } };
+  }
+  if ((preflightFailed && operation.csrf?.reason === 'network') || (refresh?.ok === false && refresh.reason === 'network')) {
+    return { kind: 'rejected', feedback: connectionFeedback };
   }
   if (preflightFailed || outcome === 'csrf_invalid') return { kind: 'rejected', feedback: csrfFeedback };
 

@@ -288,3 +288,20 @@ describe('SCRUM-165 초기 세션·CSRF 공통 요청', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
+
+it.each(['발급', '복구'])('새 CSRF가 필요한 요청도 진행 중인 %s 한 건을 공유한다', async phase => {
+  const fetchImpl = server();
+  const api = client(fetchImpl);
+  const request = { method: 'POST', path: '/auth/email-verifications/verify', freshCsrf: true } as const;
+  const previous = await api.request({ method: 'POST', path: '/auth/email-verifications' });
+  if (previous.kind !== 'response') throw new Error('missing request context');
+  fetchImpl.mockImplementationOnce(async () => csrfResponse({ ...csrfBody, token: 'fresh' }));
+  const first = phase === '복구' ? api.recoverCsrf(previous.context) : api.request(request);
+  const second = api.request(request);
+  await Promise.all([first, second]);
+  const calls = fetchImpl.mock.calls;
+  expect(calls.filter(([url]) => url.endsWith('/auth/csrf'))).toHaveLength(2);
+  const checks = calls.filter(([url]) => url.endsWith('/verify'));
+  expect(checks).toHaveLength(phase === '복구' ? 1 : 2);
+  for (const [, init] of checks) expect(new Headers(init.headers).get('X-XSRF-TOKEN')).toBe('fresh');
+});

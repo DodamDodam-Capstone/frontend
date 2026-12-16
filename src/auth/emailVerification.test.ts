@@ -36,13 +36,15 @@ function fixture(purpose: VerificationPurpose = 'SIGNUP') {
   const receive = jest.fn<(response: ApiResult) => Promise<boolean>>().mockResolvedValue(false);
   let active = true;
   const onPinUnavailable = jest.fn();
+  const onCsrfLimited = jest.fn<(deadline: number, announce?: boolean) => void>();
   const flow = createEmailVerification(result.value, purpose, {
-    receiveProtectedAuthResult: receive, isActive: () => active, onPinUnavailable,
+    receiveProtectedAuthResult: receive, isActive: () => active, onPinUnavailable, onCsrfLimited,
   });
   flow.setEmail(email);
   flow.openEmail();
   return {
-    flow, reply, receive, onPinUnavailable, api: result.value, deactivate: () => { active = false; },
+    flow, reply, send, receive, onPinUnavailable, onCsrfLimited, api: result.value,
+    deactivate: () => { active = false; }, activate: () => { active = true; },
     posts: () => send.mock.calls.filter(([, init]) => init.method === 'POST'),
   };
 }
@@ -163,7 +165,7 @@ it('안내 타이머가 끝난 뒤에 이전 번호의 오답 응답이 오면 �
   flow.syncTime();
   answer(error(400, 'VERIFICATION_INVALID'));
   await check;
-  expect(flow.getSnapshot()).toMatchObject({ step: 'email', busy: false, message: expect.stringMatching(/시간이 지났어요/) });
+  expect(flow.getSnapshot()).toMatchObject({ step: 'email', busy: false, reissue: true, message: '새 인증번호를 받아주세요.' });
   expect(flow.getSnapshot().challengeId).toBeUndefined();
 });
 
@@ -336,4 +338,211 @@ it('can finish or abandon the flow without accidentally consuming or exposing th
   flow.reset();
   expect(flow.getSnapshot()).toEqual({ busy: false, email: '', step: 'form' });
   expect(flow.takeToken('SIGNUP')).toBeUndefined();
+});
+
+it('가입 중 앱 복귀 시 번호와 기한을 유지하고 오답을 고치면 필드 오류만 지운다', async () => {
+  const { flow, reply, api } = fixture();
+  reply.mockReturnValueOnce(json({ data: issued })).mockReturnValueOnce(error(400, 'VERIFICATION_INVALID'))
+    .mockReturnValueOnce(json({ data: { ...issued, challengeId: secondId } }));
+  await flow.issue();
+  flow.setCodeDraft('0012');
+  flow.suspend();
+  api.discardRequestContexts();
+  flow.syncTime();
+  expect(flow.getSnapshot()).toMatchObject({ codeDraft: '0012', challengeId: id, expiresAt: Date.parse(expiresAt) + 1 });
+  flow.setCodeDraft('001234');
+  await flow.verify('001234');
+  expect(flow.getSnapshot()).toMatchObject({ fieldCodeError: true, message: expect.any(String) });
+  flow.setCodeDraft('00123');
+  expect(flow.getSnapshot().fieldCodeError).toBeUndefined();
+  expect(flow.getSnapshot().message).toBeUndefined();
+  await flow.issue();
+  expect(flow.getSnapshot()).toMatchObject({ codeDraft: '', challengeId: secondId });
+  flow.setCodeDraft('456');
+  flow.reset();
+  expect(flow.getSnapshot().codeDraft).toBeUndefined();
+});
+
+it('공통 CSRF 대기 중 번호가 만료되면 확인 POST를 보내지 않고 재발급을 안내한다', async () => {
+  const { flow, reply, posts } = fixture();
+  reply.mockReturnValueOnce(json({ data: issued }));
+  await flow.issue();
+  flow.setCodeDraft('012345');
+  const checking = flow.verify('012345');
+  jest.mocked(Date.now).mockReturnValue(Date.parse(expiresAt) + 1);
+  await checking;
+  expect(posts()).toHaveLength(1);
+  expect(flow.getSnapshot()).toMatchObject({ step: 'email', email, reissue: true, message: '새 인증번호를 받아주세요.' });
+  expect(flow.getSnapshot().codeDraft).toBeUndefined();
+});
+
+it.each(['verify', 'resend'])('가입 %s 시 캐시가 있어도 연결 실패를 먼저 확인하고 수동 재시도한다', async action => {
+  const { flow, reply, send, posts } = fixture();
+  reply.mockReturnValueOnce(json({ data: issued }))
+    .mockReturnValueOnce(json({ data: action === 'verify' ? granted : { ...issued, challengeId: secondId } }));
+  await flow.issue();
+  flow.setCodeDraft('012345');
+  const submit = () => action === 'verify' ? flow.verify('012345') : flow.issue();
+  send.mockRejectedValueOnce(new TypeError('offline'));
+  await Promise.all([submit(), submit()]);
+  expect(flow.getSnapshot()).toMatchObject({
+    step: 'code', codeDraft: '012345', challengeId: id, expiresAt: Date.parse(expiresAt) + 1,
+    busy: false, message: '인터넷 연결을 확인해 주세요.',
+  });
+  expect(posts()).toHaveLength(1);
+  expect(send.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/api/v1/auth/csrf', issuePath, '/api/v1/auth/csrf']);
+  await submit();
+  expect(send.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'POST', 'GET', 'GET', 'POST']);
+  expect(flow.getSnapshot().step).toBe(action === 'verify' ? 'success' : 'code');
+  expect(flow.getSnapshot().codeDraft).toBe(action === 'verify' ? undefined : '');
+  expect(posts()).toHaveLength(2);
+});
+
+it.each(['verify', 'resend'])('가입 %s 직전 CSRF 429는 공통 기한을 적용하고 자동 전송하지 않는다', async action => {
+  const { flow, reply, send, posts } = fixture();
+  reply.mockReturnValueOnce(json({ data: issued }));
+  await flow.issue();
+  send.mockResolvedValueOnce(error(429, 'RATE_LIMITED', { 'Retry-After': '7' }));
+  await (action === 'verify' ? flow.verify('012345') : flow.issue());
+  expect(flow.getSnapshot()).toMatchObject({
+    step: 'code', issueRetryAt: initialTime + 7000, verifyRetryAt: initialTime + 7000,
+  });
+  await flow.verify('012345');
+  await flow.issue();
+  jest.mocked(Date.now).mockReturnValue(initialTime + 7000);
+  flow.syncTime();
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(posts()).toHaveLength(1);
+});
+
+it.each(['cancel', 'expire', 'context', 'limit', 'suspend'])('재전송 보안 확인 중 %s 이후 POST를 막는다', async event => {
+  const { flow, api, reply, send, posts } = fixture();
+  reply.mockReturnValueOnce(json({ data: issued }));
+  await flow.issue();
+  let release!: (value: Response) => void;
+  const held = new Promise<Response>(resolve => { release = resolve; });
+  send.mockReturnValueOnce(held);
+  flow.setCodeDraft('012');
+  const pending = flow.issue();
+  expect(send).toHaveBeenCalledTimes(3);
+  if (event === 'cancel') flow.reset();
+  if (event === 'suspend') {
+    flow.suspend();
+    api.discardRequestContexts();
+  }
+  if (event === 'expire') jest.mocked(Date.now).mockReturnValue(Date.parse(expiresAt) + 1);
+  if (event === 'context') api.discardRequestContexts();
+  if (event === 'limit') flow.deferUntil(initialTime + 7000, 'issue');
+  release(json({ token: 'fresh', headerName: 'X-XSRF-TOKEN', parameterName: '_csrf' }));
+  await pending;
+  expect(posts()).toHaveLength(1);
+  if (event === 'suspend') expect(flow.getSnapshot()).toMatchObject({ step: 'code', codeDraft: '012', busy: false });
+  if (event === 'expire') expect(flow.getSnapshot()).toMatchObject({ step: 'email', reissue: true });
+});
+
+it.each(['issue', 'resend', 'verify'])('가입 %s 전송 후 응답 유실 시 기존 번호를 폐기하고 수동 발급만 허용한다', async action => {
+  const { flow, reply, posts } = fixture();
+  if (action !== 'issue') {
+    reply.mockReturnValueOnce(json({ data: issued }));
+    await flow.issue();
+    flow.setCodeDraft('012345');
+  }
+  reply.mockImplementationOnce(() => { throw new Error('offline'); });
+  await (action === 'verify' ? flow.verify('012345') : flow.issue());
+  expect(flow.getSnapshot()).toMatchObject({ step: 'email', email, message: '인터넷 연결을 확인해 주세요.' });
+  expect(!!flow.getSnapshot().reissue).toBe(action !== 'issue');
+  expect(flow.getSnapshot().codeDraft).toBeUndefined();
+  expect(posts()).toHaveLength(action === 'issue' ? 1 : 2);
+  reply.mockReturnValueOnce(json({ data: { ...issued, challengeId: secondId } }));
+  await flow.issue();
+  expect(flow.getSnapshot()).toMatchObject({ challengeId: secondId, step: 'code' });
+});
+
+it('재전송 제한은 별도 문구 없이 기한만 제공하고 확인 제한이 먼저 끝나면 확인 안내를 지운다', async () => {
+  const { flow, reply } = fixture();
+  reply.mockReturnValueOnce(json({ data: issued }))
+    .mockReturnValueOnce(error(429, 'RATE_LIMITED', { 'Retry-After': '13' }))
+    .mockReturnValueOnce(error(429, 'RATE_LIMITED', { 'Retry-After': '3' }));
+  await flow.issue();
+  await flow.issue();
+  expect(flow.getSnapshot().message).toBeUndefined();
+  await flow.verify('012345');
+  expect(flow.getSnapshot().message).toBeTruthy();
+  jest.mocked(Date.now).mockReturnValue(initialTime + 3000);
+  flow.syncTime();
+  expect(flow.getSnapshot().message).toBeUndefined();
+  expect(flow.getSnapshot().issueRetryAt).toBe(initialTime + 13000);
+});
+
+async function pendingCodeRequest(action: string) {
+  const setup = fixture();
+  const { flow, reply, send } = setup;
+  reply.mockReturnValueOnce(json({ data: issued }));
+  await flow.issue();
+  flow.setCodeDraft('012345');
+  let release!: (response: Response) => void;
+  send.mockReturnValueOnce(new Promise<Response>(resolve => { release = resolve; }));
+  const pending = action === 'verify' ? flow.verify('012345') : flow.issue();
+  expect(send).toHaveBeenCalledTimes(3);
+  return { ...setup, pending, release };
+}
+
+it.each(['verify', 'resend'])('네이티브 전경 전환 직후 %s 보안 조회가 먼저 끝나도 미전송 번호를 유지한다', async action => {
+  const { flow, posts, release, pending, deactivate, activate, api } = await pendingCodeRequest(action);
+  deactivate();
+  release(json({ token: 'fresh', headerName: 'X-XSRF-TOKEN', parameterName: '_csrf' }));
+  await pending;
+  flow.suspend();
+  api.discardRequestContexts();
+  activate();
+  flow.syncTime();
+  expect(flow.getSnapshot()).toMatchObject({
+    step: 'code', busy: false, codeDraft: '012345', challengeId: id, expiresAt: Date.parse(expiresAt) + 1,
+  });
+  expect(posts()).toHaveLength(1);
+});
+
+it.each(['verify', 'resend'])('%s 팝업을 닫아도 같은 문맥의 늦은 CSRF 429는 재진입 후 전송을 막는다', async action => {
+  const { flow, send, posts, release, pending, onCsrfLimited } = await pendingCodeRequest(action);
+  flow.closeDialog();
+  await pending;
+  flow.openEmail();
+  release(error(429, 'RATE_LIMITED', { 'Retry-After': '7' }));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(onCsrfLimited).toHaveBeenCalledTimes(1);
+  expect(flow.getSnapshot()).toMatchObject({
+    step: 'code', challengeId: id, issueRetryAt: initialTime + 7000, verifyRetryAt: initialTime + 7000,
+  });
+  await flow.issue();
+  await flow.verify('012345');
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(posts()).toHaveLength(1);
+});
+
+it.each(['reset', 'discard', 'expire', 'inactive', 'invalid'])('팝업 닫기 후 %s 상황의 CSRF 429는 전파하지 않는다', async change => {
+  const { flow, api, posts, release, pending, deactivate, onCsrfLimited } = await pendingCodeRequest('verify');
+  flow.closeDialog();
+  await pending;
+  if (change === 'reset') flow.reset();
+  if (change === 'discard') api.discardRequestContexts();
+  if (change === 'expire') api.expireIfCurrent(api.captureCurrentContext(), () => undefined);
+  if (change === 'inactive') deactivate();
+  release(error(429, 'RATE_LIMITED', { 'Retry-After': change === 'invalid' ? '3.4' : '7' }));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(onCsrfLimited).not.toHaveBeenCalled();
+  expect(flow.getSnapshot().issueRetryAt).toBeUndefined();
+  expect(flow.getSnapshot().verifyRetryAt).toBeUndefined();
+  expect(posts()).toHaveLength(1);
+});
+
+it.each([undefined, '0', '1.5', '9007199254740991'])('재전송 제한 헤더 %s에 문구나 대기 시간을 임의로 만들지 않는다', async header => {
+  const { flow, reply, posts } = fixture();
+  reply.mockReturnValueOnce(json({ data: issued }))
+    .mockReturnValueOnce(error(429, 'RATE_LIMITED', header ? { 'Retry-After': header } : {}));
+  await flow.issue();
+  await flow.issue();
+  expect(flow.getSnapshot().message).toBeUndefined();
+  expect(flow.getSnapshot().issueRetryAt).toBeUndefined();
+  expect(flow.getSnapshot().verifyRetryAt).toBeUndefined();
+  expect(posts()).toHaveLength(2);
 });
