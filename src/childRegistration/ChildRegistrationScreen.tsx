@@ -7,12 +7,12 @@ import { useReduceMotion } from '../components/useReduceMotion';
 import { useRetryWaiting } from '../components/useRetryWaiting';
 import { useEntrySession } from '../navigation/entrySession';
 import { ChildRegistrationForm } from './ChildRegistrationForm';
-import { TEST_CHILD_CHARACTERS, validateChildDraft, type ChildCharacter, type ChildDraft, type ChildFieldErrors } from './childRegistrationData';
+import { CHILD_CHARACTERS, validateChildDraft, type ChildCharacter, type ChildDraft, type ChildFieldErrors } from './childRegistrationData';
 
 function initialDraft(characters: readonly ChildCharacter[]): ChildDraft {
   return {
     name: '', nickname: '', birthDate: '', gender: '', interests: [],
-    characterId: characters.find(character => character.id === TEST_CHILD_CHARACTERS[0].id)?.id ?? '',
+    characterId: characters.find(character => character.id === CHILD_CHARACTERS[0].id)?.id ?? '',
   };
 }
 

@@ -3,11 +3,11 @@ import { Animated, Easing, Image, Pressable, StyleSheet, View } from 'react-nati
 
 import { AppText } from '../components/AppText';
 import { colors, fonts, typography } from '../theme/tokens';
-import { TEST_CHILD_CHARACTERS, UPCOMING_TEST_CHILD_CHARACTER, type ChildCharacter } from './childRegistrationData';
+import { CHILD_CHARACTERS, UPCOMING_CHILD_CHARACTER, type ChildCharacter } from './childRegistrationData';
 
 export const childCharacterImages: ReadonlyMap<string, number> = new Map([
-  [TEST_CHILD_CHARACTERS[0].id, require('../../assets/images/child-registration/preview-girl.png')],
-  [UPCOMING_TEST_CHILD_CHARACTER.id, require('../../assets/images/child-registration/preview-boy.png')],
+  [CHILD_CHARACTERS[0].id, require('../../assets/images/child-registration/preview-girl.png')],
+  [UPCOMING_CHILD_CHARACTER.id, require('../../assets/images/child-registration/preview-boy.png')],
 ]);
 
 const room = require('../../assets/images/child-registration/preview-room.png');
@@ -61,7 +61,7 @@ export function ChildCharacterChoice({
       <Image source={room} resizeMode="stretch" style={styles.room} accessible={false} />
       {!!availableImage && <Animated.Image source={availableImage} resizeMode="contain" fadeDuration={0} accessible={false}
         style={[styles.characterImage, { opacity: availableOpacity }]} />}
-      {!!upcomingImage && <Animated.Image source={upcomingImage} resizeMode="contain" fadeDuration={0} accessible={false}
+      {!!upcomingImage && <Animated.Image testID="child-upcoming-image" source={upcomingImage} resizeMode="contain" fadeDuration={0} accessible={false}
         style={[styles.characterImage, { opacity: upcomingOpacity }]} />}
       {upcoming && <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.upcomingShade, { opacity: upcomingOpacity }]} />}
       <View style={styles.characterOptions}>

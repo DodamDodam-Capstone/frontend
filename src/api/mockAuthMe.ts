@@ -1,5 +1,5 @@
 import { createHomeFixture, MOCK_CHILD_ID } from '../home/homeFixture';
-import { TEST_CHILD_CHARACTERS, validateChildDraft, type ChildRegistrationInput } from '../childRegistration/childRegistrationData';
+import { CHILD_CHARACTERS, validateChildDraft, type ChildRegistrationInput } from '../childRegistration/childRegistrationData';
 import type { ExampleTransport } from './exampleTransport';
 
 export type ExampleScenario = 'signedIn' | 'signedOut' | 'childRegistered';
@@ -13,7 +13,7 @@ function readProfile(body: BodyInit | undefined) {
     if (Object.keys(extra).length > 0 || typeof name !== 'string' || typeof nickname !== 'string'
       || typeof birthDate !== 'string' || typeof characterId !== 'string'
       || !Array.isArray(interests) || interests.some(value => typeof value !== 'string')) return;
-    return validateChildDraft({ name, nickname, birthDate, gender, characterId, interests }, TEST_CHILD_CHARACTERS);
+    return validateChildDraft({ name, nickname, birthDate, gender, characterId, interests }, CHILD_CHARACTERS);
   } catch {
     return;
   }
@@ -23,7 +23,7 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
   let signedIn = scenario !== 'signedOut';
   let registered: MockChild | undefined = scenario === 'childRegistered' ? {
     childId: MOCK_CHILD_ID, name: '도담친구', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE',
-    characterId: 'dodam', interests: [], createdAt: '2026-10-02T09:00:00+09:00',
+    characterId: CHILD_CHARACTERS[0].id, interests: [], createdAt: '2026-10-02T09:00:00+09:00',
   } : undefined;
   return async ({ method, path, body }) => {
     const requestId = '22222222-2222-4222-8222-222222222222';

@@ -73,16 +73,20 @@ test('응답 속성 누락, 잘못된 시각과 서로 모순되는 대화 상�
   for (const value of bad) expect(parseHomeData(value, MOCK_CHILD_ID)).toBeNull();
 });
 
-test('등록된 아이 mock의 계정 조회와 홈 조회는 동일한 프로필을 제공한다', async () => {
+test('등록된 아이 mock의 계정·목록·홈 조회와 기본 fixture는 동일한 아이와 캐릭터를 제공한다', async () => {
   const mock = registerExampleHandlers('childRegistered');
   const account = await mock({ method: 'GET', path: '/auth/me' });
   const { data: { childId } } = await account.json();
+  const list = await mock({ method: 'GET', path: '/children' });
+  expect(list.status).toBe(200);
+  expect(await list.json()).toMatchObject({ data: { items: [{ childId, characterId: 'dodam-girl' }] } });
   const home = await mock({ method: 'GET', path: `/children/${childId}/home` });
   const { data } = await home.json();
   expect(childId).toBe(MOCK_CHILD_ID);
   expect(home.status).toBe(200);
   expect(home.headers.get('Cache-Control')).toBe('no-store');
-  expect(parseHomeData(data, childId)?.child.nickname).toBe('별이');
+  expect(parseHomeData(data, childId)?.child).toMatchObject({ childId, nickname: '별이', characterId: 'dodam-girl' });
+  expect(createHomeFixture().child).toMatchObject({ childId, characterId: 'dodam-girl' });
   await expect(mock({ method: 'GET', path: `/children/${conversationId}/home` })).rejects.toThrow('Unsupported example request');
 });
 

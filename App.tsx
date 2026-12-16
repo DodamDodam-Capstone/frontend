@@ -5,7 +5,7 @@ import { AppState, ScrollView, StyleSheet, View } from 'react-native';
 
 import { createApiClient } from './src/api/client';
 import { SignupVerificationScreen } from './src/auth/SignupVerificationScreen';
-import { TEST_CHILD_CHARACTERS } from './src/childRegistration/childRegistrationData';
+import { CHILD_CHARACTERS } from './src/childRegistration/childRegistrationData';
 import { Button } from './src/components/Button';
 import { EntrySplash } from './src/components/EntrySplash';
 import { ErrorMessage } from './src/components/ErrorMessage';
@@ -95,7 +95,7 @@ export default function App() {
     const result = createApiClient(environment);
     if (!result.ok) return null;
     const client = result.value;
-    const childCharacters = environment.apiMode === 'mock' ? TEST_CHILD_CHARACTERS : [];
+    const childCharacters = CHILD_CHARACTERS;
     const controller = createEntryController(client, readForegroundGeneration, childCharacters);
     return {
       controller,
