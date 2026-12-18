@@ -119,7 +119,7 @@ it.each(['2', '1.5'])('honors integer Retry-After on a POST with header %s', asy
   jest.spyOn(Date, 'now').mockReturnValue(1000);
   const { client, controls } = withPost(error(429, 'RATE_LIMITED', { headers: { 'Retry-After': header } }));
   const result = await requestChildRegistration(client, draft, controls);
-  expect(result).toMatchObject({ kind: 'rejected' });
+  expect(result).toMatchObject({ kind: 'rejected', limited: true });
   expect(result.kind === 'rejected' && result.retryAt).toBe(header === '2' ? 3000 : undefined);
 });
 
@@ -151,8 +151,14 @@ it('queries a single existing profile only through read-only GET and shares no p
   expect(send.mock.calls.map(([url, init]) => [new URL(url).pathname, init.method])).toEqual([['/api/v1/children', 'GET']]);
 });
 
+it('구조가 유효한 빈 목록만 미등록 대조 대상으로 반환한다', async () => {
+  const { client, controls } = setup(async () => json({ data: { items: [] } }));
+  expect(await requestRegisteredChild(client, controls)).toEqual({ kind: 'empty' });
+});
+
 it.each([
-  ['empty', []],
+  ['missing', undefined],
+  ['null', null],
   ['malformed', [{ childId }]],
   ['multiple', [child, child]],
 ])('leaves %s profile lists unresolved', async (_case, items) => {

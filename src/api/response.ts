@@ -98,7 +98,7 @@ export async function parseApiResponse(response: Response, expectation: Response
     const error = parseError(body, response.status, expectation.errorContext);
     return error ? { kind: 'http_error', error, meta } : { kind: 'format_error', reason: 'invalid_envelope', meta };
   }
-  if (!record(body) || !Object.hasOwn(body, 'data')) {
+  if (!record(body) || !Object.hasOwn(body, 'data') || (Object.hasOwn(body, 'error') && body.error !== null)) {
     return { kind: 'format_error', reason: 'invalid_envelope', meta };
   }
   return { kind: 'json', data: body.data, meta };

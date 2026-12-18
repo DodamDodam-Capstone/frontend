@@ -1,23 +1,24 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { BackHandler, Platform, ScrollView, StyleSheet } from 'react-native';
+import { AccessibilityInfo, BackHandler, Platform, ScrollView, StyleSheet, View } from 'react-native';
 
 import { classifyRecovery } from '../api/recovery';
 import { parseApiResponse } from '../api/response';
+import type { LogoutFailure } from '../auth/logout';
 import { AppText } from '../components/AppText';
-import { Button } from '../components/Button';
-import { ErrorMessage } from '../components/ErrorMessage';
-import { LoadingIndicator } from '../components/LoadingIndicator';
-import { useRetryWaiting } from '../components/useRetryWaiting';
+import { DialogButton } from '../components/FeedbackDialog';
+import { useRetrySeconds } from '../components/useRetrySeconds';
 import { useEntrySession } from '../navigation/entrySession';
 import { HOME_DESTINATIONS, type HomeDestination } from '../navigation/routes';
 import { colors, typography } from '../theme/tokens';
 import { getHomeBoundaryDelay, getHomeTalkState, parseHomeData, type HomeData } from './homeData';
 import { HomeDestinationPreview } from './HomeDestinationPreview';
+import { HomeFeedback } from './HomeFeedback';
+import { HomeLogoutDialog } from './HomeLogoutDialog';
 import { HomeScreen } from './HomeScreen';
 
 type HomeState =
   | { kind: 'loading' }
-  | { kind: 'error'; message: string; retryAt?: number }
+  | { kind: 'connection' | 'unknown' | 'child' | 'limited'; retryAt?: number }
   | {
       kind: 'ready';
       data: HomeData;
@@ -30,47 +31,83 @@ type HomeState =
 
 const loading: HomeState = { kind: 'loading' };
 const monotonicNow = () => performance.now();
-const rateLimitMessage = '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.';
 
 type HomeEntryProps = {
   visit: number;
-  childId: string;
+  childId?: string;
   animateRegistrationEntry?: boolean;
   reduceMotion: boolean;
   logoutRetryAt?: number;
   logoutFeedback?: string;
+  logoutFailure?: LogoutFailure;
+  logoutPending?: boolean;
 };
 
-export function HomeEntry({ visit, childId, animateRegistrationEntry = false, reduceMotion, logoutRetryAt, logoutFeedback }: HomeEntryProps) {
+export function HomeEntry({
+  visit, childId, animateRegistrationEntry = false, reduceMotion, logoutRetryAt, logoutFeedback, logoutFailure, logoutPending,
+}: HomeEntryProps) {
   const {
-    client, receiveProtectedAuthResult, submitLogout, isHomeVisitCurrent, getHomeRetryAt, rememberHomeRetry,
+    client, receiveProtectedAuthResult, submitLogout, dismissLogoutFeedback, isHomeVisitCurrent, getHomeRetryAt, rememberHomeRetry,
   } = useEntrySession();
   const [state, setState] = useState<HomeState>(loading);
   const [destination, setDestination] = useState<HomeDestination>();
   const opened = useRef(false);
   const request = useRef<AbortController | null>(null);
   const registrationEntrancePending = useRef(animateRegistrationEntry);
-  const logoutDisabled = useRetryWaiting(logoutRetryAt);
-  const retryWaiting = useRetryWaiting(state.kind === 'error' ? state.retryAt : undefined, monotonicNow);
+  const logoutSeconds = useRetrySeconds(logoutRetryAt);
+  const logoutButtonRef = useRef<View>(null);
+  const [dismissed, setDismissed] = useState(false);
+  const dialogOpen = !!logoutFeedback && !dismissed;
+  const blocked = !!logoutPending || dialogOpen;
+  const restoreFocusVisit = useRef<number | undefined>(undefined);
 
-  const load = useCallback(async (refreshRoom = false) => {
-    if (opened.current || request.current || !isHomeVisitCurrent(visit)) return;
+  // 복귀 후 홈 조회 중에는 버튼이 없다. 실제로 초점을 전달할 때까지 해당 방문의 요청을 유지한다.
+  useLayoutEffect(() => {
+    const target = logoutButtonRef.current;
+    if (blocked || restoreFocusVisit.current !== visit || !target || !isHomeVisitCurrent(visit)) return;
+    const frame = requestAnimationFrame(() => {
+      if (logoutButtonRef.current !== target || !isHomeVisitCurrent(visit)) return;
+      target.focus?.();
+      AccessibilityInfo.sendAccessibilityEvent(target, 'focus');
+      restoreFocusVisit.current = undefined;
+    });
+    return () => cancelAnimationFrame(frame);
+  });
+
+  function dismiss() {
+    if (!dialogOpen || !isHomeVisitCurrent(visit)) return;
+    restoreFocusVisit.current = visit;
+    setDismissed(true);
+    // 로그아웃으로 중단된 홈 조회만 정리한다. 복귀하면서 새로 시작한 조회는 보존한다.
+    if (!request.current) {
+      if (state.kind === 'loading') setState({ kind: 'unknown' });
+      if (state.kind === 'ready' && state.refreshing) setState({ ...state, refreshing: false });
+    }
+    dismissLogoutFeedback?.(visit);
+  }
+
+  const load = useCallback(async (action: 'enter' | 'refresh' | 'retry' = 'enter') => {
+    if (!childId || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
     const retryAt = getHomeRetryAt(visit);
-    if (retryAt !== undefined && retryAt > monotonicNow()) {
-      setState({ kind: 'error', message: rateLimitMessage, retryAt });
-      return;
+    // 429는 기한이 지나도 같은 계정·아이의 명시적인 재시도에서만 해제한다.
+    if (retryAt !== undefined) {
+      if (action !== 'retry' || (retryAt !== null && retryAt > monotonicNow())) {
+        setState({ kind: 'limited', retryAt: retryAt ?? undefined });
+        return;
+      }
+      rememberHomeRetry(visit, undefined);
     }
     const aborter = new AbortController();
     request.current = aborter;
     const isCurrent = () => request.current === aborter && isHomeVisitCurrent(visit);
-    setState(current => refreshRoom && current.kind === 'ready' ? { ...current, refreshing: true } : loading);
+    setState(current => action === 'refresh' && current.kind === 'ready' ? { ...current, refreshing: true } : loading);
     try {
       const sentAt = monotonicNow();
       const result = await client.request({ method: 'GET', path: `/children/${childId}/home`, signal: aborter.signal });
       const receivedAt = monotonicNow();
       if (!isCurrent()) return;
       if (result.kind !== 'response') {
-        setState({ kind: 'error', message: '홈을 불러올 수 없어요. 다시 시도해 주세요.' });
+        setState({ kind: result.kind === 'transport_error' ? 'connection' : 'unknown' });
         return;
       }
       if (!client.isCurrentContext(result.context)) return;
@@ -94,13 +131,14 @@ export function HomeEntry({ visit, childId, animateRegistrationEntry = false, re
       }
       const recovery = classifyRecovery(parsed, 'general');
       if (recovery.kind === 'rate_limited') {
-        const nextRetry = recovery.retryAfter.kind === 'valid' ? receivedAt + recovery.retryAfter.seconds * 1000 : undefined;
-        if (nextRetry !== undefined) rememberHomeRetry(visit, nextRetry);
-        setState({ kind: 'error', message: rateLimitMessage, retryAt: nextRetry });
+        const deadline = recovery.retryAfter.kind === 'valid' ? receivedAt + recovery.retryAfter.seconds * 1000 : undefined;
+        const nextRetry = deadline !== undefined && deadline <= Number.MAX_SAFE_INTEGER ? deadline : undefined;
+        rememberHomeRetry(visit, nextRetry ?? null);
+        setState({ kind: 'limited', retryAt: nextRetry });
       } else if (recovery.kind === 'resource_not_found') {
-        setState({ kind: 'error', message: '아이의 홈 정보를 확인할 수 없어요. 다시 시도해 주세요.' });
+        setState({ kind: 'child' });
       } else {
-        setState({ kind: 'error', message: '홈을 불러올 수 없어요. 다시 시도해 주세요.' });
+        setState({ kind: 'unknown' });
       }
     } finally {
       if (request.current === aborter) request.current = null;
@@ -120,9 +158,17 @@ export function HomeEntry({ visit, childId, animateRegistrationEntry = false, re
     };
   }, [load]);
 
+  useLayoutEffect(() => {
+    if (!logoutPending) return;
+    // 홈을 다시 요청하지 않고 기존 장면만 보존한다. 전환 전 조회는 새 문맥에 적용하지 않는다.
+    const pending = request.current;
+    request.current = null;
+    pending?.abort();
+  }, [logoutPending]);
+
   useEffect(() => {
-    if (state.kind !== 'ready' || state.refreshing || destination) return;
-    const refresh = setTimeout(() => { void load(true); }, Math.max(0, state.refreshAt - monotonicNow()));
+    if (blocked || state.kind !== 'ready' || state.refreshing || destination) return;
+    const refresh = setTimeout(() => { void load('refresh'); }, Math.max(0, state.refreshAt - monotonicNow()));
     const lock = state.talkUntil !== undefined && !state.talkLocked
       ? setTimeout(() => {
         setState(current => current === state ? { ...state, talkLocked: true } : current);
@@ -132,32 +178,32 @@ export function HomeEntry({ visit, childId, animateRegistrationEntry = false, re
       clearTimeout(refresh);
       clearTimeout(lock);
     };
-  }, [destination, load, state]);
+  }, [blocked, destination, load, state]);
 
   const backToHome = useCallback(() => {
-    if (!opened.current || !isHomeVisitCurrent(visit)) return;
+    if (blocked || !opened.current || !isHomeVisitCurrent(visit)) return;
     opened.current = false;
     setDestination(undefined);
     void load();
-  }, [isHomeVisitCurrent, load, visit]);
+  }, [blocked, isHomeVisitCurrent, load, visit]);
 
   useEffect(() => {
-    if (!destination || Platform.OS !== 'android') return;
+    if (blocked || !destination || Platform.OS !== 'android') return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
       backToHome();
       return true;
     });
     return () => subscription.remove();
-  }, [backToHome, destination]);
+  }, [backToHome, blocked, destination]);
 
   function open(next: HomeDestination) {
-    if (opened.current || request.current || !isHomeVisitCurrent(visit)) return;
+    if (blocked || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
     opened.current = true;
     setDestination(next);
   }
 
   function openConversation() {
-    if (state.kind !== 'ready' || state.talkUntil === undefined || monotonicNow() >= state.talkUntil) return;
+    if (!childId || state.kind !== 'ready' || state.talkUntil === undefined || monotonicNow() >= state.talkUntil) return;
     const conversationId = state.data.activeConversationId;
     open(conversationId
       ? { route: HOME_DESTINATIONS.conversation, childId, intent: 'resume', conversationId }
@@ -165,45 +211,48 @@ export function HomeEntry({ visit, childId, animateRegistrationEntry = false, re
   }
 
   function logout() {
+    if (blocked || logoutSeconds || !isHomeVisitCurrent(visit)) return;
+    setDismissed(false);
     void submitLogout();
   }
 
-  const logoutActions = <>
-    {logoutFeedback && <ErrorMessage message={logoutFeedback} />}
-    <Button label="로그아웃" variant="secondary" disabled={logoutDisabled} onPress={logout} />
-  </>;
+  // 요청 중에는 민감한 화면 트리를 제거하되 현재 방문의 목적지와 조회 결과는 유지한다.
+  if (logoutPending) return null;
 
-  if (destination) {
-    return <ScrollView bounces={false} style={styles.screen} contentContainerStyle={styles.container}>
-      <HomeDestinationPreview destination={destination} onBack={backToHome} />
-      {logoutActions}
-    </ScrollView>;
-  }
-
+  const logoutProps = { onLogout: logout, logoutButtonRef, logoutDisabled: logoutSeconds > 0, logoutRetryAt };
   const display = state.kind === 'ready' ? {
     data: state.data,
     refreshing: state.refreshing,
     talkState: state.refreshing || state.talkLocked ? 'checking' as const : getHomeTalkState(state.data),
     animateRegistrationEntry: state.animateRegistrationEntry,
   } : {
-    fallback: <ScrollView style={styles.screen} contentContainerStyle={styles.container}>
-      <AppText accessibilityRole="header" style={styles.title}>홈</AppText>
-      {state.kind === 'loading' && <LoadingIndicator label="홈 정보 확인 중" />}
-      {state.kind === 'error' && <>
-        <ErrorMessage message={state.message} />
-        <Button label="다시 시도" variant="secondary" disabled={retryWaiting} onPress={() => { void load(); }} />
-      </>}
-      {logoutActions}
-    </ScrollView>,
+    fallback: <HomeFeedback kind={state.kind} retryAt={state.kind === 'limited' ? state.retryAt : undefined}
+      onRetry={() => { if (!blocked) void load('retry'); }} {...logoutProps} />,
   };
 
-  return <HomeScreen {...display} reduceMotion={reduceMotion} onTalk={openConversation}
-    onGuardian={() => open({ route: HOME_DESTINATIONS.guardian, childId })}
-    onLogout={logout} onRefresh={() => { void load(true); }} logoutDisabled={logoutDisabled} logoutFeedback={logoutFeedback} />;
+  return <View style={styles.screen}>
+    <View style={styles.screen} pointerEvents={dialogOpen ? 'none' : 'auto'} accessibilityElementsHidden={dialogOpen}
+      importantForAccessibility={dialogOpen ? 'no-hide-descendants' : 'auto'}>
+      {destination || !childId
+        ? <ScrollView bounces={false} style={styles.screen} contentContainerStyle={styles.container}>
+          {destination ? <HomeDestinationPreview destination={destination} onBack={backToHome} /> : <>
+            <AppText accessibilityRole="header" style={styles.title}>홈</AppText>
+            <AppText style={styles.description}>화면을 준비하고 있어요.</AppText>
+          </>}
+          <DialogButton large secondary buttonRef={logoutButtonRef} disabled={logoutSeconds > 0} onPress={logout}
+            label={logoutSeconds ? logoutSeconds + '초 후 로그아웃 가능' : '로그아웃'} />
+        </ScrollView>
+        : <HomeScreen {...display} {...logoutProps} reduceMotion={reduceMotion} onTalk={openConversation}
+          onGuardian={() => open({ route: HOME_DESTINATIONS.guardian, childId })}
+          onRefresh={() => { if (!blocked) void load('refresh'); }} />}
+    </View>
+    {dialogOpen && <HomeLogoutDialog kind={logoutFailure ?? 'failed'} onDismiss={dismiss} />}
+  </View>;
 }
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.surface },
-  container: { flexGrow: 1, justifyContent: 'center', alignItems: 'center', gap: 16, padding: 32 },
   title: { ...typography.title, color: colors.textPrimary, textAlign: 'center' },
+  description: { ...typography.body, color: colors.textSecondary, textAlign: 'center' },
+  container: { flexGrow: 1, justifyContent: 'center', alignItems: 'center', gap: 16, padding: 32 },
 });
