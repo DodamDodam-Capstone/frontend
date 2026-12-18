@@ -43,18 +43,19 @@ function EntryContent({ controller }: { controller: EntryController }) {
   const reduceMotion = useReduceMotion();
   if (state.kind === 'route') {
     const signup = state.signup;
-    const hideHome = state.logoutPending && state.childId !== undefined;
     return <EntryPrivacySurface key={state.visit} generation={state.generation} style={styles.screen}>
       <View style={state.logoutPending ? styles.hidden : styles.screen}
         accessibilityElementsHidden={state.logoutPending}
         importantForAccessibility={state.logoutPending ? 'no-hide-descendants' : 'auto'}>
         {signup
           ? <SignupVerificationScreen flow={signup} onBack={() => controller.closeSignup(signup)} />
-          : !hideHome && <EntryDestination route={state.route} visit={state.visit} childId={state.childId}
+          : <EntryDestination route={state.route} visit={state.visit} childId={state.childId}
             openSignup={controller.openSignup} loginRetryAt={state.loginRetryAt} loginFeedback={state.loginFeedback}
             loginBlocked={state.loginBlocked} loginCsrfRecovery={state.loginCsrfRecovery}
-            registrationCheck={state.registrationCheck} registrationRetryAt={state.registrationRetryAt}
+            registration={controller.registration} registrationCheck={state.registrationCheck}
+            registrationRetryAt={state.registrationRetryAt}
             animateRegistrationEntry={state.transition === 'registration-complete'} reduceMotion={reduceMotion}
+            logoutPending={state.logoutPending} logoutFailure={state.logoutFailure}
             logoutRetryAt={state.logoutRetryAt} logoutFeedback={state.logoutFeedback} />}
       </View>
       {state.logoutPending && <AuthEntryFeedback kind="loading" message="로그아웃 중" />}
@@ -88,6 +89,7 @@ export default function App() {
         checkChildRegistration: controller.checkChildRegistration,
         submitLogin: controller.submitLogin,
         submitLogout: controller.submitLogout,
+        dismissLogoutFeedback: controller.dismissLogoutFeedback,
         retryLogoutCsrf: controller.retryLogoutCsrf,
       },
     };

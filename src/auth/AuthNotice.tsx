@@ -4,10 +4,14 @@ import { AccessibilityInfo, Image, Platform, StyleSheet, View } from 'react-nati
 import { AppText } from '../components/AppText';
 import { colors, fonts, typography } from '../theme/tokens';
 
-type Props = { message: string; start?: boolean; countdown?: boolean };
+export function logoutNotice(message: string) {
+  return message === '로그아웃 요청을 처리할 수 없어요.' ? '로그아웃하지 못했어요. 다시 시도해 주세요.' : message;
+}
 
-export function AuthNotice({ message, start, countdown }: Props) {
-  const offline = message.includes('인터넷 연결');
+type Props = { message: string; start?: boolean; countdown?: boolean; field?: boolean };
+
+export function AuthNotice({ message, start, countdown, field }: Props) {
+  const offline = !field && message.includes('인터넷 연결');
   const clock = countdown || message.includes('새 인증번호를 받아주세요') || message.includes('요청이 많');
   const announcement = countdown ? '요청이 많아요. 잠시 후 다시 시도해 주세요.' : message;
   useEffect(() => {
@@ -22,7 +26,7 @@ export function AuthNotice({ message, start, countdown }: Props) {
             <View style={styles.disc}><AppText allowFontScaling={false} style={styles.mark}>!</AppText></View>}
       </View>
       <AppText accessibilityRole="alert" accessibilityLiveRegion={countdown ? 'none' : 'polite'}
-        style={[styles.message, start && styles.left]}>{message}</AppText>
+        style={[styles.message, start && styles.left, field && styles.field]}>{message}</AppText>
     </View>
   );
 }
@@ -37,5 +41,6 @@ const styles = StyleSheet.create({
   hand: { position: 'absolute', top: 2, left: 6, width: 1.5, height: 5, backgroundColor: colors.textError },
   minute: { position: 'absolute', top: 7, left: 6, width: 4, height: 1.5, backgroundColor: colors.textError, transform: [{ rotate: '30deg' }] },
   message: { ...typography.label, lineHeight: 20, color: colors.textError, textAlign: 'center', flexShrink: 1 },
+  field: { fontFamily: fonts.bold, fontSize: 14 },
   left: { textAlign: 'left' },
 });

@@ -83,10 +83,17 @@ it.each<[number, string, string]>([
   expect(calls()).toEqual([['GET', '/api/v1/auth/csrf'], ['POST', '/api/v1/auth/logout']]);
 });
 
+it('전송 전 CSRF 조회의 네트워크 실패만 연결 안내로 처리하고 로그아웃은 보내지 않는다', async () => {
+  const { client, calls, fetchImpl } = setup(() => new Response(null, { status: 204 }));
+  fetchImpl.mockRejectedValueOnce(new TypeError('offline'));
+  expect(await submitLogoutRequest(client)).toMatchObject({ kind: 'rejected', failure: 'connection' });
+  expect(calls()).toEqual([['GET', '/api/v1/auth/csrf']]);
+});
+
 it('전송 전 CSRF 준비 실패는 로그아웃 미전송으로 처리한다', async () => {
   const { client, calls } = setup(() => new Response(null, { status: 204 }), [error(503, 'AUTH_STATE_UNAVAILABLE')]);
 
-  expect((await submitLogoutRequest(client)).kind).toBe('rejected');
+  expect(await submitLogoutRequest(client)).toMatchObject({ kind: 'rejected', failure: 'failed' });
   expect(calls()).toEqual([['GET', '/api/v1/auth/csrf']]);
 });
 
@@ -125,16 +132,17 @@ it.each([
   const result = await submitLogoutRequest(client);
 
   expect(result.kind).toBe(kind);
+  if (kind === 'rejected') expect(result).toMatchObject({ failure: 'limited' });
   expect(result.retryAt).toBe(17_000);
   expect(result.csrfLimited).toBe(csrfLimited);
   expect(calls()).toHaveLength(requests);
 });
 
-it.each([undefined, 'NaN'])('429 Retry-After가 %s이면 임의의 대기 기한을 만들지 않는다', async (retryAfter) => {
+it.each([undefined, 'NaN', '9007199254740'])('429 Retry-After가 %s이면 임의의 대기 기한을 만들지 않는다', async (retryAfter) => {
   const { client } = setup(() => error(429, 'RATE_LIMITED', retryAfter));
 
   const result = await submitLogoutRequest(client);
 
-  expect(result.kind).toBe('rejected');
+  expect(result).toMatchObject({ kind: 'rejected', failure: 'limited' });
   expect(result.retryAt).toBeUndefined();
 });

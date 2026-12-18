@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { createApiClient, type ApiClient, type ApiFetch } from '../api/client';
 import type { ExampleScenario } from '../api/mockAuthMe';
+import { CHILD_CHARACTERS } from '../childRegistration/childRegistrationData';
 import { createEntryController } from './entryController';
 
 function controllerForTest(api: ApiClient, readGeneration = () => 0) {
@@ -818,5 +819,499 @@ describe('가입 화면 종료 뒤 도착한 공통 CSRF 제한', () => {
     expect(next.getSnapshot().issueRetryAt).toBeUndefined();
     expect(next.getSnapshot().verifyRetryAt).toBeUndefined();
     expect(old.getSnapshot()).toEqual({ step: 'form', email: '', busy: false });
+  });
+});
+
+describe('SCRUM-206 등록 결과 재확인', () => {
+  const draft = {
+    name: '가상', nickname: '별이', gender: 'FEMALE' as const, birthDate: '2020-02-29',
+    interests: ['그림'], characterId: 'dodam-girl',
+  };
+  const child = { ...draft, childId, createdAt: '2026-11-04T10:00:00+09:00' };
+  const other = { ...account, accountId: requestId };
+  async function setup(response: 'lost' | 'conflict' | 'invalid201' | '503' = 'lost') {
+    let current: Omit<typeof account, 'childId'> & { childId: string | null } = account;
+    let list = () => json({ data: { items: [] } });
+    const calls: string[] = [];
+    const entry = createEntryController(client(async (url, init) => {
+      if (url.endsWith('/csrf')) return csrf();
+      calls.push(init.method + ' ' + url.slice(baseUrl.length));
+      if (url.endsWith('/me')) return json({ data: current });
+      if (init.method === 'GET') return list();
+      if (response === 'conflict') return error(409, 'CHILD_LIMIT_REACHED');
+      if (response === 'invalid201') return json({ data: child }, 201);
+      if (response === '503') return error(503, 'AUTH_STATE_UNAVAILABLE');
+      throw new Error('response lost');
+    }), () => 0, CHILD_CHARACTERS);
+    const visit = () => {
+      const state = entry.getSnapshot();
+      if (state.kind !== 'route') throw new Error('missing route');
+      return state.visit;
+    };
+    await entry.start();
+    await Promise.all([entry.submitChild(visit(), draft), entry.submitChild(visit(), draft)]);
+    return { entry, visit, calls, setAccount(value: typeof current) { current = value; }, setList(value: () => Response) { list = value; } };
+  }
+
+  it.each(['lost', '503'] as const)('%s 후 빈 목록과 같은 계정의 미등록을 확인해야 확인 단계로 복귀한다', async response => {
+    const { entry, visit, calls } = await setup(response);
+    const initial = visit();
+    expect(calls).toEqual(['GET /auth/me', 'POST /children']);
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'uncertain' });
+    await Promise.all([entry.checkChildRegistration(initial), entry.checkChildRegistration(initial)]);
+    expect(calls.slice(2)).toEqual(['GET /children', 'GET /auth/me']);
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'empty' });
+    expect(entry.registration.readRegistrationDraft(initial)).toBeUndefined();
+    expect(entry.registration.readRegistrationDraft(visit())).toEqual({ draft, confirmation: true });
+    expect(JSON.stringify(entry.getSnapshot())).not.toContain(draft.nickname);
+    entry.registration.continueRegistration(initial);
+    await entry.submitChild(visit(), draft);
+    expect(calls).toHaveLength(4);
+    entry.registration.continueRegistration(visit());
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: undefined });
+    expect(calls).toHaveLength(4);
+    await entry.submitChild(visit(), draft);
+    expect(calls.slice(4)).toEqual(['POST /children']);
+  });
+
+  it.each(['conflict', 'invalid201'] as const)('%s 뒤 빈 목록은 재제출을 허용하지 않는다', async response => {
+    const { entry, visit, calls } = await setup(response);
+    await entry.checkChildRegistration(visit());
+    entry.registration.continueRegistration(visit());
+    await entry.submitChild(visit(), draft);
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'unresolved' });
+    expect(calls.filter(call => call.startsWith('POST'))).toHaveLength(1);
+  });
+
+  it('503 뒤 빈 목록을 받았더라도 다른 계정의 미등록 응답으로는 초안을 복원하지 않는다', async () => {
+    const { entry, visit, calls, setAccount } = await setup('503');
+    const initial = visit();
+    setAccount(other);
+    await entry.checkChildRegistration(initial);
+    expect(entry.getSnapshot()).toMatchObject({ kind: 'error', reason: 'registration_account_changed' });
+    expect(entry.registration.readRegistrationDraft(initial)).toBeUndefined();
+    entry.registration.continueRegistration(initial);
+    await entry.submitChild(initial, draft);
+    expect(calls).toEqual(['GET /auth/me', 'POST /children', 'GET /children', 'GET /auth/me']);
+  });
+
+  it.each(['lost', '503'] as const)('%s 이후 목록 실패 뒤 다시 확인은 조회만 하고 같은 아이 홈으로 진입한다', async response => {
+    const { entry, visit, calls, setList, setAccount } = await setup(response);
+    setList(() => error(503, 'AUTH_STATE_UNAVAILABLE'));
+    await entry.checkChildRegistration(visit());
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'unresolved' });
+    setList(() => json({ data: { items: [child] } }));
+    setAccount({ ...account, childId });
+    await entry.checkChildRegistration(visit());
+    expect(entry.getSnapshot()).toMatchObject({ route: '/home', childId });
+    expect(calls.slice(2)).toEqual(['GET /children', 'GET /children', 'GET /auth/me']);
+  });
+
+  it('등록과 계정의 UUID 대소문자만 다를 때에도 같은 홈과 요청 제한을 유지한다', async () => {
+    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    let registered = false;
+    let lower = false;
+    const entry = createEntryController(client(async url => {
+      if (url.endsWith('/csrf')) return csrf();
+      if (url.endsWith('/me')) return json({ data: { ...account, childId: registered ? (lower ? id : id.toUpperCase()) : null } });
+      registered = true;
+      return json({ data: { ...child, childId: id } }, 201, { Location: '/api/v1/children/' + id });
+    }), () => 0, CHILD_CHARACTERS);
+    await entry.start();
+    const initial = entry.getSnapshot();
+    if (initial.kind !== 'route') throw new Error('missing initial route');
+    await entry.submitChild(initial.visit, draft);
+    const home = entry.getSnapshot();
+    expect(home).toMatchObject({ route: '/home', transition: 'registration-complete', childId: id });
+    if (home.kind !== 'route') throw new Error('missing home');
+    entry.rememberHomeRetry(home.visit, 123);
+    lower = true;
+    await entry.refresh();
+    const next = entry.getSnapshot();
+    if (next.kind !== 'route') throw new Error('missing refreshed home');
+    expect(entry.getHomeRetryAt(next.visit)).toBe(123);
+  });
+
+  it('빈 목록과 계정 정보가 충돌하면 미등록으로 전환하지 않는다', async () => {
+    const { entry, visit, calls, setAccount } = await setup();
+    setAccount({ ...account, childId });
+    await entry.checkChildRegistration(visit());
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'unresolved' });
+    setAccount(account);
+    await entry.checkChildRegistration(visit());
+    entry.registration.continueRegistration(visit());
+    await entry.submitChild(visit(), draft);
+    expect(calls.filter(call => call.startsWith('POST'))).toHaveLength(1);
+  });
+
+  async function suspendedWrite(read = async () => json({ data: { items: [] } })) {
+    let current = account;
+    let posts = 0;
+    const calls: string[] = [];
+    const started = deferred<void>();
+    const pending = deferred<Response>();
+    const entry = createEntryController(client(async (url, init) => {
+      if (url.endsWith('/csrf')) return csrf();
+      calls.push(init.method + ' ' + url.slice(baseUrl.length));
+      if (url.endsWith('/me')) return json({ data: current });
+      if (init.method === 'GET') return read();
+      if (++posts > 1) return error(400, 'VALIDATION_FAILED');
+      started.resolve();
+      return pending.promise;
+    }), () => 0, CHILD_CHARACTERS);
+    function visit() {
+      const state = entry.getSnapshot();
+      if (state.kind !== 'route') throw new Error('missing route');
+      return state.visit;
+    }
+    await entry.start();
+    const sending = entry.submitChild(visit(), draft);
+    await started.promise;
+    entry.suspend();
+    return {
+      entry, visit, calls, posts: () => posts, setAccount(value: typeof account) { current = value; },
+      async finish(response: Response) { pending.resolve(response); await sending; },
+    };
+  }
+
+  it.each(['background', 'resumed'])('%s에서 등록 400을 받으면 같은 초안의 필드 오류를 복구한다', async timing => {
+    const { entry, visit, posts, finish } = await suspendedWrite();
+    if (timing === 'resumed') {
+      await entry.resume();
+      await entry.checkChildRegistration(visit());
+    }
+    await finish(json({ error: { code: 'VALIDATION_FAILED', message: '합성 응답', requestId,
+      fields: [{ field: 'nickname', reason: 'invalid' }] } }, 400));
+    if (timing === 'background') {
+      expect(entry.getSnapshot()).toEqual({ kind: 'loading' });
+      await entry.resume();
+    }
+    expect(entry.getSnapshot()).not.toHaveProperty('registrationCheck');
+    expect(entry.registration.readRegistrationDraft(visit())).toMatchObject({
+      draft, confirmation: false, rejection: { errors: { nickname: expect.any(String) } },
+    });
+    expect(posts()).toBe(1);
+    await entry.submitChild(visit(), { ...draft, nickname: '달이' });
+    expect(posts()).toBe(2);
+  });
+
+  it('백그라운드 등록 429는 응답 시각부터 기다리고 기한 뒤 직접 재시도한다', async () => {
+    const { entry, visit, posts, finish } = await suspendedWrite();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(2_000_000_000_000);
+    try {
+      const deadline = Date.now() + 30_000;
+      await finish(error(429, 'RATE_LIMITED', { 'Retry-After': '30' }));
+      now.mockReturnValue(deadline - 1);
+      await entry.resume();
+      expect(entry.getSnapshot()).toMatchObject({ registrationRetryAt: deadline });
+      expect(entry.registration.readRegistrationDraft(visit())).toMatchObject({
+        draft, confirmation: true, rejection: { limited: true },
+      });
+      await entry.submitChild(visit(), draft);
+      now.mockReturnValue(deadline);
+      expect(posts()).toBe(1);
+      await entry.submitChild(visit(), draft);
+      expect(posts()).toBe(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('계정 전환 후 돌아와도 이전 등록 거절은 새 초안이나 제한에 반영되지 않는다', async () => {
+    const { entry, visit, posts, finish, setAccount } = await suspendedWrite();
+    setAccount(other);
+    await entry.resume();
+    setAccount(account);
+    await entry.refresh();
+    const next = { ...draft, nickname: '새이름' };
+    entry.registration.saveRegistrationDraft(visit(), next, false);
+    await finish(error(429, 'RATE_LIMITED', { 'Retry-After': '30' }));
+    expect(entry.getSnapshot()).not.toHaveProperty('registrationRetryAt');
+    expect(entry.registration.readRegistrationDraft(visit())).toEqual({ draft: next, confirmation: false });
+    expect(posts()).toBe(1);
+  });
+
+  it.each([true, false])('복귀 후 목록 조회와 등록 거절이 겹치면 조회된 아이 유무(%s)를 먼저 대조한다', async found => {
+    const list = deferred<Response>();
+    const { entry, visit, posts, finish } = await suspendedWrite(() => list.promise);
+    await entry.resume();
+    const reading = entry.checkChildRegistration(visit());
+    await finish(error(400, 'VALIDATION_FAILED'));
+    await entry.submitChild(visit(), draft);
+    expect(posts()).toBe(1);
+    list.resolve(json({ data: { items: found ? [child] : [] } }));
+    await reading;
+    if (found) {
+      expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'unresolved' });
+    } else {
+      expect(entry.registration.readRegistrationDraft(visit())).toMatchObject({ rejection: { message: expect.any(String) } });
+    }
+    await entry.submitChild(visit(), draft);
+    expect(posts()).toBe(found ? 1 : 2);
+  });
+
+  it.each(['background', 'resumed'])('%s에서 503이 도착한 뒤 새로 조회한 빈 목록과 같은 계정만 재등록을 허용한다', async timing => {
+    const { entry, visit, calls, finish } = await suspendedWrite();
+    if (timing === 'resumed') await entry.resume();
+    await finish(json({}, 503));
+    if (timing === 'background') await entry.resume();
+    const resumed = visit();
+    await entry.submitChild(resumed, draft);
+    const sent = ['GET /auth/me', 'POST /children', 'GET /auth/me'];
+    expect(calls).toEqual(sent);
+    await Promise.all([entry.checkChildRegistration(resumed), entry.checkChildRegistration(resumed)]);
+    expect(calls).toEqual([...sent, 'GET /children', 'GET /auth/me']);
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'empty' });
+    expect(entry.registration.readRegistrationDraft(visit())).toEqual({ draft, confirmation: true });
+    await entry.submitChild(visit(), draft);
+    expect(calls).toHaveLength(5);
+    entry.registration.continueRegistration(visit());
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: undefined });
+    expect(calls).toHaveLength(5);
+    await entry.submitChild(visit(), draft);
+    expect(calls.slice(5)).toEqual(['POST /children']);
+  });
+
+  it('등록 POST 중 시작한 조회가 503 뒤 빈 목록을 돌려줘도 새 조회 전까지는 등록을 막는다', async () => {
+    const started = deferred<void>();
+    const list = deferred<Response>();
+    const read = jest.fn<() => Promise<Response>>()
+      .mockImplementationOnce(() => { started.resolve(); return list.promise; })
+      .mockResolvedValueOnce(json({ data: { items: [] } }));
+    const { entry, visit, calls, finish } = await suspendedWrite(read);
+    await entry.resume();
+    const checking = entry.checkChildRegistration(visit());
+    await started.promise;
+    await finish(error(503, 'AUTH_STATE_UNAVAILABLE'));
+    list.resolve(json({ data: { items: [] } }));
+    await checking;
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'unresolved' });
+    entry.registration.continueRegistration(visit());
+    await entry.submitChild(visit(), draft);
+    expect(calls).toEqual(['GET /auth/me', 'POST /children', 'GET /auth/me', 'GET /children']);
+    await entry.checkChildRegistration(visit());
+    expect(calls.slice(4)).toEqual(['GET /children', 'GET /auth/me']);
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'empty' });
+  });
+
+  it('503 이후 이전 방문에서 시작한 빈 목록 조회는 복귀한 화면의 재등록 근거가 되지 않는다', async () => {
+    const started = deferred<void>();
+    const list = deferred<Response>();
+    const { entry, visit, calls, finish } = await suspendedWrite(() => { started.resolve(); return list.promise; });
+    await finish(error(503, 'AUTH_STATE_UNAVAILABLE'));
+    await entry.resume();
+    const previous = visit();
+    const checking = entry.checkChildRegistration(previous);
+    await started.promise;
+    entry.suspend();
+    await entry.resume();
+    expect(visit()).not.toBe(previous);
+    const resumed = entry.getSnapshot();
+    list.resolve(json({ data: { items: [] } }));
+    await checking;
+    expect(entry.getSnapshot()).toEqual(resumed);
+    expect(resumed).not.toMatchObject({ registrationCheck: 'empty' });
+    entry.registration.continueRegistration(visit());
+    await entry.submitChild(visit(), draft);
+    expect(calls).toEqual(['GET /auth/me', 'POST /children', 'GET /auth/me', 'GET /children', 'GET /auth/me']);
+  });
+
+  it.each([201, 409, 429])('백그라운드 %s의 미확인 성공·충돌·불명확한 거절에 중복 전송하지 않는다', async status => {
+    const { entry, visit, posts, finish } = await suspendedWrite();
+    await finish(status === 409 ? error(409, 'CHILD_LIMIT_REACHED') : json({}, status));
+    await entry.resume();
+    await entry.checkChildRegistration(visit());
+    entry.registration.continueRegistration(visit());
+    await entry.submitChild(visit(), draft);
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'unresolved' });
+    expect(posts()).toBe(1);
+  });
+
+  it.each(['lost', 'conflict'])('복귀 직후에는 아직 진행 중인 POST를 %s 확정 전까지 재시도하지 않는다', async outcome => {
+    const started = deferred<void>();
+    const pending = deferred<void>();
+    let posts = 0;
+    const entry = createEntryController(client(async (url, init) => {
+      if (url.endsWith('/csrf')) return csrf();
+      if (url.endsWith('/me')) return json({ data: account });
+      if (init.method === 'GET') return json({ data: { items: [] } });
+      posts++;
+      started.resolve();
+      await pending.promise;
+      if (outcome === 'lost') throw new Error('response lost');
+      return error(409, 'CHILD_LIMIT_REACHED');
+    }), () => 0, CHILD_CHARACTERS);
+    await entry.start();
+    const first = entry.getSnapshot();
+    if (first.kind !== 'route') throw new Error('missing route');
+    const sending = entry.submitChild(first.visit, draft);
+    await started.promise;
+    entry.suspend();
+    await entry.resume();
+    const resumed = entry.getSnapshot();
+    if (resumed.kind !== 'route') throw new Error('missing resumed route');
+    await entry.checkChildRegistration(resumed.visit);
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'unresolved' });
+    pending.resolve();
+    await sending;
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: 'unresolved' });
+    await entry.checkChildRegistration(resumed.visit);
+    expect(entry.getSnapshot()).toMatchObject({ registrationCheck: outcome === 'lost' ? 'empty' : 'unresolved' });
+    expect(posts).toBe(1);
+  });
+
+  it('복귀 시 다른 계정에 이전 초안이나 미등록 확인 결과를 전달하지 않는다', async () => {
+    const { entry, visit, setAccount } = await setup();
+    await entry.checkChildRegistration(visit());
+    entry.suspend();
+    setAccount(other);
+    await entry.resume();
+    expect(entry.getSnapshot()).not.toHaveProperty('registrationCheck');
+    expect(entry.registration.readRegistrationDraft(visit())).toBeUndefined();
+  });
+});
+
+describe('SCRUM-206 홈 재시도 문맥', () => {
+  it('거절 안내만 닫고 같은 계정 복귀와 재시도에서 제한과 새 안내를 구분한다', async () => {
+    let posts = 0;
+    const entry = controllerForTest(client(async url => {
+      if (url.endsWith('/csrf')) return csrf();
+      if (url.endsWith('/me')) return json({ data: { ...account, childId } });
+      posts++;
+      return error(429, 'RATE_LIMITED', { 'Retry-After': '5' });
+    }));
+    const now = jest.spyOn(Date, 'now').mockReturnValue(10_000);
+    try {
+      await entry.start();
+      await entry.submitLogout();
+      const initial = entry.getSnapshot();
+      if (initial.kind !== 'route') throw new Error('missing home');
+      expect(initial).toMatchObject({ logoutFailure: 'limited', logoutRetryAt: 15_000 });
+      entry.suspend();
+      await entry.resume();
+      const current = entry.getSnapshot();
+      if (current.kind !== 'route') throw new Error('missing resumed home');
+      entry.dismissLogoutFeedback(initial.visit);
+      expect(entry.getSnapshot()).toMatchObject({ logoutFailure: 'limited' });
+      entry.dismissLogoutFeedback(current.visit);
+      expect(entry.getSnapshot()).toMatchObject({ logoutRetryAt: 15_000, visit: current.visit });
+      expect(entry.getSnapshot()).not.toHaveProperty('logoutFailure');
+      await entry.submitLogout();
+      entry.suspend();
+      await entry.resume();
+      expect(entry.getSnapshot()).not.toHaveProperty('logoutFailure');
+      expect(posts).toBe(1);
+      now.mockReturnValue(15_000);
+      await entry.submitLogout();
+      expect(entry.getSnapshot()).toMatchObject({ logoutFailure: 'limited', logoutRetryAt: 20_000 });
+      expect(posts).toBe(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('CSRF 거절 뒤 재발급과 다음 전송 전 조회가 실패하면 두 번째에만 연결 안내를 준다', async () => {
+    let posts = 0;
+    const entry = controllerForTest(client(async url => {
+      if (url.endsWith('/me')) return json({ data: { ...account, childId } });
+      if (url.endsWith('/csrf')) {
+        if (posts > 0) throw new TypeError('offline');
+        return csrf();
+      }
+      posts++;
+      return error(403, 'CSRF_INVALID');
+    }));
+    await entry.start();
+    await entry.submitLogout();
+    const state = entry.getSnapshot();
+    if (state.kind !== 'route') throw new Error('missing home');
+    expect(state).toMatchObject({ logoutFailure: 'failed' });
+    entry.dismissLogoutFeedback(state.visit);
+    await entry.submitLogout();
+    expect(entry.getSnapshot()).toMatchObject({ logoutFailure: 'connection', visit: state.visit });
+    expect(posts).toBe(1);
+  });
+
+  it.each<[number, string, string]>([
+    [400, 'VALIDATION_FAILED', '로그아웃 요청을 처리할 수 없어요.'],
+    [429, 'RATE_LIMITED', '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.'],
+  ])('제한 만료 후 로그아웃 %i 거절은 이전 기한 없이 새 안내를 전달한다', async (status, code, feedback) => {
+    let posts = 0;
+    const entry = controllerForTest(client(async url => {
+      if (url.endsWith('/csrf')) return csrf();
+      if (url.endsWith('/me')) return json({ data: { ...account, childId } });
+      if (++posts === 1) return error(429, 'RATE_LIMITED', { 'Retry-After': '5' });
+      return error(status, code);
+    }));
+    await entry.start();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(10_000);
+    try {
+      await entry.submitLogout();
+      expect(entry.getSnapshot()).toMatchObject({ logoutRetryAt: 15_000 });
+      now.mockReturnValue(14_999);
+      await entry.submitLogout();
+      expect(posts).toBe(1);
+      now.mockReturnValue(15_000);
+      const retry = entry.submitLogout();
+      const pending = entry.getSnapshot();
+      await retry;
+      expect(posts).toBe(2);
+      expect(entry.getSnapshot()).toMatchObject({
+        route: '/home', logoutFeedback: feedback, logoutFailure: status === 429 ? 'limited' : 'failed',
+      });
+      expect(entry.getSnapshot()).not.toHaveProperty('logoutRetryAt');
+      expect(pending).not.toHaveProperty('logoutRetryAt');
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('로그아웃 거절과 제한은 같은 계정에서만 유지하고 자동으로 재전송하지 않는다', async () => {
+    let current = { ...account, childId };
+    let posts = 0;
+    const entry = controllerForTest(client(async url => {
+      if (url.endsWith('/csrf')) return csrf();
+      if (url.endsWith('/me')) return json({ data: current });
+      posts++;
+      return error(429, 'RATE_LIMITED', { 'Retry-After': '60' });
+    }));
+    await entry.start();
+    await entry.submitLogout();
+    await entry.refresh();
+    expect(entry.getSnapshot()).toMatchObject({ logoutRetryAt: expect.any(Number), logoutFeedback: expect.any(String) });
+    await entry.submitLogout();
+    expect(posts).toBe(1);
+    current = { ...current, accountId: requestId };
+    await entry.refresh();
+    expect(entry.getSnapshot()).not.toHaveProperty('logoutRetryAt');
+    expect(entry.getSnapshot()).not.toHaveProperty('logoutFeedback');
+    expect(entry.getSnapshot()).not.toHaveProperty('logoutFailure');
+    expect(posts).toBe(1);
+  });
+
+  it.each([null, 1, 5000])('429 기한 %s은 동일 계정·아이에만 남고 수동 재시도 시 해제된다', async deadline => {
+    let current = { ...account, childId };
+    const entry = controllerForTest(client(async url => url.endsWith('/csrf') ? csrf() : json({ data: current })));
+    async function open() {
+      await entry.refresh();
+      const state = entry.getSnapshot();
+      if (state.kind !== 'route') throw new Error('missing route');
+      return state.visit;
+    }
+    await entry.start();
+    const first = await open();
+    entry.rememberHomeRetry(first, deadline);
+    const next = await open();
+    entry.rememberHomeRetry(first, undefined);
+    expect(entry.getHomeRetryAt(next)).toBe(deadline);
+    entry.rememberHomeRetry(next, undefined);
+    expect(entry.getHomeRetryAt(next)).toBeUndefined();
+    entry.rememberHomeRetry(next, deadline);
+    current = { ...current, accountId: requestId };
+    const changed = await open();
+    expect(entry.getHomeRetryAt(changed)).toBeUndefined();
+    entry.rememberHomeRetry(changed, deadline);
+    current = { ...current, childId: requestId };
+    expect(entry.getHomeRetryAt(await open())).toBeUndefined();
   });
 });

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, jest, test } from '@jest/globals';
 import { useState } from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react-native';
-import { AccessibilityInfo, Animated, BackHandler, Dimensions, KeyboardAvoidingView, Platform, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Animated, BackHandler, Dimensions, Keyboard, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, View } from 'react-native';
 
 import { ChildRegistrationForm } from './ChildRegistrationForm';
 import { CHILD_CHARACTERS, UPCOMING_CHILD_CHARACTER, type ChildDraft } from './childRegistrationData';
@@ -205,13 +205,22 @@ test('직접 입력 관심사는 추가하기 전까지 다음으로 넘어가�
   const settings = props();
   await render(<ChildRegistrationForm {...settings} />);
   const input = screen.getByLabelText('직접 입력');
+  const guide = '키보드에서 완료를 눌러 추가해 주세요.';
+  expect(screen.queryByText(guide)).not.toBeOnTheScreen();
+  await fireEvent.changeText(input, '   ');
+  expect(screen.queryByText(guide)).not.toBeOnTheScreen();
+  expect(screen.getByRole('button', { name: '다음으로' })).toBeEnabled();
   await fireEvent.changeText(input, ' 그림 ');
+  expect(screen.getByText(guide)).toBeVisible();
   expect(screen.getByRole('button', { name: '다음으로' })).toBeDisabled();
   await fireEvent(input, 'submitEditing');
   expect(screen.getByText('이미 추가한 관심사예요.')).toBeVisible();
+  expect(screen.queryByText(guide)).not.toBeOnTheScreen();
   expect(settings.onChange).not.toHaveBeenCalled();
   await fireEvent.changeText(input, ' 책 놀이 ');
+  expect(screen.getByText(guide)).toBeVisible();
   await fireEvent(input, 'submitEditing');
+  expect(screen.queryByText(guide)).not.toBeOnTheScreen();
   expect(settings.onChange).toHaveBeenCalledWith({ interests: ['그림', '책 놀이'] });
   await fireEvent.press(screen.getByRole('button', { name: '그림 관심사 제거' }));
   expect(settings.onChange).toHaveBeenLastCalledWith({ interests: [] });
@@ -245,9 +254,9 @@ test('날짜 선택을 취소하면 입력을 보존하고 다시 열어 확인�
   await fireEvent.press(screen.getByRole('button', { name: '취소' }));
   expect(settings.onChange).not.toHaveBeenCalled();
   await open();
-  expect(screen.getByText('2024.02.29')).toBeVisible();
+  expect(screen.getByText('2024년 2월 29일')).toBeVisible();
   await fireEvent.press(screen.getByRole('button', { name: '일 28' }));
-  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  await fireEvent.press(screen.getByRole('button', { name: '선택 완료' }));
   expect(settings.onChange).toHaveBeenCalledWith({ birthDate: '2024-02-28' });
 });
 
@@ -280,12 +289,13 @@ test('성별 선택지는 프로필 레이아웃 밖에 펼쳐지고 눌러 선�
   await render(<ChildRegistrationForm {...settings} />);
   const trigger = screen.getByRole('button', { name: '성별' });
   const chevron = () => screen.getByTestId('child-gender-chevron');
-  const closedRotation = StyleSheet.flatten(chevron().props.style).transform;
+  const closedRotation = [{ rotate: '90deg' }];
+  expect(chevron()).toHaveStyle({ transform: closedRotation });
   await fireEvent.press(trigger);
 
   expect(screen.getByTestId('child-gender-options')).toHaveStyle({ position: 'absolute' });
   expect(screen.getByRole('button', { name: '성별', expanded: true })).toBeVisible();
-  expect(chevron()).toHaveStyle({ transform: [{ rotate: '90deg' }] });
+  expect(chevron()).toHaveStyle({ transform: [{ rotate: '270deg' }] });
   await fireEvent.press(screen.getByRole('button', { name: '남자' }));
   expect(settings.onChange).toHaveBeenCalledWith({ gender: 'MALE' });
   expect(screen.queryByTestId('child-gender-options')).not.toBeOnTheScreen();
@@ -337,10 +347,159 @@ test('생년월일 선택창이 나타나는 동안에도 날짜를 확인하고
   expect(timing).toHaveBeenLastCalledWith(expect.anything(),
     expect.objectContaining({ toValue: 1, duration: 160, useNativeDriver: true }));
   await fireEvent.press(screen.getByRole('button', { name: '일 28' }));
-  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  await fireEvent.press(screen.getByRole('button', { name: '선택 완료' }));
   expect(settings.onChange).toHaveBeenCalledWith({ birthDate: '2024-02-28' });
   expect(screen.queryByRole('header', { name: '생년월일 선택' })).not.toBeOnTheScreen();
   expect(animation.stop).toHaveBeenCalled();
   await open();
   expect(timing).toHaveBeenCalledTimes(2);
+});
+
+test('빈 필드는 조용히 두고 길이 오류는 이동 후 표시하며 수정한 필드만 해제한다', async () => {
+  const settings = props();
+  function Form() {
+    const [value, setValue] = useState<ChildDraft>({ ...draft, name: '', nickname: '' });
+    return <ChildRegistrationForm {...settings} draft={value} onChange={change => setValue(current => ({ ...current, ...change }))} />;
+  }
+  await render(<Form />);
+  const name = screen.getByLabelText('아이 이름');
+  const nickname = screen.getByLabelText('아이 애칭');
+  expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+  await fireEvent.changeText(name, '김도담도담이');
+  await fireEvent(name, 'blur');
+  expect(name).toHaveStyle({ borderColor: '#BC135D', borderWidth: 2 });
+  await fireEvent(nickname, 'blur');
+  expect(screen.getAllByRole('alert')).toHaveLength(2);
+  await fireEvent.changeText(name, '김도담');
+  expect(screen.getByRole('alert')).toHaveTextContent('애칭은 1~20자로 입력해 주세요.');
+  expect(screen.getByRole('button', { name: '다음으로' })).toBeDisabled();
+  await fireEvent.changeText(nickname, '도담이');
+  expect(screen.getByRole('button', { name: '다음으로' })).toBeEnabled();
+});
+
+test('서버가 거절한 필드의 값과 선택값을 보존하고 잘못된 필드만 안내한다', async () => {
+  await render(<ChildRegistrationForm {...props()} errors={{ birthDate: '날짜', gender: '성별', characterId: '캐릭터' }} />);
+  expect(screen.getAllByRole('alert')).toHaveLength(3);
+  expect(screen.getByRole('button', { name: '생년월일 선택' })).toHaveStyle({ borderColor: '#BC135D' });
+  expect(screen.getByRole('button', { name: '성별' })).toHaveStyle({ borderColor: '#BC135D' });
+  expect(screen.getByText('여자 도담이를 다시 선택해 주세요.')).toBeVisible();
+  expect(screen.getByLabelText('아이 이름')).toHaveDisplayValue(draft.name);
+  expect(screen.getByRole('button', { name: '다음으로' })).toBeDisabled();
+});
+
+test('등록 제한 기한에만 버튼을 다시 활성화하며 자동 등록하지 않는다', async () => {
+  jest.useFakeTimers();
+  try {
+    const settings = props();
+    await render(<ChildRegistrationForm {...settings} confirmation retryAt={Date.now() + 1200} />);
+    expect(screen.getByRole('button', { name: '2초 후 등록 가능' })).toBeDisabled();
+    await act(async () => { jest.advanceTimersByTime(1200); });
+    expect(screen.getByRole('button', { name: '등록하고 시작' })).toBeEnabled();
+    expect(settings.onSubmit).not.toHaveBeenCalled();
+  } finally { jest.useRealTimers(); }
+});
+
+test.each(['ios', 'android'] as const)('%s 이름과 애칭은 입력 전후와 오류 상태에서 같은 글꼴과 상하 여백을 유지한다', async os => {
+  jest.replaceProperty(Platform, 'OS', os);
+  const settings = props();
+  const window = Dimensions.get('window');
+  try {
+    await act(() => Dimensions.set({ window: { ...window, width: 1180, height: 820, fontScale: 1.5 } }));
+    await render(<ChildRegistrationForm {...settings} draft={{ ...draft, name: '', nickname: '' }} />);
+    for (const placeholder of ['이름 1~5자', '애칭 1~20자']) {
+      const input = screen.getByPlaceholderText(placeholder);
+      const style = () => StyleSheet.flatten(input.props.style);
+      expect(style().lineHeight).toBe(os === 'ios' ? undefined : 23.8);
+      if (os === 'ios') expect(style().textAlign).toBe('left');
+      expect(style().paddingVertical + style().borderWidth).toBe(16);
+      await fireEvent(input, 'focus');
+      expect(style().paddingVertical + style().borderWidth).toBe(16);
+      await fireEvent(input, 'blur');
+    }
+    await screen.rerender(<ChildRegistrationForm {...settings} errors={{ name: '이름', nickname: '애칭' }} />);
+    for (const label of ['아이 이름', '아이 애칭']) {
+      const input = screen.getByLabelText(label);
+      await fireEvent(input, 'focus');
+      expect(input).toHaveStyle({ minHeight: 60, paddingVertical: 14, borderWidth: 2, borderColor: '#BC135D' });
+      expect(StyleSheet.flatten(input.props.style).lineHeight).toBe(os === 'ios' ? undefined : 23.8);
+    }
+  } finally { await act(() => Dimensions.set({ window })); }
+});
+
+test('100% → 150% → 100%에서 입력 상태를 보존하고 가로 열 너비를 다시 계산한다', async () => {
+  const original = Dimensions.get('window');
+  const scale = (fontScale: number) => act(() => Dimensions.set({
+    window: { ...original, width: 1180, height: 771, fontScale },
+  }));
+  try {
+    await scale(1);
+    await render(<ChildRegistrationForm {...props()} />);
+    const input = screen.getByLabelText('직접 입력');
+    const fields = () => StyleSheet.flatten(screen.getByTestId('child-profile-fields').props.style);
+    const preview = () => screen.getByTestId('child-character-preview');
+    const initial = fields();
+    expect(initial).toMatchObject({ width: 0, flexGrow: 1 });
+    expect(preview()).toHaveStyle({ alignSelf: 'flex-start', width: '35.6%' });
+    await fireEvent(input, 'focus');
+    await fireEvent.changeText(input, '기차');
+    await scale(1.5);
+    expect(fields().width).toBeUndefined();
+    expect(fields().flexGrow).toBeUndefined();
+    expect(preview()).toHaveStyle({ alignSelf: 'center', width: '100%' });
+    await scale(1);
+    expect(fields()).toEqual(initial);
+    expect(preview()).toHaveStyle({ alignSelf: 'flex-start', width: '35.6%' });
+    expect(screen.getByLabelText('직접 입력')).toBe(input);
+    expect(input).toHaveDisplayValue('기차');
+    expect(input.props.placeholder).toBeUndefined();
+  } finally {
+    await act(() => Dimensions.set({ window: original }));
+  }
+});
+
+test.each(['ios', 'android'] as const)('%s 관심사 안내가 가린 높이만큼만 스크롤하고 매 입력마다 이동하지 않는다', async os => {
+  jest.replaceProperty(Platform, 'OS', os);
+  jest.useFakeTimers();
+  try {
+    const keyboard = { screenY: 400, screenX: 0, width: 1180, height: 371 };
+    const metrics = jest.spyOn(Keyboard, 'metrics').mockReturnValue(undefined);
+    jest.spyOn(Keyboard, 'isVisible').mockReturnValue(true);
+    const listeners = jest.spyOn(Keyboard, 'addListener');
+    const scrollTo = jest.spyOn(ScrollView.prototype, 'scrollTo').mockClear();
+    const bottom = os === 'ios' ? 400 : 350;
+    jest.spyOn(ScrollView.prototype, 'getNativeScrollRef').mockReturnValue({
+      measureInWindow: (callback: Parameters<View['measureInWindow']>[0]) => callback(0, 0, 1180, os === 'ios' ? 680 : bottom),
+    } as View);
+    let noticeY = bottom - 4;
+    jest.spyOn(View.prototype, 'measureInWindow').mockImplementation(callback => callback(0, noticeY, 300, 20));
+    const frame = () => act(() => { jest.advanceTimersByTime(32); });
+    await render(<ChildRegistrationForm {...props()} />);
+    const input = screen.getByLabelText('직접 입력');
+    await fireEvent(input, 'focus');
+    await fireEvent.changeText(input, '그');
+    await frame();
+    expect(scrollTo).not.toHaveBeenCalled();
+    metrics.mockReturnValue(keyboard);
+    const didShow = listeners.mock.calls.findLast(([name]) => name === 'keyboardDidShow')?.[1];
+    await act(() => (didShow as () => void)());
+    await frame();
+    expect(scrollTo).toHaveBeenCalledWith({ y: 28, animated: false });
+    await fireEvent.changeText(input, '그림');
+    await frame();
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+    await fireEvent(input, 'submitEditing');
+    await frame();
+    expect(screen.getByText('이미 추가한 관심사예요.')).toBeVisible();
+    expect(scrollTo).toHaveBeenCalledTimes(2);
+    noticeY = bottom - 70;
+    await fireEvent.changeText(input, '기차');
+    await frame();
+    expect(scrollTo).toHaveBeenCalledTimes(2);
+    await fireEvent(input, 'blur');
+    await fireEvent.changeText(input, '그림');
+    await frame();
+    expect(scrollTo).toHaveBeenCalledTimes(2);
+  } finally {
+    jest.useRealTimers();
+  }
 });

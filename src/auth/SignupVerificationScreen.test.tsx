@@ -69,11 +69,12 @@ test('주소 확인과 발송을 분리하고 선행 0을 보존한 인증 결�
   expect(flow.issue).not.toHaveBeenCalled();
   expect(screen.getByRole('header', { name: '이메일 인증' })).toBeVisible();
   await fireEvent.press(screen.getByRole('button', { name: '인증번호 받기' }));
+  expect(screen.getByText('이메일로 받은 인증번호 6자리를 입력해 주세요.')).toBeVisible();
   const input = screen.getByLabelText('인증번호 6자리');
   await fireEvent.changeText(input, '01234');
-  expect(screen.getByRole('button', { name: '확인' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: '인증번호 확인' })).toBeDisabled();
   await fireEvent.changeText(input, '012345');
-  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  await fireEvent.press(screen.getByRole('button', { name: '인증번호 확인' }));
   expect(flow.verify).toHaveBeenCalledWith('012345');
   expect(screen.getByRole('header', { name: '이메일 인증 완료' })).toBeVisible();
   expect(flow.submitSignup).not.toHaveBeenCalled();
@@ -137,14 +138,16 @@ test('기한과 요청 제한에 맞춰 확인·재전송을 막고 새 요청 I
   await fireEvent.changeText(screen.getByLabelText('인증번호 6자리'), '123456');
   await act(() => update({ issueRetryAt: Date.now() + 5_000, message: '잠시 기다려 주세요.' }));
   expect(screen.getByRole('button', { name: '인증번호 재전송' })).toBeDisabled();
-  expect(screen.getByRole('button', { name: '확인' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: '인증번호 확인' })).toBeEnabled();
   expect(screen.getByRole('alert')).toHaveTextContent('잠시 기다려 주세요.');
+  await act(() => update({ message: undefined }));
+  expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
   await act(() => update({ issueRetryAt: undefined, verifyRetryAt: Date.now() + 4_000, message: '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.' }));
   expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.getByRole('button', { name: /초 후 확인 가능/ })).toBeDisabled();
   expect(screen.getByRole('button', { name: '인증번호 재전송' })).toBeEnabled();
   await act(() => update({ verifyRetryAt: undefined, expiresAt: Date.now() - 10 }));
-  expect(screen.getByRole('button', { name: '확인' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: '인증번호 확인' })).toBeDisabled();
   expect(screen.getByRole('button', { name: '인증번호 재전송' })).toBeEnabled();
 });
 
@@ -163,7 +166,7 @@ test('초안 복원 후 여섯 칸 오류를 편집으로 해제하고 같은 �
   expect(screen.getByLabelText('인증번호 6자리')).toBe(code);
   expect(code).toHaveDisplayValue('012346');
   expect(flow.verify).not.toHaveBeenCalled();
-  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  await fireEvent.press(screen.getByRole('button', { name: '인증번호 확인' }));
   expect(flow.verify).toHaveBeenCalledWith('012346');
 });
 
@@ -189,7 +192,7 @@ test('Android는 실제 OTP 입력을 보존하고 번호 칸에 네이티브 �
     expect(input).toHaveProp('underlineColorAndroid', 'transparent');
     expect(input).toHaveStyle({ fontSize: 1, color: 'transparent' });
     await fireEvent.changeText(input, '012345');
-    await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+    await fireEvent.press(screen.getByRole('button', { name: '인증번호 확인' }));
     expect(flow.verify).toHaveBeenCalledWith('012345');
   } finally {
     platform.restore();
@@ -213,9 +216,9 @@ test('iPad는 이메일용 키보드에서 숫자·기호 키보드로 전환하
     await fireEvent.changeText(code, '01');
     await fireEvent.changeText(code, '01#');
     expect(code).toHaveDisplayValue('01');
-    expect(screen.getByRole('button', { name: '확인' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '인증번호 확인' })).toBeDisabled();
     await fireEvent.changeText(code, '012345');
-    await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+    await fireEvent.press(screen.getByRole('button', { name: '인증번호 확인' }));
     expect(flow.verify).toHaveBeenCalledWith('012345');
   } finally {
     tablet.mockRestore();
@@ -244,6 +247,8 @@ test('가입 결과 미확정 시 비밀번호를 없애고 로그인만 제공�
   await act(() => update({ step: 'form', signupStatus: 'uncertain' }));
   expect(screen.getByLabelText('비밀번호', { includeHiddenElements: true })).toHaveDisplayValue('');
   expect(screen.getByRole('alert')).toHaveTextContent('회원가입 결과를 확인할 수 없어요');
+  expect(screen.getByText(/가입할 때 입력한 정보로 로그인해 주세요/)).toBeVisible();
+  expect(screen.queryByRole('button', { name: '닫기' })).not.toBeOnTheScreen();
   await fireEvent.press(screen.getByRole('button', { name: '로그인하기' }));
   expect(screen.getAllByRole('button')).toHaveLength(1);
   expect(back).toHaveBeenCalledTimes(1);
@@ -278,10 +283,42 @@ test('제한 시간 경계에서 버튼만 전환하고 연결 오류를 숨기�
     await act(() => update({ message: '인터넷 연결을 확인해 주세요.' }));
     expect(screen.getByRole('alert')).toHaveTextContent('인터넷 연결을 확인해 주세요.');
     await act(() => { jest.advanceTimersByTime(1000); });
-    expect(screen.getByRole('button', { name: '확인' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '인증번호 확인' })).toBeEnabled();
     expect(flow.issue).not.toHaveBeenCalled();
     expect(flow.verify).not.toHaveBeenCalled();
   } finally {
     jest.useRealTimers();
   }
+});
+
+test.each([undefined, '1.5'])('재전송 대기 중 확인 429에 유효한 기한이 없으면 확인 오류를 표시한다 (%s)', async header => {
+  const id = '88888888-8888-4888-8888-888888888888';
+  const expiresAt = new Date(Date.now() + 9 * 3600_000 + 120_000).toISOString().replace('Z', '+09:00');
+  const json = (body: unknown, status = 200, retry?: string) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json', ...(retry ? { 'Retry-After': retry } : {}) },
+  });
+  const limit = { error: { code: 'RATE_LIMITED', message: 'limit', requestId: id } };
+  const replies = [json({ data: { challengeId: id, expiresAt } }), json(limit, 429, '30'), json(limit, 429, header)];
+  const fetchImpl = jest.fn<ApiFetch>(async url => {
+    if (url.endsWith('/csrf')) return json({ token: 'sample', headerName: 'X-XSRF-TOKEN', parameterName: '_csrf' });
+    const reply = replies.shift();
+    if (!reply) throw new Error('Unexpected request');
+    return reply;
+  });
+  const api = createApiClient({ appEnv: 'test', apiMode: 'real', apiBaseUrl: 'https://example.invalid/api/v1' }, { fetchImpl });
+  if (!api.ok) throw new Error('Invalid test config');
+  const flow = createEmailVerification(api.value, 'SIGNUP');
+  flow.setEmail('guardian@example.test');
+  flow.openEmail();
+  await flow.issue();
+  flow.setCodeDraft('012345');
+  await flow.issue();
+  await render(<SignupVerificationScreen flow={flow} onBack={jest.fn()} />);
+  expect(screen.getByRole('button', { name: '인증번호 재전송' })).toBeDisabled();
+  expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+  await fireEvent.press(screen.getByRole('button', { name: '인증번호 확인' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.');
+  expect(screen.getByRole('button', { name: '인증번호 확인' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: '인증번호 재전송' })).toBeDisabled();
+  expect(fetchImpl.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(3);
 });

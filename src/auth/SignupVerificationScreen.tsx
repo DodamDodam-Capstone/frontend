@@ -4,6 +4,7 @@ import {
   Pressable, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View,
 } from 'react-native';
 
+import { dialogStyles, FeedbackDialog } from '../components/FeedbackDialog';
 import { AppText } from '../components/AppText';
 import { Button } from '../components/Button';
 import { AuthNotice } from './AuthNotice';
@@ -189,14 +190,10 @@ export function SignupVerificationScreen({ flow, onBack }: { flow: ScreenFlow; o
           </ScrollView>
         </KeyboardAvoidingView>
       </View>
-      {uncertain && <View style={styles.overlay} accessibilityViewIsModal importantForAccessibility="yes">
-        <ScrollView bounces={false} style={styles.result}>
-          <AppText accessibilityRole="alert" ref={result} style={styles.resultTitle}>회원가입 결과를 확인할 수 없어요</AppText>
-          <View style={styles.resultBody}>
-            <AppText style={styles.resultCopy}>{'이미 가입이 완료되었을 수 있어요.\n입력하신 이메일과 비밀번호로 로그인해 주세요.'}</AppText>
-            <Button label="로그인하기" onPress={close} />
-          </View>
-        </ScrollView>
+      {uncertain && <View style={dialogStyles.overlay} accessibilityViewIsModal importantForAccessibility="yes">
+        <FeedbackDialog alert titleRef={result} title="회원가입 결과를 확인할 수 없어요"
+          description={'가입이 완료됐을 수 있어요.\n가입할 때 입력한 정보로 로그인해 주세요.'}
+          primary={{ label: '로그인하기', onPress: close }} />
       </View>}
       {panel && <VerificationPanel step={state.step} email={state.email} busy={state.busy}
         codeDraft={state.codeDraft} onDraft={flow.setCodeDraft} fieldCodeError={state.fieldCodeError} reissue={state.reissue}
@@ -209,12 +206,6 @@ export function SignupVerificationScreen({ flow, onBack }: { flow: ScreenFlow; o
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.surface },
-  overlay: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(0,0,0,0.70)', alignItems: 'center', justifyContent: 'center', padding: 16 },
-  result: { width: '100%', maxWidth: 516, flexGrow: 0, borderRadius: 36, overflow: 'hidden', backgroundColor: colors.surface },
-  resultTitle: { ...typography.body, color: colors.textPrimary, textAlign: 'center', fontFamily: fonts.extraBold,
-    padding: 19, backgroundColor: colors.surfaceWhite },
-  resultBody: { padding: 28, gap: 22 },
-  resultCopy: { ...typography.input, textAlign: 'center', fontFamily: fonts.bold, color: colors.textSecondary },
   layout: { flex: 1, flexDirection: 'row' },
   formColumn: { flex: 1 },
   formScroll: { flexGrow: 1, justifyContent: 'center', paddingHorizontal: '3%', paddingVertical: 24 },

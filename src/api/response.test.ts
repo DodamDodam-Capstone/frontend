@@ -16,6 +16,43 @@ describe('SCRUM-166 JSON·204 응답', () => {
       .toMatchObject({ kind: 'json', data: { childId: null, hasPin: false }, meta: { status } });
   });
 
+  it.each([200, 201, 202])('%i에서 data와 오류가 공존하면 안전한 헤더만 남기고 두 본문 모두 버린다', async status => {
+    const error = { code: 'AUTH_STATE_UNAVAILABLE', message: 'synthetic-detail', requestId, fields: [] };
+    const response = jsonResponse({ data: { childId: null }, error }, status, {
+      'Set-Cookie': 'synthetic-cookie', 'Retry-After': '7', Location: '/api/v1/children/synthetic-child',
+    });
+    expect(await parseApiResponse(response, jsonExpectation)).toEqual({
+      kind: 'format_error', reason: 'invalid_envelope', meta: {
+        status, headers: { requestId, contentType: 'application/json', location: '/api/v1/children/synthetic-child', retryAfter: '7' },
+      },
+    });
+  });
+
+  it.each([false, 0, '', {}, []])('200의 null이 아닌 비정상 error 값도 성공으로 처리하지 않는다 %#', async error => {
+    const response = jsonResponse({ data: { items: [] }, error });
+    expect(await parseApiResponse(response, jsonExpectation)).toMatchObject({ kind: 'format_error', reason: 'invalid_envelope' });
+  });
+
+  it('200의 error가 null이면 기존대로 data만 전달하고 본문의 추가 메타데이터는 노출하지 않는다', async () => {
+    const data = { childId: null };
+    const response = jsonResponse({ data, error: null, meta: { detail: 'synthetic-detail' } });
+    expect(await parseApiResponse(response, jsonExpectation)).toEqual({
+      kind: 'json', data, meta: {
+        status: 200, headers: { requestId, contentType: 'application/json', location: null, retryAfter: null },
+      },
+    });
+  });
+
+  it.each([[429, 'RATE_LIMITED'], [503, 'AUTH_STATE_UNAVAILABLE']])(
+    '%i에 data가 함께 있어도 기존 HTTP 오류와 제한 헤더를 유지한다', async (status, code) => {
+      const error = { code, message: 'synthetic-detail', requestId, fields: [] };
+      const response = jsonResponse({ data: { items: [] }, error }, status, { 'Retry-After': '7' });
+      const result = await parseApiResponse(response, jsonExpectation);
+      expect(result).toMatchObject({ kind: 'http_error', error, meta: { status, headers: { retryAfter: '7' } } });
+      expect(result).not.toHaveProperty('data');
+    },
+  );
+
   it.each([null, false, 0, '', [], [1, null]])('data:unknown을 변형하지 않으며 업무 DTO를 보증하지 않는다: %#', async (data) => {
     expect(await parseApiResponse(jsonResponse({ data }), jsonExpectation)).toMatchObject({ kind: 'json', data });
   });
