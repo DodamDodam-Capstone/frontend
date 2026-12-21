@@ -12,14 +12,19 @@ type ChildReadControls = {
   isCurrent: () => boolean;
   receiveProtectedAuthResult: (result: ApiResult, stillCurrent?: () => boolean) => Promise<boolean>;
 };
-type ChildWriteControls = ChildReadControls & { beforeSend: () => boolean };
+type ChildWriteControls = ChildReadControls & {
+  beforeSend: () => boolean;
+  isPendingWrite?: () => boolean;
+  onWriteUncertain?: () => void;
+};
 export type ChildRegistrationResult =
   | { kind: 'ignored' }
   | { kind: 'check'; reason: 'created' | 'existing' | 'uncertain'; message: string; expectedChildId?: string }
-  | { kind: 'rejected'; message: string; errors?: ChildFieldErrors; retryAt?: number };
+  | { kind: 'rejected'; message: string; errors?: ChildFieldErrors; retryAt?: number; limited?: true };
 export type RegisteredChildResult =
   | { kind: 'found'; childId: string }
-  | { kind: 'unresolved'; retryAt?: number }
+  | { kind: 'empty' }
+  | { kind: 'unresolved'; retryAt?: number; connectionFailed?: true }
   | { kind: 'ignored' };
 
 const uncertain = { kind: 'check', reason: 'uncertain', message: '등록 결과를 확인하고 있어요.' } as const;
@@ -95,7 +100,17 @@ export async function requestChildRegistration(
 
   const result = await client.request({ method: 'POST', path: '/children', ...body.value },
     () => stillCurrent() && controls.beforeSend());
-  if (!stillCurrent() || result.kind === 'stale_response') return { kind: 'ignored' };
+  // 5xx는 HTML 등 오류 본문 형식과 무관하게 저장 여부가 불명확하다. 같은 요청의 종결만 기록한다.
+  if (result.kind === 'transport_error'
+    || (result.kind === 'response' && result.response.status >= 500 && result.response.status <= 599)) {
+    if (client.isCurrentContext(context)) controls.onWriteUncertain?.();
+    return stillCurrent() ? uncertain : { kind: 'ignored' };
+  }
+  // 화면이 내려간 뒤에는 같은 요청의 확정 거절만 복구한다. 만료·성공·충돌은 이전 화면에서 처리하지 않는다.
+  const canRead = () => stillCurrent() || (result.kind === 'response'
+    && [400, 403, 413, 415, 429].includes(result.response.status)
+    && controls.isPendingWrite?.() === true && client.isCurrentContext(context));
+  if (!canRead() || result.kind === 'stale_response') return { kind: 'ignored' };
   const receivedAt = Date.now();
 
   if (result.kind === 'not_sent') {
@@ -103,12 +118,11 @@ export async function requestChildRegistration(
     if (result.reason !== 'csrf_unavailable') return { kind: 'ignored' };
     const limited = await readCsrfLimit(result.csrf, receivedAt);
     if (!stillCurrent()) return { kind: 'ignored' };
-    return limited ? { kind: 'rejected', message: rateLimitMessage, ...limited } : { kind: 'rejected', message: csrfMessage };
+    return limited ? { kind: 'rejected', limited: true, message: rateLimitMessage, ...limited } : { kind: 'rejected', message: csrfMessage };
   }
-  if (result.kind === 'transport_error') return uncertain;
 
-  const parsed = await readProtectedResponse(result, 201, controls.receiveProtectedAuthResult, stillCurrent);
-  if (!parsed || !stillCurrent()) return { kind: 'ignored' };
+  const parsed = await readProtectedResponse(result, 201, controls.receiveProtectedAuthResult, canRead);
+  if (!parsed || !canRead()) return { kind: 'ignored' };
   if (parsed.kind === 'json' && isChildView(parsed.data)
     && parsed.meta.headers.location === `/api/v1/children/${parsed.data.childId}`) {
     return { kind: 'check', reason: 'created', expectedChildId: parsed.data.childId, message: '아이 정보를 불러오고 있어요.' };
@@ -130,14 +144,15 @@ export async function requestChildRegistration(
     case 'child_limit_reached':
       return { kind: 'check', reason: 'existing', message: '이미 등록된 아이 정보를 확인하고 있어요.' };
     case 'rate_limited':
-      return { kind: 'rejected', message: rateLimitMessage, ...retryAtFor(decision, receivedAt) };
+      return { kind: 'rejected', limited: true, message: rateLimitMessage, ...retryAtFor(decision, receivedAt) };
     case 'csrf_invalid': {
+      if (!stillCurrent()) return { kind: 'rejected', message: csrfMessage };
       const recovery = await client.recoverCsrf(result.context);
-      if (!stillCurrent()) return { kind: 'ignored' };
+      if (!canRead()) return { kind: 'ignored' };
       if (recovery.kind === 'failed') {
         const limited = await readCsrfLimit(recovery.failure, Date.now());
-        if (!stillCurrent()) return { kind: 'ignored' };
-        if (limited) return { kind: 'rejected', message: rateLimitMessage, ...limited };
+        if (!canRead()) return { kind: 'ignored' };
+        if (limited) return { kind: 'rejected', limited: true, message: rateLimitMessage, ...limited };
       }
       const ready = recovery.kind === 'refreshed' || recovery.kind === 'already_recovered';
       return { kind: 'rejected', message: ready ? '보안 확인을 다시 마쳤어요. 다시 등록해 주세요.' : csrfMessage };
@@ -159,6 +174,7 @@ export async function requestRegisteredChild(client: ApiClient, controls: ChildR
 
   const result = await client.request({ method: 'GET', path: '/children' }, stillCurrent);
   if (!stillCurrent() || result.kind === 'stale_response') return { kind: 'ignored' };
+  if (result.kind === 'transport_error') return { kind: 'unresolved', connectionFailed: true };
   if (result.kind !== 'response') return { kind: 'unresolved' };
   const receivedAt = Date.now();
 
@@ -166,6 +182,7 @@ export async function requestRegisteredChild(client: ApiClient, controls: ChildR
   if (!parsed || !stillCurrent()) return { kind: 'ignored' };
   if (parsed.kind === 'json' && isRecord(parsed.data) && Object.keys(parsed.data).length === 1) {
     const { items } = parsed.data;
+    if (Array.isArray(items) && items.length === 0) return { kind: 'empty' };
     if (Array.isArray(items) && items.length === 1 && isChildView(items[0])) {
       return { kind: 'found', childId: items[0].childId };
     }

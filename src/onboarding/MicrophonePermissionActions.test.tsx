@@ -386,6 +386,8 @@ test.each(['조회', '요청'])('%s 결과가 차단이면 OS 요청을 반복�
     await press('마이크 권한');
   }
   expect(await screen.findByText(/기기 설정에서 도담도담의/)).toBeVisible();
+  expect(screen.getByRole('header', { name: '마이크 권한이 꺼져 있어요' })).toBeVisible();
+  expect(screen.getByRole('button', { name: '건너뛰기' })).toHaveStyle({ backgroundColor: '#F1ECE4' });
   expect(request).toHaveBeenCalledTimes(step === '요청' ? 1 : 0);
   expect(complete).not.toHaveBeenCalled();
   expect(screen.queryByRole('button', { name: '다시 시도' })).toBeNull();

@@ -3,22 +3,25 @@ import type { CsrfResult } from '../api/csrf';
 import { classifyRecovery, readCsrfFailure, type RecoveryDecision } from '../api/recovery';
 import { parseApiResponse } from '../api/response';
 
+export type LogoutFailure = 'failed' | 'connection' | 'limited';
+
 export type LogoutResult = (
   | { kind: 'accepted'; csrfFailed: boolean }
   | { kind: 'expired' }
-  | { kind: 'rejected'; feedback: string }
+  | { kind: 'rejected'; failure: LogoutFailure; feedback: string }
   | { kind: 'uncertain' }
   | { kind: 'ignored' }
 ) & { context?: AuthContext; retryAt?: number; csrfLimited?: true };
 
-type LogoutDecision = { outcome: AuthOutcome; expired?: true; feedback?: string; retryAt?: number };
+type LogoutDecision = { outcome: AuthOutcome; expired?: true; feedback?: string; limited?: true; retryAt?: number };
 
 const csrfFeedback = '로그아웃 보안 확인에 실패했어요. 다시 시도해 주세요.';
 const rateLimitFeedback = '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.';
 
 function retryAtFor(decision: RecoveryDecision, receivedAt: number): number | undefined {
   if (decision.kind === 'rate_limited' && decision.retryAfter.kind === 'valid') {
-    return receivedAt + decision.retryAfter.seconds * 1000;
+    const deadline = receivedAt + decision.retryAfter.seconds * 1000;
+    if (Number.isSafeInteger(deadline)) return deadline;
   }
 }
 
@@ -35,7 +38,7 @@ async function classifyLogout(response: Response): Promise<LogoutDecision> {
     case 'csrf_invalid':
       return { outcome: 'csrf_invalid' };
     case 'rate_limited':
-      return { outcome: 'unchanged', feedback: rateLimitFeedback, retryAt: retryAtFor(decision, receivedAt) };
+      return { outcome: 'unchanged', limited: true, feedback: rateLimitFeedback, retryAt: retryAtFor(decision, receivedAt) };
     case 'validation_failed':
     case 'request_too_large':
     case 'unsupported_media_type':
@@ -77,14 +80,19 @@ export async function submitLogoutRequest(client: ApiClient, onConfirmed?: () =>
   const preflight = operation.kind === 'not_sent' && operation.reason === 'csrf_unavailable';
   const limited = await csrfRateLimit(preflight ? operation.csrf : refresh, receivedAt);
   if (outcome === 'changed') return { kind: 'accepted', csrfFailed: refresh?.ok !== true, context, ...limited };
-  if (limited) return { kind: 'rejected', feedback: rateLimitFeedback, context, ...limited };
+  if (limited) return { kind: 'rejected', failure: 'limited', feedback: rateLimitFeedback, context, ...limited };
   if (outcome === 'csrf_invalid') return {
-    kind: 'rejected', context,
+    kind: 'rejected', failure: 'failed', context,
     feedback: refresh?.ok ? '보안 확인을 다시 마쳤어요. 로그아웃을 다시 눌러 주세요.' : csrfFeedback,
   };
-  if (preflight) return { kind: 'rejected', feedback: csrfFeedback, context };
+  // 전송 전에 실패한 CSRF 조회만 연결 오류다. 전송 후 응답 유실은 위에서 결과 불명으로 처리한다.
+  if (preflight) return {
+    kind: 'rejected', failure: operation.csrf?.reason === 'network' ? 'connection' : 'failed',
+    feedback: csrfFeedback, context,
+  };
   if (classified.decision?.feedback) return {
-    kind: 'rejected', feedback: classified.decision.feedback, context, retryAt: classified.decision.retryAt,
+    kind: 'rejected', failure: classified.decision.limited ? 'limited' : 'failed',
+    feedback: classified.decision.feedback, context, retryAt: classified.decision.retryAt,
   };
   return { kind: 'ignored', context };
 }

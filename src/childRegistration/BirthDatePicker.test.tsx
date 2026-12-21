@@ -15,6 +15,8 @@ test('세 휠을 스크롤해 날짜를 고르고 확인할 때만 날짜를 확
   };
   await render(<BirthDatePicker {...props} value="2020-02-29" />);
 
+  expect(screen.getByText('2020년 2월 29일')).toBeVisible();
+  expect(screen.queryByRole('button', { name: '닫기' })).not.toBeOnTheScreen();
   async function scroll(wheel: string, index: number) {
     const column = screen.getByTestId(`child-birth-${wheel}`);
     await fireEvent(column, 'momentumScrollEnd', { nativeEvent: { contentOffset: { x: 0, y: 48 * index } } });
@@ -29,7 +31,7 @@ test('세 휠을 스크롤해 날짜를 고르고 확인할 때만 날짜를 확
   await scroll('day', 24);
   expect(onChange).toHaveBeenLastCalledWith('2019-03-25');
   expect(onConfirm).not.toHaveBeenCalled();
-  await fireEvent.press(screen.getByRole('button', { name: '확인' }));
+  await fireEvent.press(screen.getByRole('button', { name: '선택 완료' }));
   expect(onConfirm).toHaveBeenCalledTimes(1);
 });
 
@@ -61,14 +63,14 @@ test('연도 휠 관성이 끝나기 전에는 확인과 윤일 보정을 보류
   await fireEvent(year, 'scrollEndDrag', position(2021));
   await fireEvent(year, 'momentumScrollBegin', position(2021));
   await act(() => { jest.advanceTimersByTime(200); });
-  expect(screen.getByRole('button', { name: '확인' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: '선택 완료' })).toBeDisabled();
   expect(onChange).not.toHaveBeenCalled();
   expect(onConfirm).not.toHaveBeenCalled();
 
   await fireEvent(year, 'momentumScrollEnd', position(2024));
   expect(onChange).toHaveBeenCalledTimes(1);
   expect(onChange).toHaveBeenCalledWith('2024-02-29');
-  expect(screen.getByRole('button', { name: '확인' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: '선택 완료' })).toBeEnabled();
 });
 
 test('선택창을 네이티브 모달로 띄우지 않고 보호 화면 안에 렌더링한다', async () => {

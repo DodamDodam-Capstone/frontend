@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 're
 import { AccessibilityInfo, AppState, Image, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, type Text, View } from 'react-native';
 
 import { AppText } from '../components/AppText';
+import { dialogStyles, FeedbackDialog } from '../components/FeedbackDialog';
 import { CheckBounce } from '../components/AuthMotion';
 import { Button } from '../components/Button';
 import { colors, fonts, typography } from '../theme/tokens';
@@ -19,7 +20,7 @@ const items = [
 const dialogs = {
   rationale: '캐릭터에게 말을 걸 때 마이크를 사용해요.\n대화 중에만 마이크가 켜져요.',
   denied: '마이크 사용이 허용되지 않았어요.\n나중에 설정할 수도 있어요.',
-  blocked: '기기 설정에서 도담도담의\n마이크 권한을 켤 수 있어요.',
+  blocked: '기기 설정에서 도담도담의 마이크 권한을\n켜면 도담이와 이야기할 수 있어요.',
   error: '마이크 권한을 확인할 수 없어요.\n다시 시도해 주세요.',
 };
 type Phase = 'guide' | 'checking' | 'dismissing' | 'requesting' | 'done' | keyof typeof dialogs;
@@ -226,7 +227,11 @@ export function MicrophonePermissionActions({ onComplete, scale = 1 }: { onCompl
       onShow={() => {
         if (dialog && title.current) AccessibilityInfo.sendAccessibilityEvent(title.current, 'focus');
       }}>
-      <View style={styles.backdrop}>
+      {dialog === 'rationale' || dialog === 'blocked' ? <View style={dialogStyles.overlay}>
+        <FeedbackDialog titleRef={title} title={dialog === 'blocked' ? '마이크 권한이 꺼져 있어요' : items[0].title}
+          description={dialogs[dialog]} secondary={{ label: '건너뛰기', onPress: skipItem }}
+          primary={{ label: primary, onPress: accept }} />
+      </View> : <View style={styles.backdrop}>
         <View accessibilityViewIsModal importantForAccessibility="yes" style={styles.card}>
           <ScrollView contentContainerStyle={styles.cardContent} bounces={false}>
             <Image source={require('../../assets/images/onboarding/native/microphone-dialog.png')}
@@ -246,7 +251,7 @@ export function MicrophonePermissionActions({ onComplete, scale = 1 }: { onCompl
             </View>
           </ScrollView>
         </View>
-      </View>
+      </View>}
     </Modal>
   </>;
 }
