@@ -33,6 +33,7 @@ type Props = {
   state: CharacterMotionState;
   size: number;
   active?: boolean;
+  pauseHome?: boolean;
   reduceMotion?: boolean;
   speech?: { playing: boolean; subscribeLevel?: SubscribeSpeechLevel };
   onEnd?: () => void;
@@ -172,11 +173,26 @@ function StaticBody({ clip }: { clip: keyof typeof staticSources }) {
   />;
 }
 
-function ActiveMotion({ state, size, reduceMotion = false, speech, onEnd, onAssetError }: Props) {
+function ActiveMotion({ state, size, pauseHome = false, reduceMotion = false, speech, onEnd, onAssetError }: Props) {
   const playing = speech?.playing ?? false;
   const [playback, dispatch] = useReducer(updatePlayback, { state, reduceMotion, playing }, initialPlayback);
   const { clip, displayedAt, ending, endCount, errorCount, identity } = playback;
   const notified = useRef({ end: 0, error: 0 });
+  const homeImage = useRef<ExpoImage>(null);
+  const paused = useRef(false);
+
+  // 홈 WebP의 마지막 프레임을 보존한다. 늦게 표시된 이미지도 대화 중에는 즉시 멈춘다.
+  useLayoutEffect(() => {
+    const image = homeImage.current;
+    if (clip !== 'home' || displayedAt === undefined || !image) {
+      paused.current = false;
+      return;
+    }
+    if (paused.current === pauseHome) return;
+    paused.current = pauseHome;
+    const operation = pauseHome ? image.stopAnimating() : image.startAnimating();
+    void operation.catch(() => dispatch({ type: 'error', identity }));
+  }, [clip, displayedAt, identity, pauseHome]);
 
   useLayoutEffect(() => {
     dispatch({ type: 'request', request: { state, reduceMotion, playing } });
@@ -215,12 +231,13 @@ function ActiveMotion({ state, size, reduceMotion = false, speech, onEnd, onAsse
       ? <StaticBody clip={clip} />
       : <ExpoImage
           key={identity}
+          ref={clip === 'home' ? homeImage : undefined}
           source={sources[clip]}
           testID={`character-motion-${clip}`}
           contentFit="contain"
           placeholder={placeholderFor(clip)}
           placeholderContentFit="contain"
-          autoplay={!clip.endsWith('-hold')}
+          autoplay={clip === 'home' ? !pauseHome : !clip.endsWith('-hold')}
           useAppleWebpCodec={false}
           onDisplay={() => dispatch({ type: 'display', identity, now: performance.now() })}
           onError={() => dispatch({ type: 'error', identity })}

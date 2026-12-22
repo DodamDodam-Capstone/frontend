@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { AccessibilityInfo, BackHandler, Platform, ScrollView, StyleSheet, View } from 'react-native';
+import { AccessibilityInfo, type Animated, BackHandler, Platform, ScrollView, StyleSheet, View } from 'react-native';
 
 import { classifyRecovery } from '../api/recovery';
 import { parseApiResponse } from '../api/response';
@@ -7,6 +7,9 @@ import type { LogoutFailure } from '../auth/logout';
 import { AppText } from '../components/AppText';
 import { DialogButton } from '../components/FeedbackDialog';
 import { useRetrySeconds } from '../components/useRetrySeconds';
+import type { ConversationScope } from '../conversation/conversationController';
+import { ConversationEntry } from '../conversation/ConversationEntry';
+import type { ConversationLayout } from '../conversation/ui/useConversationEntrance';
 import { useEntrySession } from '../navigation/entrySession';
 import { HOME_DESTINATIONS, type HomeDestination } from '../navigation/routes';
 import { colors, typography } from '../theme/tokens';
@@ -47,10 +50,16 @@ export function HomeEntry({
   visit, childId, animateRegistrationEntry = false, reduceMotion, logoutRetryAt, logoutFeedback, logoutFailure, logoutPending,
 }: HomeEntryProps) {
   const {
-    client, receiveProtectedAuthResult, submitLogout, dismissLogoutFeedback, isHomeVisitCurrent, getHomeRetryAt, rememberHomeRetry,
+    client, receiveProtectedAuthResult, submitLogout, dismissLogoutFeedback, isHomeVisitCurrent, getConversationScope, getHomeRetryAt, rememberHomeRetry,
   } = useEntrySession();
   const [state, setState] = useState<HomeState>(loading);
   const [destination, setDestination] = useState<HomeDestination>();
+  const [conversation, setConversation] = useState<ConversationScope>();
+  const [returnPhase, setReturnPhase] = useState<'moving' | 'waiting'>();
+  const finishReturn = useCallback(() => setReturnPhase('waiting'), []);
+  if (returnPhase && (reduceMotion || (returnPhase === 'waiting' && state.kind !== 'loading'))) {
+    setReturnPhase(undefined);
+  }
   const opened = useRef(false);
   const request = useRef<AbortController | null>(null);
   const registrationEntrancePending = useRef(animateRegistrationEntry);
@@ -180,30 +189,43 @@ export function HomeEntry({
     };
   }, [blocked, destination, load, state]);
 
-  const backToHome = useCallback(() => {
+  const backToHome = useCallback((manual = false) => {
     if (blocked || !opened.current || !isHomeVisitCurrent(visit)) return;
+    // 사용자가 돌아갈 때만 장면을 되감는다. 자동 만료·보호 전환은 기다리지 않는다.
+    if (manual && conversation && !reduceMotion && state.kind === 'ready'
+      && state.talkUntil !== undefined && monotonicNow() < state.talkUntil) {
+      setReturnPhase('moving');
+    }
+    conversation?.stop?.();
+    setConversation(undefined);
     opened.current = false;
     setDestination(undefined);
     void load();
-  }, [blocked, isHomeVisitCurrent, load, visit]);
+  }, [blocked, conversation, isHomeVisitCurrent, load, reduceMotion, state, visit]);
 
   useEffect(() => {
-    if (blocked || !destination || Platform.OS !== 'android') return;
+    if (blocked || (!destination && !returnPhase) || Platform.OS !== 'android') return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-      backToHome();
+      if (destination) backToHome(true);
       return true;
     });
     return () => subscription.remove();
-  }, [backToHome, blocked, destination]);
+  }, [backToHome, blocked, destination, returnPhase]);
 
   function open(next: HomeDestination) {
-    if (blocked || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
+    if (blocked || returnPhase || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
     opened.current = true;
     setDestination(next);
   }
 
   function openConversation() {
     if (!childId || state.kind !== 'ready' || state.talkUntil === undefined || monotonicNow() >= state.talkUntil) return;
+    if (blocked || returnPhase || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
+    if (getConversationScope) {
+      const scope = getConversationScope(visit, childId, state.data.availability.serviceDate);
+      if (!scope) return;
+      setConversation(scope);
+    }
     const conversationId = state.data.activeConversationId;
     open(conversationId
       ? { route: HOME_DESTINATIONS.conversation, childId, intent: 'resume', conversationId }
@@ -211,13 +233,21 @@ export function HomeEntry({
   }
 
   function logout() {
-    if (blocked || logoutSeconds || !isHomeVisitCurrent(visit)) return;
+    if (blocked || returnPhase || logoutSeconds || !isHomeVisitCurrent(visit)) return;
     setDismissed(false);
     void submitLogout();
   }
 
   // 요청 중에는 민감한 화면 트리를 제거하되 현재 방문의 목적지와 조회 결과는 유지한다.
   if (logoutPending) return null;
+
+  const deadline = state.kind === 'ready' ? state.talkUntil : undefined;
+  const renderConversation = conversation && destination?.route === HOME_DESTINATIONS.conversation
+    && state.kind === 'ready' && deadline !== undefined
+    ? (layout: ConversationLayout, opening?: Animated.Value) => (
+      <ConversationEntry home={state.data} scope={conversation} visit={visit} deadline={deadline}
+        layout={layout} opening={opening} reduceMotion={reduceMotion} onHome={backToHome} onRequestHome={() => backToHome(true)} />
+    ) : undefined;
 
   const logoutProps = { onLogout: logout, logoutButtonRef, logoutDisabled: logoutSeconds > 0, logoutRetryAt };
   const display = state.kind === 'ready' ? {
@@ -233,18 +263,19 @@ export function HomeEntry({
   return <View style={styles.screen}>
     <View style={styles.screen} pointerEvents={dialogOpen ? 'none' : 'auto'} accessibilityElementsHidden={dialogOpen}
       importantForAccessibility={dialogOpen ? 'no-hide-descendants' : 'auto'}>
-      {destination || !childId
+      {(destination && !renderConversation) || !childId
         ? <ScrollView bounces={false} style={styles.screen} contentContainerStyle={styles.container}>
-          {destination ? <HomeDestinationPreview destination={destination} onBack={backToHome} /> : <>
+          {destination ? <HomeDestinationPreview destination={destination} onBack={() => backToHome()} /> : <>
             <AppText accessibilityRole="header" style={styles.title}>홈</AppText>
             <AppText style={styles.description}>화면을 준비하고 있어요.</AppText>
           </>}
           <DialogButton large secondary buttonRef={logoutButtonRef} disabled={logoutSeconds > 0} onPress={logout}
             label={logoutSeconds ? logoutSeconds + '초 후 로그아웃 가능' : '로그아웃'} />
         </ScrollView>
-        : <HomeScreen {...display} {...logoutProps} reduceMotion={reduceMotion} onTalk={openConversation}
+        : <HomeScreen renderConversation={renderConversation} {...display} {...logoutProps} reduceMotion={reduceMotion} onTalk={openConversation}
+          onReturnComplete={returnPhase === 'moving' ? finishReturn : undefined} waitingForHome={returnPhase === 'waiting'}
           onGuardian={() => open({ route: HOME_DESTINATIONS.guardian, childId })}
-          onRefresh={() => { if (!blocked) void load('refresh'); }} />}
+          onRefresh={() => { if (!blocked && !returnPhase) void load('refresh'); }} />}
     </View>
     {dialogOpen && <HomeLogoutDialog kind={logoutFailure ?? 'failed'} onDismiss={dismiss} />}
   </View>;

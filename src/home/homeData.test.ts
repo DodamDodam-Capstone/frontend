@@ -94,3 +94,43 @@ test.each(['signedIn', 'signedOut'] as const)('%s mock은 등록된 아이의 �
   const mock = registerExampleHandlers(scenario);
   await expect(mock({ method: 'GET', path: `/children/${MOCK_CHILD_ID}/home` })).rejects.toThrow('Unsupported example request');
 });
+
+test.each<[string, string, boolean, number]>([
+  ['07:59:59', '.999999', false, 1],
+  ['08:00:00', '.000000', true, 16 * 3600_000],
+  ['08:00:00', '.000001', true, 16 * 3600_000 - 1],
+  ['23:59:59', '.12', true, 880],
+  ['23:59:59', '.567891', true, 432],
+  ['23:59:59', '.999999999', true, 0],
+])('KST 소수초 %s%s를 보존하고 개장 전에는 일찍 열지 않고 자정 뒤까지 허용하지 않는다', (time, fraction, open, delay) => {
+  const fixture = createHomeFixture({ serverTime: '2026-11-24T' + time + '+09:00' });
+  const { availability } = fixture;
+  const serverTime = availability.serverTime.replace('+09:00', fraction + '+09:00');
+  const joinedAt = '2024-02-29T08:00:00.000001+09:00';
+  const result = parseHomeData({ ...fixture, joinedAt, availability: { ...availability, serverTime,
+    opensAt: availability.opensAt.replace('+09:00', '.000+09:00'),
+    closesAt: availability.closesAt.replace('+09:00', '.000000000+09:00'),
+    nextOpensAt: open ? null : availability.opensAt.replace('+09:00', '.0+09:00'),
+  } }, MOCK_CHILD_ID);
+  expect(result?.joinedAt).toBe(joinedAt);
+  expect(result?.availability).toEqual({ ...availability, serverTime });
+  expect(result && getHomeBoundaryDelay(result)).toBe(delay);
+});
+
+test.each([
+  { opensAt: '2026-11-24T08:00:00.000001+09:00' },
+  { closesAt: '2026-11-25T00:00:00.000000001+09:00' },
+  { nextOpensAt: '2026-11-24T08:00:00.000001+09:00' },
+  { serverTime: '2026-11-24T07:59:59.+09:00' },
+  { serverTime: '2026-11-24T07:59:59.2Z' },
+  { serverTime: '2026-11-24T07:59:59.5+08:00' },
+  { serverTime: '2026-11-24T08:00:00.000001+09:00' },
+])('홈 이용시간 정각과 모순되거나 잘못된 소수초는 거절한다 %#', change => {
+  const before = createHomeFixture({ serverTime: '2026-11-24T07:59:59+09:00' });
+  expect(parseHomeData({ ...before, availability: { ...before.availability, ...change } }, MOCK_CHILD_ID)).toBeNull();
+});
+
+test('홈 가입일도 달력에 없는 KST 소수초 날짜는 거절한다', () => {
+  const data = createHomeFixture({ serverTime: afternoon });
+  expect(parseHomeData({ ...data, joinedAt: '2026-02-29T00:00:00.500+09:00' }, MOCK_CHILD_ID)).toBeNull();
+});

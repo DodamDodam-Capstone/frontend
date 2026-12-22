@@ -81,6 +81,8 @@ export default function App() {
         client,
         receiveProtectedAuthResult: controller.receiveProtectedAuthResult,
         isHomeVisitCurrent: controller.isHomeVisitCurrent,
+        getConversationScope: environment.appEnv === 'development' && environment.apiMode === 'mock'
+          ? controller.getConversationScope : undefined,
         getHomeRetryAt: controller.getHomeRetryAt,
         rememberHomeRetry: controller.rememberHomeRetry,
         refreshEntry: controller.refresh,

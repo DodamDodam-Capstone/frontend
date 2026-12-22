@@ -1,3 +1,4 @@
+import { isUuid } from './accountView';
 import { createHomeFixture, MOCK_CHILD_ID } from '../home/homeFixture';
 import { CHILD_CHARACTERS, validateChildDraft, type ChildRegistrationInput } from '../childRegistration/childRegistrationData';
 import type { ExampleTransport } from './exampleTransport';
@@ -20,6 +21,8 @@ function readProfile(body: BodyInit | undefined) {
 }
 
 export function registerExampleHandlers(scenario: ExampleScenario): ExampleTransport {
+  let active: { key: string; data: { conversationId: string; status: 'ACTIVE'; serviceDate: string;
+    startedAt: string; scheduledEndAt: string } } | undefined;
   let signedIn = scenario !== 'signedOut';
   let registered: MockChild | undefined = scenario === 'childRegistered' ? {
     childId: MOCK_CHILD_ID, name: '도담친구', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE',
@@ -58,9 +61,42 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
     if (method === 'GET' && path === '/children') {
       return signedIn ? json(200, { data: { items: registered ? [registered] : [] } }) : error(401, 'AUTHENTICATION_REQUIRED');
     }
-    if (method === 'GET' && registered && path === `/children/${registered.childId}/home`) {
+    if (registered && path.startsWith(`/children/${registered.childId}/`)) {
       if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
-      return json(200, { data: createHomeFixture({ ...registered, joinedAt: registered.createdAt }) });
+      const root = '/children/' + registered.childId;
+      const home = createHomeFixture({ ...registered, joinedAt: registered.createdAt });
+      const { canEnter, serviceDate, serverTime, closesAt } = home.availability;
+      if (active?.data.serviceDate !== serviceDate) active = undefined;
+      if (method === 'GET' && path === root + '/home') {
+        return json(200, { data: { ...home, activeConversationId: active?.data.conversationId ?? null } });
+      }
+      const start = root + '/conversations';
+      if (method === 'POST' && path === start) {
+        if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');
+        let key: string;
+        try {
+          if (typeof body !== 'string') return error(400, 'VALIDATION_FAILED');
+          const input = JSON.parse(body);
+          if (!isUuid(input.clientRequestId) || Object.keys(input).length !== 1) return error(400, 'VALIDATION_FAILED');
+          key = input.clientRequestId.toLowerCase();
+        } catch {
+          return error(400, 'VALIDATION_FAILED');
+        }
+        if (active) {
+          if (active.key === key) return json(200, { data: active.data });
+          const code = 'ACTIVE_CONVERSATION_EXISTS';
+          return json(409, { error: { code, message: code, requestId, fields: [], activeConversationId: active.data.conversationId } });
+        }
+        const conversationId = '33333333-3333-4333-8333-' + serviceDate.replace(/-/g, '') + '0001';
+        active = { key, data: { conversationId, status: 'ACTIVE', serviceDate, startedAt: serverTime, scheduledEndAt: closesAt } };
+        return json(201, { data: active.data }, { Location: '/api/v1' + start + '/' + conversationId });
+      }
+      if (method === 'POST' && path.startsWith(start + '/') && path.endsWith('/resume')) {
+        if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');
+        if (body !== undefined) return error(400, 'VALIDATION_FAILED');
+        if (!active || path !== start + '/' + active.data.conversationId + '/resume') return error(404, 'RESOURCE_NOT_FOUND');
+        return json(200, { data: { ...active.data, turns: [], processingTurnId: null } });
+      }
     }
     if (method !== 'GET' || path !== '/auth/me') throw new Error('Unsupported example request');
 

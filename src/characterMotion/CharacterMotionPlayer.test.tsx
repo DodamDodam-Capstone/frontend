@@ -4,7 +4,17 @@ import { StyleSheet } from 'react-native';
 
 import { CharacterMotionPlayer, type CharacterMotionState } from './CharacterMotionPlayer';
 
-jest.mock('expo-image', () => ({ Image: 'ExpoImage' }));
+const mockStart = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
+const mockStop = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
+jest.mock('expo-image', () => {
+  const React = jest.requireActual<typeof import('react')>('react');
+  return {
+    Image: React.forwardRef(function MockImage(props, ref) {
+      React.useImperativeHandle(ref, () => ({ startAnimating: mockStart, stopAnimating: mockStop }), []);
+      return React.createElement('ExpoImage', props);
+    }),
+  };
+});
 jest.mock('./speechMotion', () => ({
   useMouthFrame: (active: boolean) => active ? 3 : 0,
 }));
@@ -248,4 +258,48 @@ it('keeps a queued exit during ending when a late speech request arrives', async
   await tick(3250);
   expect(onEnd).toHaveBeenCalledTimes(1);
   expect(body('neutral')).toBeOnTheScreen();
+});
+
+it.each([true, false])('keeps the same WebP paused during conversation (already displayed: %s)', async displayed => {
+  mockStop.mockClear();
+  mockStart.mockClear();
+  const home = (pauseHome: boolean) => <CharacterMotionPlayer state="home" size={441} pauseHome={pauseHome} />;
+  const { rerender } = await render(home(false));
+  const image = body('home');
+  if (displayed) await display('home');
+  await rerender(home(true));
+  expect(mockStop).toHaveBeenCalledTimes(displayed ? 1 : 0);
+  if (!displayed) await display('home');
+  await rerender(home(true));
+  expect(mockStop).toHaveBeenCalledTimes(1);
+  expect(mockStart).not.toHaveBeenCalled();
+  expect(body('home')).toBe(image);
+  await rerender(home(false));
+  await rerender(home(false));
+  expect(mockStart).toHaveBeenCalledTimes(1);
+  expect(body('home')).toBe(image);
+});
+
+it('keeps home autoplay off on redisplay after resizing and resumes the same image once', async () => {
+  mockStart.mockClear();
+  mockStop.mockClear();
+  const home = (size: number, pauseHome: boolean) => <CharacterMotionPlayer state="home" size={size} pauseHome={pauseHome} />;
+  const { rerender } = await render(home(441, false));
+  const image = body('home');
+  const source = image.props.source;
+  await display('home');
+  await rerender(home(441, true));
+  expect(body('home')).toHaveProp('autoplay', false);
+  await rerender(home(390, true));
+  await display('home');
+  expect(body('home')).toBe(image);
+  expect(body('home').props.source).toBe(source);
+  expect(body('home')).toHaveProp('autoplay', false);
+  expect(mockStart).not.toHaveBeenCalled();
+  expect(mockStop).toHaveBeenCalledTimes(1);
+  await rerender(home(390, false));
+  await display('home');
+  expect(body('home')).toBe(image);
+  expect(body('home')).toHaveProp('autoplay', true);
+  expect(mockStart).toHaveBeenCalledTimes(1);
 });
