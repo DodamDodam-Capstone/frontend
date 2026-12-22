@@ -131,8 +131,8 @@ test.each([
   { variant: '메뉴 순서 변경', data: { ...home, menus: [...home.menus].reverse() } },
   { variant: '필드 추가', data: { ...home, detail: raw } },
   { variant: '이용시간 필드 추가', data: { ...home, availability: { ...home.availability, detail: raw } } },
-  { variant: 'joinedAt 소수초', data: { ...home, joinedAt: home.joinedAt.replace('+09:00', '.123456+09:00') } },
-  { variant: '서버 시각 소수초', data: { ...home, availability: { ...home.availability, serverTime: fraction } } },
+  { variant: 'joinedAt 잘못된 소수초', data: { ...home, joinedAt: '2026-02-30T08:00:00.1+09:00' } },
+  { variant: '서버 시각 빈 소수부', data: { ...home, availability: { ...home.availability, serverTime: '2026-12-18T12:00:00.+09:00' } } },
   { variant: 'UTC 시각', data: { ...home, availability: { ...home.availability, serverTime: '2026-12-18T03:00:00Z' } } },
 ])('홈 $variant 시 대화를 차단하고 수동 재조회에서만 정상 홈을 연다', async ({ data }) => {
   const read = jest.fn(() => json({ data: home })).mockImplementationOnce(() => json({ data }));
@@ -144,6 +144,15 @@ test.each([
   await press('다시 시도하기');
   expect(await screen.findByRole('button', { name: '대화하기' })).toBeEnabled();
   check(me, homeRoute, homeRoute);
+});
+
+test.each([
+  { variant: 'joinedAt 소수초', data: { ...home, joinedAt: home.joinedAt.replace('+09:00', '.123456+09:00') } },
+  { variant: '서버 시각 소수초', data: { ...home, availability: { ...home.availability, serverTime: fraction } } },
+])('홈 $variant 응답을 재조회 없이 표시한다', async ({ data }) => {
+  const check = await openApp({ [me]: () => json({ data: registered }), [homeRoute]: () => json({ data }) });
+  expect(await screen.findByRole('button', { name: '대화하기' })).toBeEnabled();
+  check(me, homeRoute);
 });
 
 const location = `/api/v1/children/${MOCK_CHILD_ID}`;

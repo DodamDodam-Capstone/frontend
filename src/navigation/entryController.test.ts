@@ -1315,3 +1315,37 @@ describe('SCRUM-206 홈 재시도 문맥', () => {
     expect(entry.getHomeRetryAt(await open())).toBeUndefined();
   });
 });
+
+describe('SCRUM-137 대화 방문과 세션', () => {
+  it.each(['account', 'child', 'day'])('%s 변경 전까지 동일한 의도만 보존하고 이전 방문을 중단한다', async change => {
+    let current = { ...account, childId };
+    const entry = controllerForTest(client(async url => url.endsWith('/csrf') ? csrf() : json({ data: current })));
+    const date = '2026-12-21';
+    function visit() {
+      const state = entry.getSnapshot();
+      if (state.kind !== 'route') throw new Error('missing route');
+      return state.visit;
+    }
+    await entry.start();
+    const first = visit();
+    expect(entry.getConversationScope(first, requestId, date)).toBeUndefined();
+    const scope = entry.getConversationScope(first, childId, date);
+    if (!scope) throw new Error('missing scope');
+    const stop = jest.fn<() => void>(() => { scope.stop = undefined; });
+    Object.assign(scope, { uncertain: true, startKey: requestId, stop });
+    entry.suspend();
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(entry.getConversationScope(first, childId, date)).toBeUndefined();
+    await entry.resume();
+    expect(entry.getConversationScope(visit(), childId, date)).toBe(scope);
+    expect(entry.getConversationScope(first, childId, date)).toBeUndefined();
+    if (change === 'account') current = { ...current, accountId: requestId };
+    if (change === 'child') current = { ...current, childId: requestId };
+    await entry.refresh();
+    const next = entry.getConversationScope(visit(), current.childId, change === 'day' ? '2026-12-22' : date);
+    expect(next).toBeDefined();
+    expect(next?.uncertain).toBeUndefined();
+    expect(next?.startKey).toBeUndefined();
+    entry.stop();
+  });
+});

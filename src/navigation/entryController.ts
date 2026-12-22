@@ -1,5 +1,6 @@
 import { isAccountView } from '../api/accountView';
 import type { ApiClient, ApiResult, AuthContext } from '../api/client';
+import { csrfRetryEpoch } from '../api/csrf';
 import { classifyRecovery, readCsrfFailure, type RecoveryDecision } from '../api/recovery';
 import { parseApiResponse } from '../api/response';
 import { submitEmailLogin, type LoginFeedback } from '../auth/emailLogin';
@@ -7,6 +8,7 @@ import { createEmailVerification, type EmailVerificationFlow } from '../auth/ema
 import { submitLogoutRequest, type LogoutFailure } from '../auth/logout';
 import { validateChildDraft, type ChildCharacter, type ChildDraft, type ChildFieldErrors } from '../childRegistration/childRegistrationData';
 import { requestChildRegistration, requestRegisteredChild } from '../childRegistration/childRegistrationRequest';
+import { retainPendingLimit, type ConversationScope } from '../conversation/conversationController';
 import { ROUTES, type RoutePath } from './routes';
 
 type EntryError = {
@@ -39,7 +41,7 @@ type EntryAttempt = {
   registrationAccountId?: string;
   account?: EntryRoute | EntryError;
   accountCheck?: Promise<void>;
-  csrf?: { kind: 'ready' } | EntryError;
+  csrf?: { kind: 'ready' } | { kind: 'deferred'; retryAt?: number } | EntryError;
   expired?: boolean;
 };
 
@@ -81,6 +83,7 @@ function rateLimit(decision: RecoveryDecision, receivedAt: number): EntryError |
 async function prepareCsrf(client: ApiClient): Promise<NonNullable<EntryAttempt['csrf']>> {
   const result = await client.prepareCsrf();
   if (result.ok) return { kind: 'ready' };
+  if (result.reason === 'deferred') return { kind: 'deferred', retryAt: result.retryAt };
   if (result.reason === 'http' && result.status === 429) {
     const receivedAt = Date.now();
     const parsed = await readCsrfFailure(result);
@@ -109,6 +112,7 @@ export function createEntryController(
   let currentAttempt: EntryAttempt | undefined;
   let entryCsrf: Promise<void> | undefined;
   let retryAt = 0;
+  let conversation: (HomeIdentity & ConversationScope) | undefined;
   let homeIdentity: HomeIdentity | undefined;
   let homeRetry: (HomeIdentity & { retryAt: number | null }) | undefined;
   let loginPending = false;
@@ -257,6 +261,9 @@ export function createEntryController(
     } : undefined;
     if (next.kind === 'route' && homeRetry && (next.child?.accountId !== homeRetry.accountId
       || next.child?.childId !== homeRetry.childId)) homeRetry = undefined;
+    conversation?.stop?.();
+    if (next.kind === 'route' && conversation && (next.child?.accountId !== conversation.accountId
+      || next.child?.childId !== conversation.childId)) conversation = undefined;
     homeIdentity = next.kind === 'route' ? next.child : undefined;
     const controls = next.kind === 'route' ? loginState ?? logoutControls() : undefined;
     setSnapshot(next.kind === 'route' ? {
@@ -339,6 +346,8 @@ export function createEntryController(
     logoutFeedback = undefined;
     logoutRetryAt = 0;
     homeRetry = undefined;
+    conversation?.stop?.();
+    conversation = undefined;
     if (suspended || !isForegroundGeneration()) {
       showSignedOutOnResume = true;
       publish(loading);
@@ -461,7 +470,25 @@ export function createEntryController(
       // Strict Mode에서 즉시 정리된 첫 실행은 전송하지 않는다.
       await Promise.resolve();
       if (!isCurrentAttempt(attempt)) return;
-      const csrf = prepareCsrf(client).then((result) => {
+      const csrf = prepareCsrf(client).then(async (result) => {
+        if (result.kind === 'deferred') {
+          // 대화에서 받은 발급 제한은 /me의 만료·계정 변경 판정을 막거나 로그인에 이월하지 않는다.
+          await attempt.accountCheck;
+          if (!isCurrentAttempt(attempt)) {
+            if (entryCsrf === csrf) entryCsrf = undefined;
+            return;
+          }
+          if (attempt.account?.kind === 'route' && conversation && attempt.account.accountId !== conversation.accountId) {
+            client.clearCsrfLimit(attempt.context);
+            result = await prepareCsrf(client);
+          }
+          if (result.kind === 'deferred') {
+            if (entryCsrf === csrf) entryCsrf = undefined;
+            const until = Math.max(retryAt, csrfRetryEpoch(result.retryAt) ?? 0);
+            publish({ kind: 'error', reason: 'rate_limited', ...(until > Date.now() ? { retryAt: until } : {}) });
+            return;
+          }
+        }
         if (entryCsrf === csrf) {
           entryCsrf = undefined;
           // /me 401이 먼저 로그인 화면을 열어도, 이미 전송한 CSRF 조회의 대기 기한은 지킨다.
@@ -494,6 +521,13 @@ export function createEntryController(
     suspended = true;
     signup?.suspend();
     registrationOperation = undefined;
+    // 방문은 이미 차단됐다. 문맥 폐기 전에 받은 제한만 보존하고, 복귀 시 publish가 계정·아이를 대조한다.
+    const owner = homeIdentity;
+    if (!logoutPending && owner && conversation?.accountId === owner.accountId && conversation.childId === owner.childId) {
+      retainPendingLimit(conversation, client, retryAt => {
+        if (retryAt > (homeRetry?.retryAt ?? 0)) homeRetry = { ...owner, retryAt };
+      });
+    }
     // 전송된 등록의 거절 여부는 방문과 별개로 판정한다. 화면 갱신은 복귀 후 계정 확인까지 보류한다.
     if (!logoutPending && !retryingLogoutCsrf && !registrationCheck?.write?.pending) client.discardRequestContexts();
     cancelAttempt();
@@ -579,6 +613,7 @@ export function createEntryController(
     const isSameMount = () => mounted && submittedMount === mountId;
     logoutAccountId = homeIdentity?.accountId ?? registrationAccountId;
     logoutRoute = snapshot.route;
+    conversation?.stop?.();
     logoutPending = true;
     logoutRetryAt = 0;
     logoutFeedback = undefined;
@@ -658,6 +693,8 @@ export function createEntryController(
     showSignedOutOnResume = false;
     loginCsrfRecovery = false;
     homeRetry = undefined;
+    conversation?.stop?.();
+    conversation = undefined;
     discardAttempt();
   }
 
@@ -803,6 +840,15 @@ export function createEntryController(
     }
   }
 
+  function getConversationScope(visit: number, childId: string, serviceDate: string): ConversationScope | undefined {
+    if (!isHomeVisitCurrent(visit) || !homeIdentity || homeIdentity.childId !== childId.toLowerCase()) return;
+    if (!conversation || conversation.serviceDate !== serviceDate) {
+      conversation?.stop?.();
+      conversation = { ...homeIdentity, serviceDate };
+    }
+    return conversation;
+  }
+
   function getHomeRetryAt(visit: number): number | null | undefined {
     return isHomeVisitCurrent(visit) ? homeRetry?.retryAt : undefined;
   }
@@ -838,7 +884,7 @@ export function createEntryController(
     },
     start, completeOnboarding, suspend, resume, reenterTask, refresh, retry, stop, receiveProtectedAuthResult, submitLogin, submitLogout, dismissLogoutFeedback, retryLogoutCsrf,
     registration: { readRegistrationDraft, saveRegistrationDraft, continueRegistration, dismissLogoutFeedback },
-    openSignup, closeSignup, isHomeVisitCurrent, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
+    openSignup, closeSignup, isHomeVisitCurrent, getConversationScope, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
   };
 }
 

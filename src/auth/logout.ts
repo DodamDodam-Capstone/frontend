@@ -1,5 +1,5 @@
 import type { ApiClient, AuthContext, AuthOutcome } from '../api/client';
-import type { CsrfResult } from '../api/csrf';
+import { csrfRetryEpoch, type CsrfResult } from '../api/csrf';
 import { classifyRecovery, readCsrfFailure, type RecoveryDecision } from '../api/recovery';
 import { parseApiResponse } from '../api/response';
 
@@ -50,6 +50,9 @@ async function classifyLogout(response: Response): Promise<LogoutDecision> {
 }
 
 async function csrfRateLimit(result: CsrfResult | undefined, receivedAt: number) {
+  if (result?.ok === false && result.reason === 'deferred') {
+    return { retryAt: csrfRetryEpoch(result.retryAt) };
+  }
   if (result?.ok !== false || result.reason !== 'http' || result.status !== 429) return;
   const parsed = await readCsrfFailure(result);
   if (!parsed) return;

@@ -1,0 +1,221 @@
+import { uuid } from 'expo-modules-core';
+
+import type { ApiClient, ApiResult, AuthContext } from '../api/client';
+import type { HomeData } from '../home/homeData';
+import { firstGreeting, type Conversation } from './conversationData';
+import { requestConversation, type RequestIntent } from './conversationRequest';
+
+// 같은 계정·아이의 홈 재방문에는 시작 의도와 제한만 남긴다. 대화 내용은 방문 범위다.
+export type ConversationScope = {
+  serviceDate: string;
+  startKey?: string;
+  uncertain?: boolean;
+  limit?: number | null;
+  stop?: () => void;
+  pendingLimit?: {
+    context: AuthContext; startKey?: string; retryAt: number;
+    conversation?: { serviceDate: string; deadline: number };
+  };
+};
+
+// 헤더 수신 시점의 정보만 보관한다. 화면이 먼저 닫혀도 같은 요청의 기한을 한 번만 인계한다.
+export function retainPendingLimit(scope: ConversationScope, client: ApiClient, rememberHomeRetry: (retryAt: number) => void) {
+  const pending = scope.pendingLimit;
+  scope.pendingLimit = undefined;
+  if (!pending || scope.startKey !== pending.startKey || !client.isCurrentContext(pending.context)) return;
+  const { conversation, retryAt } = pending;
+  if (!conversation) return rememberHomeRetry(retryAt);
+  if (conversation.serviceDate !== scope.serviceDate || performance.now() >= conversation.deadline) return;
+  if (retryAt > (scope.limit ?? 0)) scope.limit = retryAt;
+}
+
+type Snapshot =
+  | { phase: 'checking' | 'starting' | 'restoring'; checkingStart?: boolean }
+  | { phase: 'startFailed' | 'retryStart' | 'uncertain' | 'restoreFailed'; limited?: boolean; retryAt?: number; connection?: boolean }
+  | { phase: 'active'; status: 'ACTIVE'; canInput: boolean; greeting?: string } & Conversation
+  | { phase: 'stopped'; status?: 'CLOSING' | 'ENDED' };
+
+type Options = {
+  client: ApiClient;
+  home: HomeData;
+  scope: ConversationScope;
+  deadline: number;
+  current: () => boolean;
+  receiveProtectedAuthResult: (result: ApiResult, current: () => boolean) => Promise<boolean>;
+  rememberHomeRetry: (deadline: number | null | undefined) => void;
+  onHome: () => void;
+};
+
+export function createConversationController(options: Options) {
+  const { home, scope, client } = options;
+  let deadline = options.deadline;
+  const day = { ...home.availability, childId: home.child.childId };
+  const listeners = new Set<() => void>();
+  const aborter = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let snapshot: Snapshot = { phase: 'checking' };
+  let intent: RequestIntent;
+  const context = client.captureCurrentContext();
+
+  function publish(next: Snapshot) {
+    snapshot = next;
+    listeners.forEach(listener => listener());
+  }
+
+  function sameHome() {
+    return options.current() && client.isCurrentContext(context) && day.canEnter
+      && day.serviceDate === scope.serviceDate && performance.now() < deadline;
+  }
+
+  function current() {
+    return !aborter.signal.aborted && scope.stop === stop && sameHome();
+  }
+
+  function stop(status?: 'CLOSING' | 'ENDED') {
+    if (aborter.signal.aborted) return;
+    clearTimeout(timer);
+    if (scope.stop === stop) {
+      // 네이티브 전경 세대가 먼저 바뀌었으면 진입 컨트롤러가 문맥을 폐기할 때 인계한다.
+      if (options.current()) retainPendingLimit(scope, client, options.rememberHomeRetry);
+      scope.stop = undefined;
+    }
+    aborter.abort();
+    publish({ phase: 'stopped', status });
+  }
+
+  function leave(status?: 'CLOSING' | 'ENDED') {
+    if (aborter.signal.aborted || scope.stop !== stop) return;
+    stop(status);
+    if (options.current()) options.onHome();
+  }
+
+  function scheduleClose() {
+    clearTimeout(timer);
+    timer = setTimeout(() => leave('CLOSING'), Math.max(0, deadline - performance.now()));
+  }
+
+  function failure() {
+    if (intent.kind === 'start') return 'startFailed';
+    if (intent.kind === 'resume') return 'restoreFailed';
+    return 'uncertain';
+  }
+
+  async function run(): Promise<void> {
+    if (!current()) return;
+    publish(intent.kind === 'check' ? { phase: 'checking', checkingStart: true }
+      : { phase: intent.kind === 'resume' ? 'restoring' : 'starting' });
+    const attempt = intent;
+    const startKey = attempt.kind === 'start' ? attempt.key : scope.startKey;
+    const ownsAttempt = () => current() && (attempt.kind === 'resume' || scope.startKey === startKey);
+    const result = await requestConversation(client, day, attempt, {
+      current: ownsAttempt, signal: aborter.signal, receiveProtectedAuthResult: options.receiveProtectedAuthResult,
+      startRejected: key => {
+        if (ownsAttempt() && scope.startKey === key) scope.uncertain = false;
+      },
+      onLimitHeaders: retryAt => {
+        if (!context || !ownsAttempt()) return;
+        scope.pendingLimit = {
+          context, startKey, retryAt,
+          conversation: attempt.kind === 'check' ? undefined : { serviceDate: day.serviceDate, deadline },
+        };
+      },
+      rememberCsrfLimit: retryAt => {
+        // 홈으로 돌아간 뒤에는 화면을 복원하지 않고 같은 계정·아이의 기한만 연장한다.
+        if (sameHome() && retryAt > (scope.limit ?? 0)) scope.limit = retryAt;
+      },
+      // POST가 실제로 전송된 뒤 이탈하면 다음 방문에서도 상태 확인만 허용한다.
+      sent: () => { if (attempt.kind === 'start') scope.uncertain = true; },
+    });
+    if (!ownsAttempt() || result.kind === 'ignored') return;
+    scope.pendingLimit = undefined;
+    if (intent.kind === 'start' && result.kind !== 'lost') scope.uncertain = false;
+    if ((result.kind === 'available' || result.kind === 'existing') && result.deadline !== undefined && result.deadline < deadline) {
+      deadline = result.deadline;
+      if (!current()) return leave('CLOSING');
+      scheduleClose();
+    }
+    switch (result.kind) {
+      case 'available':
+        // 빈 홈은 미접수 증거가 아니다. 이 방문의 별도 사용자 동작에서만 기존 키를 다시 보낸다.
+        if (!startKey) return publish({ phase: 'uncertain' });
+        intent = { kind: 'start', key: startKey };
+        publish({ phase: 'retryStart' });
+        return;
+      case 'existing':
+        scope.uncertain = false;
+        scope.startKey = undefined;
+        intent = { kind: 'resume', id: result.id };
+        return run();
+      case 'active':
+        scope.startKey = undefined;
+        scope.uncertain = false;
+        publish({ phase: 'active', status: 'ACTIVE', ...result.conversation,
+          canInput: !result.conversation.processingTurnId,
+          greeting: intent.kind === 'start' ? firstGreeting(home.child.nickname) : undefined });
+        return;
+      case 'lost':
+        intent = { kind: 'check' };
+        publish({ phase: 'uncertain' });
+        return;
+      case 'failed':
+        if (result.limited) {
+          if (intent.kind === 'check') options.rememberHomeRetry(result.retryAt ?? null);
+          else scope.limit = result.retryAt ?? null;
+        }
+        publish({ phase: failure(), limited: result.limited, retryAt: result.retryAt, connection: result.connection });
+        return;
+      case 'closed':
+      case 'ended':
+        leave(result.kind === 'closed' ? 'CLOSING' : 'ENDED');
+    }
+  }
+
+  async function begin() {
+    if (aborter.signal.aborted || snapshot.phase !== 'checking' || scope.stop === stop || !options.current()) return;
+    scope.stop?.();
+    scope.stop = stop;
+    if (!current()) return leave('CLOSING');
+    scheduleClose();
+    if (home.activeConversationId) {
+      scope.uncertain = false;
+      scope.startKey = undefined;
+      intent = { kind: 'resume', id: home.activeConversationId };
+    } else if (scope.uncertain) {
+      intent = { kind: 'check' };
+    } else {
+      scope.startKey ??= uuid.v4();
+      intent = { kind: 'start', key: scope.startKey };
+    }
+    if (scope.limit !== undefined) {
+      publish({ phase: failure(), limited: true, retryAt: scope.limit ?? undefined });
+      return;
+    }
+    if (intent.kind === 'check') return publish({ phase: 'uncertain' });
+    await run();
+  }
+
+  async function retry() {
+    if (!current() || (snapshot.phase !== 'uncertain' && snapshot.phase !== 'startFailed'
+      && snapshot.phase !== 'restoreFailed' && snapshot.phase !== 'retryStart')
+      || (intent.kind === 'start' && (intent.key !== scope.startKey || (scope.limit ?? 0) > performance.now()))
+      || (snapshot.retryAt !== undefined && performance.now() < snapshot.retryAt)) return;
+    if (intent.kind === 'check') options.rememberHomeRetry(undefined);
+    // 시작 429 후 수동 확인으로 넘어온 경우에도 사용자가 기다린 기한만 소비한다.
+    if (intent.kind !== 'check' || scope.limit === snapshot.retryAt) scope.limit = undefined;
+    await run();
+  }
+
+  return {
+    begin, retry, stop, exit: () => leave(),
+    signal: aborter.signal,
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    accepts(conversationId: string, turnId?: string) {
+      return current() && snapshot.phase === 'active' && snapshot.conversationId === conversationId.toLowerCase()
+        && (turnId === undefined || snapshot.processingTurnId?.toLowerCase() === turnId.toLowerCase());
+    },
+  };
+}

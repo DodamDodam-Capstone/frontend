@@ -1,0 +1,61 @@
+import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
+
+import type { Animated } from 'react-native';
+
+import type { HomeData } from '../home/homeData';
+import { useEntrySession } from '../navigation/entrySession';
+import { createConversationController, type ConversationScope } from './conversationController';
+import { firstGreeting } from './conversationData';
+import { ConversationScreen } from './ConversationScreen';
+import type { ConversationLayout } from './ui/useConversationEntrance';
+
+type Props = {
+  layout: ConversationLayout;
+  opening?: Animated.Value;
+  visit: number;
+  scope: ConversationScope;
+  home: HomeData;
+  deadline: number;
+  reduceMotion: boolean;
+  onHome: () => void;
+  onRequestHome: () => void;
+};
+
+export function ConversationEntry({ layout, opening, visit, scope, home, deadline, reduceMotion, onHome, onRequestHome }: Props) {
+  const session = useEntrySession();
+  const [controller] = useState(() => createConversationController({
+    client: session.client, scope, home, deadline, onHome,
+    current: () => session.isHomeVisitCurrent(visit),
+    receiveProtectedAuthResult: session.receiveProtectedAuthResult,
+    rememberHomeRetry: retryAt => session.rememberHomeRetry(visit, retryAt),
+  }));
+  const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+  useLayoutEffect(() => {
+    let mounted = true;
+    let started = false;
+    void Promise.resolve().then(() => {
+      if (!mounted) return;
+      started = true;
+      return controller.begin();
+    });
+    return () => {
+      mounted = false;
+      if (started) controller.stop();
+    };
+  }, [controller]);
+
+  if (state.phase === 'stopped' || !session.isHomeVisitCurrent(visit)) return null;
+  // 이미 인증된 홈에서 begin() 직전의 초기 스냅숏만 건너뛴다. 계정 재확인은 상위 보호 화면이 맡는다.
+  if (opening && state.phase === 'checking' && !state.checkingStart) return null;
+  const active = state.phase === 'active' ? state : undefined;
+  const latest = active?.turns[active.turns.length - 1];
+  const latestReply = latest?.messages.find(message => message.role === 'dodam')?.text ?? null;
+  const error = 'limited' in state ? state : undefined;
+  return <ConversationScreen layout={layout} opening={opening} phase={state.phase} checkingStart={state.phase === 'checking' && state.checkingStart}
+    serviceDate={home.availability.serviceDate} reduceMotion={reduceMotion}
+    messages={active?.turns.flatMap(turn => turn.messages) ?? []} processing={!!active?.processingTurnId}
+    emptyResume={active?.turns.length === 0 && !active.greeting && active.processingTurnId === null}
+    resumeGreeting={active && !active.greeting ? firstGreeting(home.child.nickname) : undefined}
+    latestReply={latestReply} greeting={active?.greeting} retryAt={error?.retryAt} limited={error?.limited} connection={error?.connection}
+    onHome={onRequestHome} onRetry={() => { void controller.retry(); }} />;
+}

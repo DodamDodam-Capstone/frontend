@@ -11,10 +11,15 @@ import { Button } from '../components/Button';
 import { LoadingDots } from '../components/AuthMotion';
 import { useRetrySeconds } from '../components/useRetrySeconds';
 import { useEntranceMotion } from '../components/useEntranceMotion';
+import { ClosingPanel } from '../conversation/ConversationScreen';
+import { conversationLayout, type ConversationLayout, useConversationEntrance } from '../conversation/ui/useConversationEntrance';
 import { colors, fonts, typography } from '../theme/tokens';
 import type { HomeData, HomeTalkState } from './homeData';
 
 type HomeScreenProps = {
+  onReturnComplete?: () => void;
+  waitingForHome?: boolean;
+  renderConversation?: (layout: ConversationLayout, opening?: Animated.Value) => ReactNode;
   onTalk: () => void;
   onGuardian: () => void;
   onLogout: () => void;
@@ -318,7 +323,7 @@ function HomeTime({ data, scale, openAttendance, attendanceAnchor, attendanceOpe
 
 export function HomeScreen({
   data, talkState, fallback, onTalk, onGuardian, onLogout, onRefresh, logoutDisabled, logoutButtonRef, logoutRetryAt,
-  animateRegistrationEntry = false, refreshing = false, reduceMotion,
+  animateRegistrationEntry = false, refreshing = false, reduceMotion, renderConversation, onReturnComplete, waitingForHome = false,
 }: HomeScreenProps) {
   const window = useWindowDimensions();
   const logoutSeconds = useRetrySeconds(logoutRetryAt);
@@ -338,6 +343,10 @@ export function HomeScreen({
   const availableWidth = size.width || window.width;
   const availableHeight = size.height || window.height;
   const scale = Math.min(availableWidth / designWidth, availableHeight / designHeight);
+  const layout = conversationLayout(availableWidth, availableHeight, window.fontScale);
+  const returning = !!onReturnComplete || waitingForHome;
+  const transition = useConversationEntrance(!!renderConversation, reduceMotion, layout, onReturnComplete);
+  const hideHomeActor = !!renderConversation && !transition.opening;
   const sceneWidth = designWidth * scale;
   const attendanceHeight = Math.min(560 * scale + 60 * Math.max(0, window.fontScale - 1), availableHeight - 24);
   const statusHeight = Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 24;
@@ -362,10 +371,11 @@ export function HomeScreen({
 
   if (upcomingMenu) return <UpcomingNotice menu={upcomingMenu} onClose={closeUpcoming} />;
 
+  const hidden = attendanceOpen || !!renderConversation || returning;
   const backgroundAccessibility = {
-    pointerEvents: attendanceOpen ? 'none' : 'auto',
-    accessibilityElementsHidden: attendanceOpen,
-    importantForAccessibility: attendanceOpen ? 'no-hide-descendants' : 'auto',
+    pointerEvents: hidden ? 'none' : 'auto',
+    accessibilityElementsHidden: hidden,
+    importantForAccessibility: hidden ? 'no-hide-descendants' : 'auto',
   } as const;
 
   function renderRoom(data: HomeData, talkState: HomeTalkState | 'checking') {
@@ -391,10 +401,6 @@ export function HomeScreen({
             <View testID="home-character-press-glow"
               style={[styles.characterPressGlow, position(516, 608, scale), { width: 248 * scale, height: 76 * scale }]} />
           )}
-          <View style={position(characterBox.left, characterBox.top, scale)}>
-            <CharacterMotionPlayer state="home" size={characterBox.size * scale}
-              active={!attendanceOpen} reduceMotion={reduceMotion} />
-          </View>
           {homeIllustrations.map(({ source, box, flip }) =>
             <IllustrationLayer key={`${box[0]}-${box[1]}`} source={source} box={box} flip={flip} scale={scale} />)}
           <View style={[position(815, 538, scale), { width: 240 * scale, height: 240 * scale, overflow: 'hidden' }]}>
@@ -456,9 +462,19 @@ export function HomeScreen({
       const { width, height } = event.nativeEvent.layout;
       setSize(current => current.width === width && current.height === height ? current : { width, height });
     }}>
-      {(data || attendanceOpen) && <Animated.Image source={room} accessible={false} style={[styles.room, homeEntrance]} resizeMode="stretch" />}
-      {data ? (
-        <Animated.View {...backgroundAccessibility} style={[styles.roomContent, homeEntrance]}>
+      {(data || attendanceOpen || returning) && <Animated.Image source={room} accessible={false} style={[styles.room, homeEntrance, transition.room]} resizeMode="stretch" />}
+      {(data || returning) && (
+        <Animated.View pointerEvents="none" aria-hidden style={[styles.roomContent, homeEntrance, hideHomeActor && styles.hiddenActor]}>
+          <View style={{ width: sceneWidth, height: designHeight * scale }}>
+            <Animated.View style={[position(characterBox.left, characterBox.top, scale), transition.actor]}>
+              <CharacterMotionPlayer state="home" size={characterBox.size * scale}
+                active={!attendanceOpen} pauseHome={hideHomeActor} reduceMotion={reduceMotion} />
+            </Animated.View>
+          </View>
+        </Animated.View>
+      )}
+      {data && (!renderConversation || transition.opening) && (
+        <Animated.View {...backgroundAccessibility} style={[styles.roomContent, homeEntrance, transition.menu]}>
           <View testID="home-top-controls" pointerEvents="box-none"
             style={[styles.topControls, { top: controlsTop, left: controlsSide, right: controlsSide }]}>
             <HomeTime showTime={showTime} data={data} scale={scale} attendanceAnchor={attendanceAnchor} attendanceOpen={attendanceOpen} openAttendance={() => {
@@ -473,7 +489,19 @@ export function HomeScreen({
           </View>
           {renderRoom(data, talkState)}
         </Animated.View>
-      ) : !attendanceOpen && <View style={styles.fallback}>{fallback}</View>}
+      )}
+      {!reduceMotion && (renderConversation || transition.closing) && (
+        <ClosingPanel layout={layout} progress={transition.closing} />
+      )}
+      {waitingForHome && <View accessible accessibilityRole="progressbar" accessibilityLabel="홈 정보 확인 중"
+        accessibilityState={{ busy: true }} style={[styles.pill, styles.waiting, {
+          position: 'absolute', top: (availableHeight - designHeight * scale) / 2 + 155 * scale,
+          width: 124 * scale, height: 44 * scale,
+        }]}>
+        <View style={{ transform: [{ scale: 0.8 * scale }] }}><LoadingDots /></View>
+      </View>}
+      {!data && !attendanceOpen && !returning && <View style={styles.fallback}>{fallback}</View>}
+      {renderConversation && <View style={StyleSheet.absoluteFill}>{renderConversation(layout, transition.opening)}</View>}
       {attendanceOpen && <AttendanceNotice scale={scale} height={attendanceHeight} onClose={closeAttendance} />}
     </View>
   );
@@ -483,6 +511,7 @@ const styles = StyleSheet.create({
   screen: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surfaceWarm },
   fallback: { flex: 1, alignSelf: 'stretch' },
   room: { ...StyleSheet.absoluteFill, width: '100%', height: '100%' },
+  hiddenActor: { opacity: 0 },
   roomContent: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center' },
   topControls: { position: 'absolute', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', zIndex: 1 },
   pill: {

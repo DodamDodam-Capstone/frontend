@@ -1,10 +1,19 @@
-import { createCsrfHttpFailure } from './recovery';
+import { classifyRecovery, createCsrfHttpFailure, readCsrfFailure } from './recovery';
 import type { ResponseMetadata } from './response';
 
 export type CsrfFailure =
+  | { ok: false; reason: 'deferred'; retryAt?: number }
   | { ok: false; reason: 'network' | 'invalid_response' | 'auth_transition' | 'invalidated' }
-  | { ok: false; reason: 'http'; status: number; requestId?: string; meta: ResponseMetadata };
+  | { ok: false; reason: 'http'; status: number; requestId?: string; meta: ResponseMetadata; sharedLimit?: { retryAt?: number } };
 export type CsrfResult = { ok: true } | CsrfFailure;
+
+// 단조 시각으로 남은 시간만 화면 시각으로 바꾼다. 원래 초를 다시 더하지 않는다.
+export function csrfRetryEpoch(retryAt?: number): number | undefined {
+  if (retryAt === undefined || !Number.isSafeInteger(Math.ceil(retryAt))) return;
+  const remaining = Math.ceil(retryAt - performance.now());
+  const epoch = Date.now() + remaining;
+  if (remaining > 0 && Number.isSafeInteger(epoch)) return epoch;
+}
 
 // token은 client 내부 메모리에서만 사용하고 공개 준비 결과에는 포함하지 않는다.
 export function createCsrfManager(load: () => Promise<Response>, expectedUrl: string) {
@@ -12,6 +21,12 @@ export function createCsrfManager(load: () => Promise<Response>, expectedUrl: st
   let revision = 0;
   let version: object | undefined;
   let pending: Promise<CsrfResult> | undefined;
+  let shareLimit = false;
+  let retryAt = 0;
+
+  function clearLimit() {
+    retryAt = 0;
+  }
 
   async function issue(): Promise<CsrfResult> {
     const started = revision;
@@ -21,7 +36,30 @@ export function createCsrfManager(load: () => Promise<Response>, expectedUrl: st
     } catch {
       return { ok: false, reason: 'network' };
     }
-    if (response.status !== 200) return createCsrfHttpFailure(response);
+    if (response.status !== 200) {
+      const failure = createCsrfHttpFailure(response);
+      // 대화에서 공유를 요청한 발급만 같은 세션의 다른 발급 경로에도 적용한다.
+      if (shareLimit && failure.reason === 'http' && failure.status === 429) {
+        const receivedAt = performance.now();
+        const receivedEpoch = Date.now();
+        const parsed = await readCsrfFailure(failure);
+        const decision = parsed && classifyRecovery(parsed, 'general');
+        if (revision !== started) return { ok: false, reason: 'invalidated' };
+        if (decision?.kind === 'rate_limited') {
+          // 유효 기한이 없어도 발급을 공유한 진입 요청은 계정 대조를 거쳐야 한다.
+          failure.sharedLimit = {};
+          if (decision.retryAfter.kind === 'valid') {
+            const delay = decision.retryAfter.seconds * 1000;
+            const deadline = receivedAt + delay;
+            if (Number.isSafeInteger(receivedEpoch + delay) && csrfRetryEpoch(deadline) !== undefined) {
+              failure.sharedLimit.retryAt = deadline;
+              retryAt = deadline;
+            }
+          }
+        }
+      }
+      return failure;
+    }
     if (response.redirected || (response.url && response.url !== expectedUrl)
       || response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
       return { ok: false, reason: 'invalid_response' };
@@ -52,20 +90,26 @@ export function createCsrfManager(load: () => Promise<Response>, expectedUrl: st
 
   function invalidate() {
     revision += 1;
+    clearLimit();
     token = undefined;
     version = undefined;
   }
 
-  function prepare(fresh = false): Promise<CsrfResult> {
+  function prepare(fresh = false, share = false): Promise<CsrfResult> {
+    if (retryAt > performance.now()) return Promise.resolve({ ok: false, reason: 'deferred', retryAt });
     // 진행 중인 발급은 공유하고, 새 조회가 실패해도 이전 토큰으로 전송하지 않는다.
     if (fresh && !pending && token) invalidate();
     if (token) return Promise.resolve({ ok: true });
-    if (!pending) pending = issue().finally(() => { pending = undefined; });
+    shareLimit ||= share;
+    if (!pending) pending = issue().finally(() => {
+      pending = undefined;
+      shareLimit = false;
+    });
     return pending;
   }
 
   return {
-    prepare, token: () => token, version: () => version,
+    prepare, clearLimit, token: () => token, version: () => version,
     settlePending: () => pending,
     // pending은 유지하여 이미 시작한 쿠키 응답의 대기 순서를 보존한다.
     invalidate,
