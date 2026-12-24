@@ -7,6 +7,7 @@ export type Turn = {
   sequence: number;
   status: 'PROCESSING' | 'SUCCEEDED' | 'FAILED';
   messages: Message[];
+  errorCode?: string;
 };
 export type Conversation = {
   conversationId: string;
@@ -38,7 +39,8 @@ function parseTurn(value: unknown): Turn | undefined {
   if ((replyTextVisibility === 'VISIBLE' || replyTextVisibility === 'REDACTED') && typeof replyText === 'string' && replyText.trim()) {
     messages.push({ id: turnId + ':dodam', role: 'dodam', text: replyText });
   }
-  return { turnId, sequence, status, messages };
+  const errorCode = status === 'FAILED' && typeof value.errorCode === 'string' ? value.errorCode : undefined;
+  return { turnId, sequence, status, messages, ...(errorCode ? { errorCode } : {}) };
 }
 
 export type ConversationDay = { childId: string; serviceDate: string; opensAt: string; closesAt: string };

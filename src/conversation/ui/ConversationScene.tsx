@@ -2,19 +2,23 @@ import { Image as Icon } from 'expo-image';
 import { Image, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 
 import { AppText } from '../../components/AppText';
+import { useRetrySeconds } from '../../components/useRetrySeconds';
 import { colors, fonts } from '../../theme/tokens';
+import type { VoiceControls } from '../voiceTypes';
+import { VoiceButton } from './VoiceButton';
 import type { ConversationLayout } from './useConversationEntrance';
 
 const hello = require('../../../assets/images/onboarding/girl-wave.png');
 const neutral = require('../../../assets/images/conversation-motion/dodami-neutral.png');
 const back = require('./assets/back.svg');
 const tail = require('./assets/tail.svg');
-const microphone = require('./assets/microphone.svg');
+const listening = require('../../../assets/images/conversation-motion/dodami-listening-hold.webp');
+const now = () => performance.now();
 const finish = require('./assets/end.svg');
 
-type Props = { layout: ConversationLayout; opening: boolean; showHome: boolean; greeting?: string; line?: string; announceLine?: boolean; onHome: () => void };
+type Props = { recording?: boolean; layout: ConversationLayout; opening: boolean; showHome: boolean; greeting?: string; line?: string; announceLine?: boolean; onHome: () => void };
 
-export function ConversationScene({ layout, opening, showHome, greeting, line, announceLine, onHome }: Props) {
+export function ConversationScene({ recording, layout, opening, showHome, greeting, line, announceLine, onHome }: Props) {
   const { scale, panelLeft, centerX, feet, size, top, large, gap } = layout;
   const bubbleWidth = Math.min((large ? 506 : 420) * scale, 2 * (panelLeft - centerX - 12 * scale));
   return (
@@ -38,36 +42,38 @@ export function ConversationScene({ layout, opening, showHome, greeting, line, a
               style={{ position: 'absolute', bottom: 1 - 14 * scale, width: 22 * scale, height: 14 * scale }} />
           </View>
         )}
-        <Image accessible={false} testID="conversation-pose" source={greeting ? hello : neutral} resizeMode="contain" fadeDuration={0}
-          style={{ width: size, height: size }} />
+        {recording ? (
+          <Icon accessible={false} testID="conversation-listening" source={listening} autoplay={false} useAppleWebpCodec={false}
+            contentFit="contain" placeholder={neutral} placeholderContentFit="contain" style={{ width: size, height: size }} />
+        ) : <Image accessible={false} testID="conversation-pose" source={greeting ? hello : neutral} resizeMode="contain" fadeDuration={0}
+          style={{ width: size, height: size }} />}
       </View>
     </View>
   );
 }
 
-// 04-D는 내부 검토용. 실제 녹음과 종료가 연결되기 전에는 동작을 등록하지 않는다.
-export function PreviewControls({ scale, processing }: { scale: number; processing: boolean }) {
+export function ConversationControls({ scale, processing, voice, reduceMotion }: {
+  scale: number; processing: boolean; voice?: VoiceControls; reduceMotion: boolean;
+}) {
+  const seconds = useRetrySeconds(voice?.retryAt, now);
+  const hint = voice?.phase === 'recording' ? '말을 마치면 아래 버튼을 한 번 눌러 줘.'
+    : voice?.phase === 'ready' && !seconds ? '보내기 버튼을 눌러 줘.' : undefined;
   const { fontScale } = useWindowDimensions();
   const grow = Math.max(1, Math.min(1.35, fontScale));
   const micSize = 128 * scale * grow;
   const endSize = 100 * scale * grow;
   return (
     <View style={{ paddingHorizontal: 28 * scale, paddingBottom: 36 * scale }}>
-      {processing && (
-        <View style={[styles.notice, { marginTop: 23 * scale, minHeight: 57 * scale }]}>
-          <AppText accessibilityLiveRegion="polite" style={[styles.bold, styles.hint, { fontSize: 18 * scale, lineHeight: 24 * scale }]}>
-            이전 이야기의 답을 기다리고 있어요.
+      {(processing || hint) && (
+        <View style={[styles.notice, hint && styles.voiceNotice, { marginTop: 23 * scale, minHeight: 57 * scale }]}>
+          <AppText accessibilityLiveRegion={processing ? 'polite' : 'none'} style={[styles.bold, hint ? styles.voiceHint : styles.hint, { fontSize: 18 * scale, lineHeight: 24 * scale }]}>
+            {hint ?? '이전 이야기의 답을 기다리고 있어요.'}
           </AppText>
         </View>
       )}
       <View style={[styles.controls, { marginTop: 31 * scale }]}>
         <View style={styles.side} />
-        <View accessible accessibilityRole="button" accessibilityState={{ disabled: true, busy: processing }}
-          accessibilityLabel={processing ? '생각하는 중' : '준비 중'}
-          style={[styles.circle, { minHeight: micSize, width: micSize }]}>
-          <Icon accessible={false} testID="conversation-mic-icon" source={microphone} style={{ width: 49 * scale, height: 49 * scale }} />
-          <AppText style={[styles.bold, styles.disabled, { fontSize: 15 * scale }]}>{processing ? '생각하는 중' : '준비 중'}</AppText>
-        </View>
+        <VoiceButton seconds={seconds} scale={scale} size={micSize} processing={processing} voice={voice} reduceMotion={reduceMotion} />
         <View style={styles.side}>
           <View accessible accessibilityRole="button" accessibilityLabel="이야기 마치기" accessibilityState={{ disabled: true }}
             style={[styles.circle, styles.end, { minHeight: endSize, width: endSize, marginRight: 6 * scale }]}>
@@ -89,6 +95,8 @@ const styles = StyleSheet.create({
     borderRadius: 80, boxShadow: '0px 4px 10px #3826100F', zIndex: 1 },
   notice: { backgroundColor: '#F2EEE6', borderColor: '#DFD7C9', borderWidth: 1.5,
     borderRadius: 14, justifyContent: 'center', padding: 6 },
+  voiceNotice: { backgroundColor: '#EFF7DB', borderColor: '#BBDD89' },
+  voiceHint: { color: '#395425' },
   hint: { color: '#524735' },
   controls: { flexDirection: 'row', alignItems: 'center' },
   side: { flex: 1, alignItems: 'flex-end' },

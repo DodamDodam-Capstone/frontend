@@ -7,7 +7,7 @@ import type { LogoutFailure } from '../auth/logout';
 import { AppText } from '../components/AppText';
 import { DialogButton } from '../components/FeedbackDialog';
 import { useRetrySeconds } from '../components/useRetrySeconds';
-import type { ConversationScope } from '../conversation/conversationController';
+import type { ConversationVisit } from '../conversation/conversationController';
 import { ConversationEntry } from '../conversation/ConversationEntry';
 import type { ConversationLayout } from '../conversation/ui/useConversationEntrance';
 import { useEntrySession } from '../navigation/entrySession';
@@ -50,11 +50,11 @@ export function HomeEntry({
   visit, childId, animateRegistrationEntry = false, reduceMotion, logoutRetryAt, logoutFeedback, logoutFailure, logoutPending,
 }: HomeEntryProps) {
   const {
-    client, receiveProtectedAuthResult, submitLogout, dismissLogoutFeedback, isHomeVisitCurrent, getConversationScope, getHomeRetryAt, rememberHomeRetry,
+    client, receiveProtectedAuthResult, submitLogout, dismissLogoutFeedback, isHomeVisitCurrent, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry,
   } = useEntrySession();
   const [state, setState] = useState<HomeState>(loading);
   const [destination, setDestination] = useState<HomeDestination>();
-  const [conversation, setConversation] = useState<ConversationScope>();
+  const [conversation, setConversation] = useState<ConversationVisit>();
   const [returnPhase, setReturnPhase] = useState<'moving' | 'waiting'>();
   const finishReturn = useCallback(() => setReturnPhase('waiting'), []);
   if (returnPhase && (reduceMotion || (returnPhase === 'waiting' && state.kind !== 'loading'))) {
@@ -97,6 +97,7 @@ export function HomeEntry({
 
   const load = useCallback(async (action: 'enter' | 'refresh' | 'retry' = 'enter') => {
     if (!childId || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
+    const returning = action === 'enter' ? takeConversationReturn?.(visit) : undefined;
     const retryAt = getHomeRetryAt(visit);
     // 429는 기한이 지나도 같은 계정·아이의 명시적인 재시도에서만 해제한다.
     if (retryAt !== undefined) {
@@ -136,6 +137,15 @@ export function HomeEntry({
         const enterWithFade = registrationEntrancePending.current;
         registrationEntrancePending.current = false;
         setState({ kind: 'ready', data, refreshAt: receivedAt + delay, talkUntil, talkLocked, animateRegistrationEntry: enterWithFade });
+        const conversationId = data.activeConversationId;
+        if (returning?.returnIntent && conversationId && talkUntil !== undefined && !talkLocked
+          && returning.scope.serviceDate === data.availability.serviceDate
+          && returning.returnIntent.conversationId === conversationId.toLowerCase()
+          && monotonicNow() < returning.returnIntent.deadline) {
+          opened.current = true;
+          setConversation(returning);
+          setDestination({ route: HOME_DESTINATIONS.conversation, childId, intent: 'resume', conversationId });
+        }
         return;
       }
       const recovery = classifyRecovery(parsed, 'general');
@@ -152,7 +162,7 @@ export function HomeEntry({
     } finally {
       if (request.current === aborter) request.current = null;
     }
-  }, [childId, client, getHomeRetryAt, isHomeVisitCurrent, receiveProtectedAuthResult, rememberHomeRetry, visit]);
+  }, [childId, client, getHomeRetryAt, isHomeVisitCurrent, receiveProtectedAuthResult, rememberHomeRetry, takeConversationReturn, visit]);
 
   useLayoutEffect(() => {
     let mounted = true;
@@ -196,7 +206,7 @@ export function HomeEntry({
       && state.talkUntil !== undefined && monotonicNow() < state.talkUntil) {
       setReturnPhase('moving');
     }
-    conversation?.stop?.();
+    conversation?.scope.stop?.();
     setConversation(undefined);
     opened.current = false;
     setDestination(undefined);
@@ -224,7 +234,7 @@ export function HomeEntry({
     if (getConversationScope) {
       const scope = getConversationScope(visit, childId, state.data.availability.serviceDate);
       if (!scope) return;
-      setConversation(scope);
+      setConversation({ scope });
     }
     const conversationId = state.data.activeConversationId;
     open(conversationId
@@ -245,7 +255,7 @@ export function HomeEntry({
   const renderConversation = conversation && destination?.route === HOME_DESTINATIONS.conversation
     && state.kind === 'ready' && deadline !== undefined
     ? (layout: ConversationLayout, opening?: Animated.Value) => (
-      <ConversationEntry home={state.data} scope={conversation} visit={visit} deadline={deadline}
+      <ConversationEntry home={state.data} {...conversation} visit={visit} deadline={deadline}
         layout={layout} opening={opening} reduceMotion={reduceMotion} onHome={backToHome} onRequestHome={() => backToHome(true)} />
     ) : undefined;
 

@@ -8,7 +8,8 @@ import { createEmailVerification, type EmailVerificationFlow } from '../auth/ema
 import { submitLogoutRequest, type LogoutFailure } from '../auth/logout';
 import { validateChildDraft, type ChildCharacter, type ChildDraft, type ChildFieldErrors } from '../childRegistration/childRegistrationData';
 import { requestChildRegistration, requestRegisteredChild } from '../childRegistration/childRegistrationRequest';
-import { retainPendingLimit, type ConversationScope } from '../conversation/conversationController';
+import { checkPendingVoicePermission, clearVoice } from '../conversation/voiceController';
+import { retainPendingLimit, type ConversationReturn, type ConversationScope, type ConversationVisit } from '../conversation/conversationController';
 import { ROUTES, type RoutePath } from './routes';
 
 type EntryError = {
@@ -112,7 +113,7 @@ export function createEntryController(
   let currentAttempt: EntryAttempt | undefined;
   let entryCsrf: Promise<void> | undefined;
   let retryAt = 0;
-  let conversation: (HomeIdentity & ConversationScope) | undefined;
+  let conversation: (HomeIdentity & ConversationScope & { returnIntent?: ConversationReturn }) | undefined;
   let homeIdentity: HomeIdentity | undefined;
   let homeRetry: (HomeIdentity & { retryAt: number | null }) | undefined;
   let loginPending = false;
@@ -262,8 +263,12 @@ export function createEntryController(
     if (next.kind === 'route' && homeRetry && (next.child?.accountId !== homeRetry.accountId
       || next.child?.childId !== homeRetry.childId)) homeRetry = undefined;
     conversation?.stop?.();
+    if (next.kind === 'error' && conversation) conversation.returnIntent = undefined;
     if (next.kind === 'route' && conversation && (next.child?.accountId !== conversation.accountId
-      || next.child?.childId !== conversation.childId)) conversation = undefined;
+      || next.child?.childId !== conversation.childId)) {
+      clearVoice(conversation.voice);
+      conversation = undefined;
+    }
     homeIdentity = next.kind === 'route' ? next.child : undefined;
     const controls = next.kind === 'route' ? loginState ?? logoutControls() : undefined;
     setSnapshot(next.kind === 'route' ? {
@@ -347,6 +352,7 @@ export function createEntryController(
     logoutRetryAt = 0;
     homeRetry = undefined;
     conversation?.stop?.();
+    clearVoice(conversation?.voice);
     conversation = undefined;
     if (suspended || !isForegroundGeneration()) {
       showSignedOutOnResume = true;
@@ -523,7 +529,17 @@ export function createEntryController(
     registrationOperation = undefined;
     // 방문은 이미 차단됐다. 문맥 폐기 전에 받은 제한만 보존하고, 복귀 시 publish가 계정·아이를 대조한다.
     const owner = homeIdentity;
+    if (conversation) conversation.returnIntent = undefined;
     if (!logoutPending && owner && conversation?.accountId === owner.accountId && conversation.childId === owner.childId) {
+      if (conversation.stop && !homeRetry && conversation.limit === undefined) {
+        const { presented, voice } = conversation;
+        if (voice?.prompt) {
+          conversation.returnIntent = { kind: 'permission', conversationId: voice.conversationId,
+            deadline: voice.prompt.deadline, prompt: voice.prompt };
+        } else if (presented) {
+          conversation.returnIntent = { kind: 'active', ...presented };
+        }
+      }
       retainPendingLimit(conversation, client, retryAt => {
         if (retryAt > (homeRetry?.retryAt ?? 0)) homeRetry = { ...owner, retryAt };
       });
@@ -535,7 +551,9 @@ export function createEntryController(
     if (snapshot.kind !== 'error' || snapshot.reason === 'registration_account_changed') publish(loading);
   }
 
-  async function resume() {
+  async function resume(fromInactive = false) {
+    // 보존 원본은 세션 확인이 지연되거나 오류 화면이 유지되는 동안에도 보호한다.
+    if (mounted && (suspended || fromInactive)) void checkPendingVoicePermission(conversation?.voice, true);
     if (!suspended) return;
     suspended = false;
     if (snapshot.kind === 'error') {
@@ -694,6 +712,7 @@ export function createEntryController(
     loginCsrfRecovery = false;
     homeRetry = undefined;
     conversation?.stop?.();
+    clearVoice(conversation?.voice);
     conversation = undefined;
     discardAttempt();
   }
@@ -840,10 +859,23 @@ export function createEntryController(
     }
   }
 
+  // 세션 확인 직후 홈을 읽기 전에 한 번만 꺼낸다. 실패·제한 뒤 수동 재조회에는 넘기지 않는다.
+  function takeConversationReturn(visit: number): ConversationVisit | undefined {
+    if (!isHomeVisitCurrent(visit) || !conversation || !homeIdentity) return;
+    const { returnIntent } = conversation;
+    conversation.returnIntent = undefined;
+    if (!returnIntent || homeRetry || conversation.limit !== undefined || performance.now() >= returnIntent.deadline
+      || homeIdentity.accountId !== conversation.accountId || homeIdentity.childId !== conversation.childId
+      || conversation.voice?.conversationId !== returnIntent.conversationId) return;
+    return { scope: conversation, returnIntent };
+  }
+
   function getConversationScope(visit: number, childId: string, serviceDate: string): ConversationScope | undefined {
     if (!isHomeVisitCurrent(visit) || !homeIdentity || homeIdentity.childId !== childId.toLowerCase()) return;
+    if (conversation) conversation.returnIntent = undefined;
     if (!conversation || conversation.serviceDate !== serviceDate) {
       conversation?.stop?.();
+      clearVoice(conversation?.voice);
       conversation = { ...homeIdentity, serviceDate };
     }
     return conversation;
@@ -884,7 +916,7 @@ export function createEntryController(
     },
     start, completeOnboarding, suspend, resume, reenterTask, refresh, retry, stop, receiveProtectedAuthResult, submitLogin, submitLogout, dismissLogoutFeedback, retryLogoutCsrf,
     registration: { readRegistrationDraft, saveRegistrationDraft, continueRegistration, dismissLogoutFeedback },
-    openSignup, closeSignup, isHomeVisitCurrent, getConversationScope, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
+    openSignup, closeSignup, isHomeVisitCurrent, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
   };
 }
 
