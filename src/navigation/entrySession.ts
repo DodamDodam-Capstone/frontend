@@ -3,13 +3,14 @@ import { createContext, useContext } from 'react';
 import type { ApiClient, ApiResult } from '../api/client';
 import type { LoginFeedback } from '../auth/emailLogin';
 import type { ChildCharacter, ChildDraft } from '../childRegistration/childRegistrationData';
-import type { ConversationScope } from '../conversation/conversationController';
+import type { ConversationScope, ConversationVisit } from '../conversation/conversationController';
 import type { RegistrationFeedback } from './entryController';
 
 type EntrySession = {
   client: ApiClient;
   receiveProtectedAuthResult: (result: ApiResult, stillCurrent?: () => boolean) => Promise<boolean>;
   getConversationScope?: (visit: number, childId: string, serviceDate: string) => ConversationScope | undefined;
+  takeConversationReturn?: (visit: number) => ConversationVisit | undefined;
   isHomeVisitCurrent: (visit: number) => boolean;
   // undefined는 정상 진입, null은 기한을 받지 못한 429다.
   getHomeRetryAt: (visit: number) => number | null | undefined;

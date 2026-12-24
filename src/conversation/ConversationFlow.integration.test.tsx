@@ -27,6 +27,7 @@ jest.mock('../components/EntrySplash', () => {
   };
 });
 
+const originalAppState = AppState.currentState;
 const greeting = '별이야, 오늘 만나서 반가워!';
 const resumeHint = '우리 이야기 이어서 해볼까?';
 const now = '2026-12-21T12:00:00+09:00';
@@ -39,6 +40,7 @@ const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BA
 const saved = keys.map(key => process.env[key]);
 
 beforeEach(() => {
+  Object.assign(AppState, { currentState: 'active' });
   jest.useFakeTimers({ now: Date.parse(now) });
   jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(true);
   jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request'));
@@ -48,6 +50,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  Object.assign(AppState, { currentState: originalAppState });
   jest.restoreAllMocks();
   jest.useRealTimers();
   keys.forEach((key, index) => {
@@ -160,7 +163,7 @@ test('DEV Mock에서 대화하기 연타는 한 번만 시작하고 홈 복귀 �
   expect(body).toEqual({ clientRequestId: expect.stringMatching(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i) });
   expect(await screen.findAllByText('별이야, 오늘 만나서 반가워!', { includeHiddenElements: true })).toHaveLength(2);
   expect(screen.queryByRole('button', { name: '로그아웃' })).not.toBeOnTheScreen();
-  expect(screen.getByRole('button', { name: '준비 중' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: '눌러서 말하기' })).toBeEnabled();
   expect(screen.getByRole('button', { name: '이야기 마치기' })).toBeDisabled();
   expect(screen.queryByTestId('conversation-closing-panel', { includeHiddenElements: true })).toBeNull();
   await tap('홈으로');
@@ -171,7 +174,7 @@ test('DEV Mock에서 대화하기 연타는 한 번만 시작하고 홈 복귀 �
   const continued = `${start}/${createdId}/resume`;
   expect(api.posts()).toEqual([start, continued]);
   expect(api.calls(continued)[0]).not.toHaveProperty('body');
-  expect(await screen.findByRole('button', { name: '준비 중' })).toBeDisabled();
+  expect(await screen.findByRole('button', { name: '눌러서 말하기' })).toBeEnabled();
   expect(screen.getByRole('button', { name: '홈으로' })).toBeEnabled();
   expectResumeGreeting();
   expect(screen.getByText(resumeHint)).toBeVisible();
@@ -300,8 +303,126 @@ function observeAppState() {
     if (event === 'change') listeners.add(listener);
     return { remove: () => { listeners.delete(listener); } };
   });
-  return (status: AppStateStatus) => act(() => { for (const listener of [...listeners]) listener(status); });
+  return (status: AppStateStatus) => act(() => {
+    Object.assign(AppState, { currentState: status });
+    for (const listener of [...listeners]) listener(status);
+  });
 }
+
+test.each(['계정', '아이', '대화', '날짜', '이용 종료', '활성 없음', '기존 기한 경과', '401'])(
+  '복귀 시 %s 조건이 달라지면 이전 대화를 복원하거나 새로 시작하지 않는다', async reason => {
+    const change = observeAppState();
+    let returning = false;
+    const api = server(({ path }) => {
+      if (path === start) return started(201);
+      if (!returning) return;
+      const childId = reason === '아이' ? requestId : MOCK_CHILD_ID;
+      if (path === '/auth/me' && reason === '401') return error(401, 'AUTHENTICATION_REQUIRED');
+      if (path === '/auth/me') return json(200, { data: {
+        accountId: reason === '계정' ? requestId : '11111111-1111-4111-8111-111111111111',
+        childId, email: 'fixture@example.com', guardianUnlockedUntil: null, hasPin: false,
+      } });
+      if (path.endsWith('/home')) return json(200, { data: createHomeFixture({
+        childId, serverTime: reason === '날짜' ? '2026-12-22T12:00:00+09:00' : now,
+        activeConversationId: reason === '활성 없음' ? null : reason === '대화' ? requestId : conversationId,
+        closing: reason === '이용 종료',
+      }) });
+    });
+    await enter();
+    await tap('대화하기');
+    expect(screen.getByText(greeting)).toBeVisible();
+    await change('background');
+    returning = true;
+    if (reason === '기존 기한 경과') jest.spyOn(performance, 'now').mockReturnValue(performance.now() + 12 * 3600_000);
+    await change('active');
+    if (reason === '401') expect(await screen.findByRole('header', { name: '보호자 로그인' })).toBeVisible();
+    else expect(await screen.findByRole('button', { name: '보호자 모드' })).toBeEnabled();
+    expect(screen.queryByTestId('conversation-panel', { includeHiddenElements: true })).toBeNull();
+    expect(api.posts()).toEqual([start]);
+  },
+);
+
+test.each(['조회 오류', '조회 제한', '복원 오류'])('%s 뒤 홈 재시도나 재진입에 자동 복원을 반복하지 않는다', async failure => {
+  const change = observeAppState();
+  let reads = 0;
+  let resumes = 0;
+  const api = server(({ path }) => {
+    if (path === home) {
+      if (++reads === 2 && failure === '조회 오류') throw new TypeError('offline');
+      if (reads === 2 && failure === '조회 제한') return error(429, 'RATE_LIMITED', {}, { 'Retry-After': '3' });
+      return json(200, { data: createHomeFixture({ activeConversationId: conversationId }) });
+    }
+    if (path === resume) return ++resumes === 1 ? restored() : error(503, 'SERVICE_UNAVAILABLE');
+  });
+  await enter();
+  expect(api.posts()).toEqual([]);
+  await tap('이어하기');
+  expect(screen.getByText('첫 질문')).toBeVisible();
+  await change('background');
+  await change('active');
+  expect(screen.queryByText('첫 질문', { includeHiddenElements: true })).toBeNull();
+  if (failure === '복원 오류') {
+    expect(await screen.findByRole('button', { name: '다시 불러오기' })).toBeEnabled();
+  } else {
+    await act(() => { jest.advanceTimersByTime(4000); });
+    expect(api.calls(home)).toHaveLength(2);
+    await tap('다시 시도하기');
+  }
+  await change('background');
+  await change('active');
+  expect(await screen.findByRole('button', { name: '이어하기' })).toBeEnabled();
+  expect(api.posts()).toEqual(failure === '복원 오류' ? [resume, resume] : [resume]);
+});
+
+test('이미 발화한 대화에 복귀하면 최신 기록만 사용하고 처리 중에는 입력을 잠근다', async () => {
+  const change = observeAppState();
+  let returning = false;
+  const api = server(({ path }) => {
+    if (path === home) return json(200, { data: createHomeFixture({ activeConversationId: conversationId }) });
+    if (path === resume) return returning ? json(200, { data: {
+      conversationId, status: 'ACTIVE', serviceDate: now.slice(0, 10), processingTurnId: requestId,
+      turns: [{ turnId: requestId, sequence: 1, status: 'PROCESSING' }],
+    } }) : restored();
+  });
+  await enter();
+  await change('background');
+  await change('active');
+  expect(api.conversationCalls()).toEqual([]);
+  await tap('이어하기');
+  expect(screen.getByText('첫 질문')).toBeVisible();
+  returning = true;
+  await change('background');
+  expect(screen.queryByText('첫 질문', { includeHiddenElements: true })).toBeNull();
+  await change('active');
+  expect(await screen.findByRole('button', { name: '생각하는 중' })).toBeDisabled();
+  expectResumeGreeting();
+  expect(screen.queryByText(/첫 질문|둘째 답변/, { includeHiddenElements: true })).toBeNull();
+  expect(api.conversationCalls()).toEqual([{ method: 'POST', path: resume }, { method: 'POST', path: resume }]);
+});
+
+test('새 홈에서 이용 시간이 늘어나도 원래 기한을 넘긴 복원 응답은 표시하지 않는다', async () => {
+  const change = observeAppState();
+  const held = pending();
+  let returning = false;
+  const api = server(({ path }) => {
+    if (path === home) return json(200, { data: createHomeFixture({
+      activeConversationId: conversationId, serverTime: returning ? now : '2026-12-21T23:59:56+09:00',
+    }) });
+    if (path === resume) return returning ? held.promise : restored();
+  });
+  await enter();
+  await tap('이어하기');
+  expect(screen.getByText('첫 질문')).toBeVisible();
+  returning = true;
+  await change('background');
+  await change('active');
+  expect(api.posts()).toEqual([resume, resume]);
+  await act(async () => { await jest.advanceTimersByTimeAsync(4000); });
+  await act(() => held.resolve(restored()));
+  expect(await screen.findByRole('button', { name: '이어하기' })).toBeEnabled();
+  expect(screen.queryByText('첫 질문', { includeHiddenElements: true })).toBeNull();
+  expect(api.posts()).toEqual([resume, resume]);
+});
 
 test('복원 중 앱을 떠나고 인증이 만료되면 이전 대화의 지연 응답을 표시하지 않는다', async () => {
   const change = observeAppState();
@@ -375,6 +496,7 @@ test('진행 중 발화를 복원하면 입력이 잠기고 후속 조회·재�
   await enter();
   await tap('도담이 캐릭터로 이어하기');
   expect(await screen.findByRole('button', { name: '생각하는 중' })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: '눌러서 말하기' })).not.toBeOnTheScreen();
   expect(screen.queryByText(resumeHint)).toBeNull();
   expect(screen.getByRole('button', { name: '이야기 마치기' })).toBeDisabled();
   expectResumeGreeting();
@@ -400,7 +522,7 @@ test('시작 결과를 잃은 뒤 직접 확인하면 홈에 남은 ACTIVE 하�
   expect(api.posts()).toEqual([start]);
   expect(api.calls(home)).toHaveLength(1);
   await tap('다시 확인');
-  expect(await screen.findByRole('button', { name: '준비 중' })).toBeDisabled();
+  expect(await screen.findByRole('button', { name: '눌러서 말하기' })).toBeEnabled();
   expect(api.calls(home)).toHaveLength(2);
   expect(api.posts()).toEqual([start, `${start}/${activeId}/resume`]);
   expectResumeGreeting();
@@ -512,6 +634,66 @@ function holdEntrance() {
   });
   return { finish, stop, directions };
 }
+
+test.each<[string, boolean]>([
+  ['첫 마운트 전 비활성', false], ['시작 응답 전 비활성', false], ['전환 중 비활성', false],
+  ['전환 후 비활성', true], ['비활성 중 준비 후 다시 표시', true],
+])('iPad %s 상태에서 보호막 밖에 표시한 대화만 복원한다', async (step, seen) => {
+  jest.replaceProperty(Platform, 'OS', 'ios');
+  const change = observeAppState();
+  const motion = holdEntrance();
+  const held = pending();
+  let returning = false;
+  const api = server(({ path }) => {
+    if (path === start) return held.promise;
+    if (path === home && returning) return json(200, { data: createHomeFixture({ activeConversationId: conversationId }) });
+    if (path === resume) return restored();
+  });
+  await enter();
+  if (step === '첫 마운트 전 비활성') await change('inactive');
+  await tap('대화하기');
+  if (step === '시작 응답 전 비활성') {
+    await act(() => motion.finish[0]());
+    await change('inactive');
+  }
+  await act(() => held.resolve(started(201)));
+  if (step === '전환 중 비활성' || step === '비활성 중 준비 후 다시 표시') await change('inactive');
+  if (step !== '시작 응답 전 비활성') await act(() => motion.finish[0]());
+  if (step === '비활성 중 준비 후 다시 표시') await change('active');
+  if (seen) {
+    expect(screen.getByText(greeting)).toBeVisible();
+    await change('inactive');
+  }
+  expect(api.posts()).toEqual([start]);
+  returning = true;
+  await change('background');
+  await change('active');
+  expect(api.calls(home)).toHaveLength(2);
+  expect(api.posts()).toEqual(seen ? [start, resume] : [start]);
+  if (!seen) expect(screen.getByRole('button', { name: '이어하기' })).toBeEnabled();
+});
+
+test.each(['진입 중', '홈으로', 'Android 뒤로'])('%s 전환 중 앱을 떠나면 홈만 복구한다', async exit => {
+  jest.replaceProperty(Platform, 'OS', 'android');
+  const change = observeAppState();
+  const motion = holdEntrance();
+  const back = jest.spyOn(BackHandler, 'addEventListener');
+  const api = server();
+  await enter();
+  await tap('대화하기');
+  if (exit !== '진입 중') {
+    await act(() => motion.finish[0]());
+    expect(screen.getByText(greeting)).toBeVisible();
+    if (exit === '홈으로') await tap('홈으로');
+    else await act(() => { expect(back.mock.lastCall?.[1]({ type: 'hardwareBackPress', timeStamp: 0 })).toBe(true); });
+    expect(motion.directions).toEqual([1, 0]);
+  }
+  await change('background');
+  await act(() => motion.finish[motion.finish.length - 1]());
+  await change('active');
+  expect(await screen.findByRole('button', { name: '이어하기' })).toBeEnabled();
+  expect(api.posts()).toEqual([start]);
+});
 
 test('홈 버튼 연타 중에도 시작은 즉시 한 번만 요청하고 빠른 응답은 350ms 후 대기 없이 표시한다', async () => {
   const motion = holdEntrance();
@@ -839,7 +1021,7 @@ test('시작 200 후 모든 발화를 생략해도 오른쪽 인사만 유지하
   });
   await enter();
   await tap('대화하기');
-  expect(await screen.findByRole('button', { name: '준비 중' })).toBeDisabled();
+  expect(await screen.findByRole('button', { name: '눌러서 말하기' })).toBeEnabled();
   expect(screen.queryByTestId('conversation-tail', { includeHiddenElements: true })).toBeNull();
   expectResumeGreeting();
   expect(screen.queryByText(resumeHint, { includeHiddenElements: true })).toBeNull();

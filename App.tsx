@@ -75,14 +75,15 @@ export default function App() {
     const client = result.value;
     const childCharacters = CHILD_CHARACTERS;
     const controller = createEntryController(client, readForegroundGeneration, childCharacters);
+    const conversationEnabled = environment.appEnv === 'development' && environment.apiMode === 'mock';
     return {
       controller,
       session: {
         client,
         receiveProtectedAuthResult: controller.receiveProtectedAuthResult,
         isHomeVisitCurrent: controller.isHomeVisitCurrent,
-        getConversationScope: environment.appEnv === 'development' && environment.apiMode === 'mock'
-          ? controller.getConversationScope : undefined,
+        getConversationScope: conversationEnabled ? controller.getConversationScope : undefined,
+        takeConversationReturn: conversationEnabled ? controller.takeConversationReturn : undefined,
         getHomeRetryAt: controller.getHomeRetryAt,
         rememberHomeRetry: controller.rememberHomeRetry,
         refreshEntry: controller.refresh,
@@ -103,9 +104,11 @@ export default function App() {
   useEffect(() => {
     if (!startup) return;
     const { controller } = startup;
+    let inactive = false;
     const subscription = AppState.addEventListener('change', status => {
       if (status === 'background') controller.suspend();
-      if (status === 'active') void controller.resume();
+      if (status === 'active') void controller.resume(inactive);
+      inactive = status === 'inactive';
     });
     const taskSubscription = subscribeToTaskReentry(controller.reenterTask);
     void controller.start();

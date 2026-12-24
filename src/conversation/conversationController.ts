@@ -4,10 +4,21 @@ import type { ApiClient, ApiResult, AuthContext } from '../api/client';
 import type { HomeData } from '../home/homeData';
 import { firstGreeting, type Conversation } from './conversationData';
 import { requestConversation, type RequestIntent } from './conversationRequest';
+import { clearVoice, createVoiceController, reconcileVoice, type PermissionPrompt, type VoiceHandoff, type VoiceScope } from './voiceController';
+import type { VoiceControls } from './voiceTypes';
 
-// 같은 계정·아이의 홈 재방문에는 시작 의도와 제한만 남긴다. 대화 내용은 방문 범위다.
+type PresentedConversation = { conversationId: string; deadline: number };
+export type ConversationReturn = PresentedConversation & (
+  | { kind: 'active' }
+  | { kind: 'permission'; prompt: PermissionPrompt }
+);
+export type ConversationVisit = { scope: ConversationScope; returnIntent?: ConversationReturn };
+
+// 대화 내용은 방문 범위다. 복귀할 때는 같은 대화를 서버에서 다시 확인한다.
 export type ConversationScope = {
   serviceDate: string;
+  voice?: VoiceScope;
+  presented?: PresentedConversation;
   startKey?: string;
   uncertain?: boolean;
   limit?: number | null;
@@ -32,27 +43,30 @@ export function retainPendingLimit(scope: ConversationScope, client: ApiClient, 
 type Snapshot =
   | { phase: 'checking' | 'starting' | 'restoring'; checkingStart?: boolean }
   | { phase: 'startFailed' | 'retryStart' | 'uncertain' | 'restoreFailed'; limited?: boolean; retryAt?: number; connection?: boolean }
-  | { phase: 'active'; status: 'ACTIVE'; canInput: boolean; greeting?: string } & Conversation
+  | { phase: 'active'; status: 'ACTIVE'; canInput: boolean; greeting?: string; voice?: VoiceControls } & Conversation
   | { phase: 'stopped'; status?: 'CLOSING' | 'ENDED' };
 
-type Options = {
+type Options = ConversationVisit & {
   client: ApiClient;
   home: HomeData;
-  scope: ConversationScope;
   deadline: number;
   current: () => boolean;
   receiveProtectedAuthResult: (result: ApiResult, current: () => boolean) => Promise<boolean>;
   rememberHomeRetry: (deadline: number | null | undefined) => void;
   onHome: () => void;
+  receiveTurn?: (handoff: VoiceHandoff) => void;
 };
 
 export function createConversationController(options: Options) {
-  const { home, scope, client } = options;
-  let deadline = options.deadline;
+  const { home, scope, client, returnIntent } = options;
+  let deadline = Math.min(options.deadline, returnIntent?.deadline ?? Infinity);
   const day = { ...home.availability, childId: home.child.childId };
   const listeners = new Set<() => void>();
   const aborter = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let inactive = false;
+  let panelReady = false;
+  let voice: ReturnType<typeof createVoiceController> | undefined;
   let snapshot: Snapshot = { phase: 'checking' };
   let intent: RequestIntent;
   const context = client.captureCurrentContext();
@@ -74,9 +88,12 @@ export function createConversationController(options: Options) {
   function stop(status?: 'CLOSING' | 'ENDED') {
     if (aborter.signal.aborted) return;
     clearTimeout(timer);
+    voice?.stop();
     if (scope.stop === stop) {
+      if (status || performance.now() >= deadline) clearVoice(scope.voice);
       // 네이티브 전경 세대가 먼저 바뀌었으면 진입 컨트롤러가 문맥을 폐기할 때 인계한다.
       if (options.current()) retainPendingLimit(scope, client, options.rememberHomeRetry);
+      scope.presented = undefined;
       scope.stop = undefined;
     }
     aborter.abort();
@@ -146,13 +163,31 @@ export function createConversationController(options: Options) {
         scope.startKey = undefined;
         intent = { kind: 'resume', id: result.id };
         return run();
-      case 'active':
+      case 'active': {
+        const { conversationId, processingTurnId } = result.conversation;
+        if (scope.voice?.conversationId !== conversationId) {
+          clearVoice(scope.voice);
+          scope.voice = { conversationId };
+        }
+        if (intent.kind === 'resume') reconcileVoice(scope.voice, day.childId, result.conversation.turns, options.receiveTurn);
+        if (!current()) return;
         scope.startKey = undefined;
         scope.uncertain = false;
-        publish({ phase: 'active', status: 'ACTIVE', ...result.conversation,
-          canInput: !result.conversation.processingTurnId,
-          greeting: intent.kind === 'start' ? firstGreeting(home.child.nickname) : undefined });
+        const active = { phase: 'active', status: 'ACTIVE', ...result.conversation,
+          canInput: !processingTurnId, greeting: intent.kind === 'start' ? firstGreeting(home.child.nickname) : undefined } as const;
+        if (processingTurnId) return publish(active);
+        voice = createVoiceController({
+          client, childId: day.childId, deadline, scope: scope.voice,
+          current: () => current() && snapshot.phase === 'active' && snapshot.conversationId === conversationId
+            && !snapshot.processingTurnId,
+          publish: controls => publish({ ...active, voice: controls, canInput: controls.phase === 'idle' && !controls.dialog }),
+          close: () => leave('CLOSING'), receiveProtectedAuthResult: options.receiveProtectedAuthResult,
+          receiveTurn: options.receiveTurn,
+        });
+        voice.begin(returnIntent?.kind === 'permission' ? returnIntent.prompt : undefined);
+        if (inactive) voice.setInactive(true);
         return;
+      }
       case 'lost':
         intent = { kind: 'check' };
         publish({ phase: 'uncertain' });
@@ -175,7 +210,14 @@ export function createConversationController(options: Options) {
     scope.stop?.();
     scope.stop = stop;
     if (!current()) return leave('CLOSING');
+    // 복귀는 동일 ACTIVE에 대한 resume만 가능하다. start나 다른 대화로 대체하지 않는다.
+    if (returnIntent && (returnIntent.conversationId !== home.activeConversationId?.toLowerCase()
+      || returnIntent.conversationId !== scope.voice?.conversationId || scope.limit !== undefined)) return leave();
     scheduleClose();
+    if (scope.voice && home.activeConversationId?.toLowerCase() !== scope.voice.conversationId) {
+      clearVoice(scope.voice);
+      scope.voice = undefined;
+    }
     if (home.activeConversationId) {
       scope.uncertain = false;
       scope.startKey = undefined;
@@ -205,8 +247,24 @@ export function createConversationController(options: Options) {
     await run();
   }
 
+  // 보호막 뒤에서 응답이나 전환이 끝날 수 있다. 두 조건이 함께 충족된 최초 표시만 기억한다.
+  function rememberPresentation() {
+    if (panelReady && !inactive && current() && snapshot.phase === 'active' && !scope.presented) {
+      scope.presented = { conversationId: snapshot.conversationId, deadline };
+    }
+  }
+
   return {
     begin, retry, stop, exit: () => leave(),
+    panelReady() {
+      panelReady = true;
+      rememberPresentation();
+    },
+    setInactive(value: boolean) {
+      inactive = value;
+      if (!inactive) rememberPresentation();
+      voice?.setInactive(value);
+    },
     signal: aborter.signal,
     getSnapshot: () => snapshot,
     subscribe(listener: () => void) {

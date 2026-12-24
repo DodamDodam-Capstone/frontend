@@ -1,5 +1,5 @@
 import { Image as Icon } from 'expo-image';
-import { memo, useEffect, useRef } from 'react';
+import { memo, useEffect, useEffectEvent, useRef } from 'react';
 import { AccessibilityInfo, Animated, StyleSheet, type Text, useWindowDimensions, View } from 'react-native';
 
 import { AppText } from '../components/AppText';
@@ -8,10 +8,20 @@ import { colors, fonts } from '../theme/tokens';
 import type { Message } from './conversationData';
 import { ConversationFeedback, type Failure } from './ui/ConversationFeedback';
 import { ConversationHistory } from './ui/ConversationHistory';
-import { ConversationScene, PreviewControls } from './ui/ConversationScene';
+import { ConversationScene, ConversationControls } from './ui/ConversationScene';
 import { conversationLayout, type ConversationLayout } from './ui/useConversationEntrance';
+import { VoiceFeedback } from './ui/VoiceFeedback';
+import type { VoiceControls } from './voiceTypes';
+
+const voiceLines: Partial<Record<VoiceControls['phase'], string>> = {
+  recording: '듣고 있어!\n천천히 말해 줘.',
+  ready: '녹음이 끝났어!',
+  sending: '네 이야기를\n보내고 있어!',
+  pending: '도착했는지\n확인하지 못했어요',
+};
 
 export type ConversationScreenProps = {
+  voice?: VoiceControls;
   opening?: Animated.Value;
   layout?: ConversationLayout;
   phase: 'checking' | 'starting' | 'restoring' | 'active' | Failure;
@@ -40,15 +50,16 @@ function dateLabel(serviceDate?: string) {
   return `${date.getUTCMonth() + 1}월 ${date.getUTCDate()}일 ${weekdays[date.getUTCDay()]}요일`;
 }
 
-function PanelHeader({ serviceDate, scale, active, blank = false }: Pick<ConversationScreenProps, 'serviceDate'> & {
-  scale: number; active: boolean; blank?: boolean;
+function PanelHeader({ serviceDate, scale, active, obscured, blank = false }: Pick<ConversationScreenProps, 'serviceDate'> & {
+  scale: number; active: boolean; obscured?: boolean; blank?: boolean;
 }) {
   const title = useRef<Text>(null);
+  const focusTitle = useEffectEvent(() => {
+    if (!obscured && title.current) AccessibilityInfo.sendAccessibilityEvent(title.current, 'focus');
+  });
   useEffect(() => {
     if (!active) return;
-    const frame = requestAnimationFrame(() => {
-      if (title.current) AccessibilityInfo.sendAccessibilityEvent(title.current, 'focus');
-    });
+    const frame = requestAnimationFrame(() => focusTitle());
     return () => cancelAnimationFrame(frame);
   }, [active]);
 
@@ -134,24 +145,32 @@ export function ConversationScreen(props: ConversationScreenProps) {
   // null은 마지막 실제 발화에 표시할 답변이 없다는 뜻이다. 속성을 생략한 호출만 목록을 참고한다.
   const { latestReply = last?.role === 'dodam' ? last.text : undefined } = props;
   const emptyResume = active && props.emptyResume && !greeting && !processing && !messages.length;
+  const voice = active && !processing ? props.voice : undefined;
+  const voiceLine = voice?.phase === 'pending' && voice.pendingKind === 'processing'
+    ? '잠깐만,\n네 이야기를 생각하고 있어.' : voice ? voiceLines[voice.phase] : undefined;
+  // 녹음 정리 중에는 듣기 안내를 걷고, 기존 인사나 이전 답변도 잠깐 다시 띄우지 않는다.
+  const stopping = voice?.phase === 'stopping';
   const line = processing ? '조금만 기다려 줘.\n답을 생각하고 있어.'
-    : emptyResume ? '우리 이야기 이어서 해볼까?' : greeting ?? latestReply ?? undefined;
+    : stopping ? undefined : voiceLine ?? (emptyResume ? '우리 이야기 이어서 해볼까?' : greeting ?? latestReply ?? undefined);
 
-  const hidden = !!failure || !!opening;
+  const hidden = !!failure || !!opening || !!voice?.dialog;
   return <View style={styles.row}>
     {/* 팝업을 열고 닫을 때도 Android가 대화 패널을 다른 부모로 옮기지 않도록 한다. */}
     <View collapsable={false} style={styles.row} pointerEvents={hidden ? 'none' : 'auto'} accessibilityElementsHidden={hidden}
       importantForAccessibility={hidden ? 'no-hide-descendants' : 'auto'}>
-      <ConversationScene layout={layout} opening={!!opening} showHome={!hidden} greeting={phase === 'active' ? greeting : undefined}
-        line={active ? line : undefined} announceLine={emptyResume} onHome={onHome} />
+      <ConversationScene layout={layout} opening={!!opening} showHome={!failure && !opening} recording={voice?.phase === 'recording'}
+        greeting={active && !voiceLine && !stopping ? greeting : undefined}
+        line={active ? line : undefined} announceLine={!!voiceLine || emptyResume} onHome={onHome} />
       <Animated.View testID="conversation-panel" style={panelStyle(layout, opening)}>
-        <PanelHeader scale={scale} serviceDate={serviceDate} active={active} />
+        <PanelHeader scale={scale} serviceDate={serviceDate} active={active} obscured={!!voice?.dialog} />
         {opening ? null : active ? <>
           <ConversationHistory scale={scale} messages={messages} greeting={greeting ?? props.resumeGreeting} />
-          <PreviewControls scale={scale} processing={processing} />
+          <ConversationControls scale={scale} processing={processing} voice={voice} reduceMotion={props.reduceMotion} />
         </> : <Waiting reduceMotion={props.reduceMotion} scale={scale} label={waitingLabel(phase)} />}
       </Animated.View>
     </View>
+    {voice?.dialog && <VoiceFeedback key={voice.dialog} kind={voice.dialog} pending={voice.phase === 'pending' && voice.pendingKind !== 'processing'}
+      onConfirm={voice.onConfirm} onDismiss={voice.onDismiss} />}
     {!opening && failure && <ConversationFeedback phase={failure} limited={props.limited} retryAt={props.retryAt}
       connection={props.connection} onRetry={props.onRetry} onHome={onHome} />}
   </View>;

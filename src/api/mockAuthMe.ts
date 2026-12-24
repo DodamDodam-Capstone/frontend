@@ -1,3 +1,5 @@
+import { uuid } from 'expo-modules-core';
+
 import { isUuid } from './accountView';
 import { createHomeFixture, MOCK_CHILD_ID } from '../home/homeFixture';
 import { CHILD_CHARACTERS, validateChildDraft, type ChildRegistrationInput } from '../childRegistration/childRegistrationData';
@@ -21,7 +23,7 @@ function readProfile(body: BodyInit | undefined) {
 }
 
 export function registerExampleHandlers(scenario: ExampleScenario): ExampleTransport {
-  let active: { key: string; data: { conversationId: string; status: 'ACTIVE'; serviceDate: string;
+  let active: { key: string; lastTurn?: { clientRequestId: string; turnId: string }; data: { conversationId: string; status: 'ACTIVE'; serviceDate: string;
     startedAt: string; scheduledEndAt: string } } | undefined;
   let signedIn = scenario !== 'signedOut';
   let registered: MockChild | undefined = scenario === 'childRegistered' ? {
@@ -90,6 +92,29 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
         const conversationId = '33333333-3333-4333-8333-' + serviceDate.replace(/-/g, '') + '0001';
         active = { key, data: { conversationId, status: 'ACTIVE', serviceDate, startedAt: serverTime, scheduledEndAt: closesAt } };
         return json(201, { data: active.data }, { Location: '/api/v1' + start + '/' + conversationId });
+      }
+      if (method === 'POST' && path.startsWith(start + '/') && path.endsWith('/turns')) {
+        if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');
+        if (!active || path !== start + '/' + active.data.conversationId + '/turns') return error(404, 'RESOURCE_NOT_FOUND');
+        if (!(body instanceof FormData)) return error(400, 'VALIDATION_FAILED');
+        const keys = body.getAll('clientRequestId');
+        const parts = body.getAll('audio');
+        const key = keys[0];
+        const part: unknown = parts[0];
+        if (keys.length !== 1 || !isUuid(key) || key === active.key || parts.length !== 1
+          || !part || typeof part !== 'object' || !('type' in part) || part.type !== 'audio/mp4'
+          || !('bytes' in part) || typeof part.bytes !== 'function') return error(400, 'VALIDATION_FAILED');
+        // DEV 수신자는 전달된 파일만 읽는다. 원본과 발화 문구를 Mock에 저장하지 않는다.
+        const owner = active;
+        const bytes = await part.bytes();
+        if (!(bytes instanceof Uint8Array) || !bytes.length) return error(400, 'VALIDATION_FAILED');
+        // DEV에서 보내는 중 화면을 확인하기 위한 모의 응답 시간이다.
+        await new Promise(resolve => setTimeout(resolve, 700));
+        if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
+        if (owner !== active) return error(409, 'CONVERSATION_ENDED');
+        const saved = active.lastTurn?.clientRequestId === key;
+        if (!saved) active.lastTurn = { clientRequestId: key, turnId: uuid.v4() };
+        return json(saved ? 200 : 201, { data: { turn: { ...active.lastTurn, status: 'SUCCEEDED' } } });
       }
       if (method === 'POST' && path.startsWith(start + '/') && path.endsWith('/resume')) {
         if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');

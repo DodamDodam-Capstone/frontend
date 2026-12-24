@@ -1,19 +1,18 @@
 import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
-import type { Animated } from 'react-native';
+import { AppState, type Animated } from 'react-native';
 
 import type { HomeData } from '../home/homeData';
 import { useEntrySession } from '../navigation/entrySession';
-import { createConversationController, type ConversationScope } from './conversationController';
+import { createConversationController, type ConversationVisit } from './conversationController';
 import { firstGreeting } from './conversationData';
 import { ConversationScreen } from './ConversationScreen';
 import type { ConversationLayout } from './ui/useConversationEntrance';
 
-type Props = {
+type Props = ConversationVisit & {
   layout: ConversationLayout;
   opening?: Animated.Value;
   visit: number;
-  scope: ConversationScope;
   home: HomeData;
   deadline: number;
   reduceMotion: boolean;
@@ -21,16 +20,20 @@ type Props = {
   onRequestHome: () => void;
 };
 
-export function ConversationEntry({ layout, opening, visit, scope, home, deadline, reduceMotion, onHome, onRequestHome }: Props) {
+export function ConversationEntry({ layout, opening, visit, scope, returnIntent, home, deadline, reduceMotion, onHome, onRequestHome }: Props) {
   const session = useEntrySession();
   const [controller] = useState(() => createConversationController({
-    client: session.client, scope, home, deadline, onHome,
+    client: session.client, scope, returnIntent, home, deadline, onHome,
     current: () => session.isHomeVisitCurrent(visit),
     receiveProtectedAuthResult: session.receiveProtectedAuthResult,
     rememberHomeRetry: retryAt => session.rememberHomeRetry(visit, retryAt),
   }));
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   useLayoutEffect(() => {
+    controller.setInactive(AppState.currentState !== 'active');
+    const subscription = AppState.addEventListener('change', status => {
+      controller.setInactive(status !== 'active');
+    });
     let mounted = true;
     let started = false;
     void Promise.resolve().then(() => {
@@ -39,10 +42,16 @@ export function ConversationEntry({ layout, opening, visit, scope, home, deadlin
       return controller.begin();
     });
     return () => {
+      subscription.remove();
       mounted = false;
       if (started) controller.stop();
     };
   }, [controller]);
+
+  // 시작 응답이 먼저 도착해도 진입 전환이 끝나고 실제로 그린 ACTIVE만 복귀 대상이다.
+  useLayoutEffect(() => {
+    if (!opening && state.phase === 'active') controller.panelReady();
+  }, [controller, opening, state.phase]);
 
   if (state.phase === 'stopped' || !session.isHomeVisitCurrent(visit)) return null;
   // 이미 인증된 홈에서 begin() 직전의 초기 스냅숏만 건너뛴다. 계정 재확인은 상위 보호 화면이 맡는다.
@@ -52,7 +61,7 @@ export function ConversationEntry({ layout, opening, visit, scope, home, deadlin
   const latestReply = latest?.messages.find(message => message.role === 'dodam')?.text ?? null;
   const error = 'limited' in state ? state : undefined;
   return <ConversationScreen layout={layout} opening={opening} phase={state.phase} checkingStart={state.phase === 'checking' && state.checkingStart}
-    serviceDate={home.availability.serviceDate} reduceMotion={reduceMotion}
+    voice={active?.voice} serviceDate={home.availability.serviceDate} reduceMotion={reduceMotion}
     messages={active?.turns.flatMap(turn => turn.messages) ?? []} processing={!!active?.processingTurnId}
     emptyResume={active?.turns.length === 0 && !active.greeting && active.processingTurnId === null}
     resumeGreeting={active && !active.greeting ? firstGreeting(home.child.nickname) : undefined}
