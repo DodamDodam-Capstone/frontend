@@ -14,11 +14,11 @@ const labels = {
   ready: '보내기', sending: '보내는 중', pending: '확인 안 됨', blocked: '눌러서 말하기',
 };
 
-type Props = { voice?: VoiceControls; seconds: number; size: number; scale: number; processing: boolean; reduceMotion: boolean };
+type Props = { voice?: VoiceControls; loadingReply?: boolean; seconds: number; size: number; scale: number; processing: boolean; reduceMotion: boolean };
 
-export function VoiceButton({ voice, seconds, size, scale, processing, reduceMotion }: Props) {
+export function VoiceButton({ voice, loadingReply, seconds, size, scale, processing, reduceMotion }: Props) {
   const ref = useRef<View>(null);
-  const phase = voice?.phase;
+  const phase = loadingReply ? 'preparing' : voice?.phase;
   const recording = phase === 'recording';
   const ready = phase === 'ready';
   const accepted = voice?.phase === 'pending' && voice.pendingKind === 'processing';

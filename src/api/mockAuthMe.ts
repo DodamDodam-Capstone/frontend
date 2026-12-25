@@ -1,5 +1,6 @@
 import { uuid } from 'expo-modules-core';
 
+import { previewAudio, previewMode, previewReply } from '../conversation/reply/replyPreview';
 import { isUuid } from './accountView';
 import { createHomeFixture, MOCK_CHILD_ID } from '../home/homeFixture';
 import { CHILD_CHARACTERS, validateChildDraft, type ChildRegistrationInput } from '../childRegistration/childRegistrationData';
@@ -7,6 +8,7 @@ import type { ExampleTransport } from './exampleTransport';
 
 export type ExampleScenario = 'signedIn' | 'signedOut' | 'childRegistered';
 export const MOCK_NEW_CHILD_ID = '44444444-4444-4444-8444-444444444444';
+type MockTurn = { clientRequestId: string; turnId: string; sequence: number; expiresAt: number };
 type MockChild = ChildRegistrationInput & { childId: string; createdAt: string };
 
 function readProfile(body: BodyInit | undefined) {
@@ -23,7 +25,7 @@ function readProfile(body: BodyInit | undefined) {
 }
 
 export function registerExampleHandlers(scenario: ExampleScenario): ExampleTransport {
-  let active: { key: string; lastTurn?: { clientRequestId: string; turnId: string }; data: { conversationId: string; status: 'ACTIVE'; serviceDate: string;
+  let active: { key: string; turns: MockTurn[]; data: { conversationId: string; status: 'ACTIVE'; serviceDate: string;
     startedAt: string; scheduledEndAt: string } } | undefined;
   let signedIn = scenario !== 'signedOut';
   let registered: MockChild | undefined = scenario === 'childRegistered' ? {
@@ -73,6 +75,23 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
         return json(200, { data: { ...home, activeConversationId: active?.data.conversationId ?? null } });
       }
       const start = root + '/conversations';
+      const uploadData = (conversationId: string, item: MockTurn) => {
+        const sample = previewReply(home.child.childId, conversationId, item);
+        const { turnId, sequence, clientRequestId } = item;
+        return sample?.data ?? { turn: { turnId, sequence, clientRequestId, status: 'SUCCEEDED',
+          childText: null, childTextVisibility: 'OMITTED', replyText: null, replyTextVisibility: 'OMITTED' }, audio: null };
+      };
+      if (method === 'GET' && active && previewMode()) {
+        if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');
+        const { conversationId } = active.data;
+        const turn = active.turns.find(item => path === start + '/' + conversationId + '/turns/' + item.turnId + '/audio');
+        const sample = previewReply(registered.childId, conversationId, turn);
+        if (sample?.data.audio?.url === '/api/v1' + path) {
+          if ((turn && turn.expiresAt <= Date.now()) || previewMode() === 'expired') return error(410, 'AUDIO_EXPIRED');
+          if (previewMode() === 'unavailable') return error(404, 'RESOURCE_NOT_FOUND');
+          return previewAudio();
+        }
+      }
       if (method === 'POST' && path === start) {
         if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');
         let key: string;
@@ -90,7 +109,7 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
           return json(409, { error: { code, message: code, requestId, fields: [], activeConversationId: active.data.conversationId } });
         }
         const conversationId = '33333333-3333-4333-8333-' + serviceDate.replace(/-/g, '') + '0001';
-        active = { key, data: { conversationId, status: 'ACTIVE', serviceDate, startedAt: serverTime, scheduledEndAt: closesAt } };
+        active = { key, turns: [], data: { conversationId, status: 'ACTIVE', serviceDate, startedAt: serverTime, scheduledEndAt: closesAt } };
         return json(201, { data: active.data }, { Location: '/api/v1' + start + '/' + conversationId });
       }
       if (method === 'POST' && path.startsWith(start + '/') && path.endsWith('/turns')) {
@@ -112,15 +131,17 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
         await new Promise(resolve => setTimeout(resolve, 700));
         if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
         if (owner !== active) return error(409, 'CONVERSATION_ENDED');
-        const saved = active.lastTurn?.clientRequestId === key;
-        if (!saved) active.lastTurn = { clientRequestId: key, turnId: uuid.v4() };
-        return json(saved ? 200 : 201, { data: { turn: { ...active.lastTurn, status: 'SUCCEEDED' } } });
+        const saved = active.turns.find(item => item.clientRequestId === key);
+        const turn = saved ?? { clientRequestId: key, turnId: uuid.v4(), sequence: active.turns.length + 1, expiresAt: Date.now() + 60000 };
+        if (!saved) active.turns.push(turn);
+        return json(saved ? 200 : 201, { data: uploadData(active.data.conversationId, turn) });
       }
       if (method === 'POST' && path.startsWith(start + '/') && path.endsWith('/resume')) {
         if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');
         if (body !== undefined) return error(400, 'VALIDATION_FAILED');
         if (!active || path !== start + '/' + active.data.conversationId + '/resume') return error(404, 'RESOURCE_NOT_FOUND');
-        return json(200, { data: { ...active.data, turns: [], processingTurnId: null } });
+        const { data, turns } = active;
+        return json(200, { data: { ...data, turns: turns.map(item => uploadData(data.conversationId, item).turn), processingTurnId: null } });
       }
     }
     if (method !== 'GET' || path !== '/auth/me') throw new Error('Unsupported example request');

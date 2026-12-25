@@ -2,10 +2,10 @@ import { uuid } from 'expo-modules-core';
 
 import type { ApiClient, ApiResult, AuthContext } from '../api/client';
 import type { HomeData } from '../home/homeData';
-import { firstGreeting, type Conversation } from './conversationData';
+import { createReplyReceiver, type ActiveConversation } from './reply/replyReceiver';
+import { firstGreeting } from './conversationData';
 import { requestConversation, type RequestIntent } from './conversationRequest';
 import { clearVoice, createVoiceController, reconcileVoice, type PermissionPrompt, type VoiceHandoff, type VoiceScope } from './voiceController';
-import type { VoiceControls } from './voiceTypes';
 
 type PresentedConversation = { conversationId: string; deadline: number };
 export type ConversationReturn = PresentedConversation & (
@@ -19,6 +19,7 @@ export type ConversationScope = {
   serviceDate: string;
   voice?: VoiceScope;
   presented?: PresentedConversation;
+  greetedId?: string;
   startKey?: string;
   uncertain?: boolean;
   limit?: number | null;
@@ -43,11 +44,13 @@ export function retainPendingLimit(scope: ConversationScope, client: ApiClient, 
 type Snapshot =
   | { phase: 'checking' | 'starting' | 'restoring'; checkingStart?: boolean }
   | { phase: 'startFailed' | 'retryStart' | 'uncertain' | 'restoreFailed'; limited?: boolean; retryAt?: number; connection?: boolean }
-  | { phase: 'active'; status: 'ACTIVE'; canInput: boolean; greeting?: string; voice?: VoiceControls } & Conversation
+  | ActiveConversation
   | { phase: 'stopped'; status?: 'CLOSING' | 'ENDED' };
 
 type Options = ConversationVisit & {
   client: ApiClient;
+  preview?: boolean;
+  greetingAudio?: boolean;
   home: HomeData;
   deadline: number;
   current: () => boolean;
@@ -66,6 +69,7 @@ export function createConversationController(options: Options) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let inactive = false;
   let panelReady = false;
+  let greetingPending = !!options.greetingAudio && !options.preview && !returnIntent;
   let voice: ReturnType<typeof createVoiceController> | undefined;
   let snapshot: Snapshot = { phase: 'checking' };
   let intent: RequestIntent;
@@ -85,6 +89,17 @@ export function createConversationController(options: Options) {
     return !aborter.signal.aborted && scope.stop === stop && sameHome();
   }
 
+  const reply = createReplyReceiver({
+    client, current, leave, publish, childId: day.childId,
+    hide() {
+      // 접근 거절을 받은 뒤 본문 판독 중 앱을 떠나면 자동 복원할 수 없다.
+      scope.presented = undefined;
+      publish({ phase: 'checking' });
+    },
+    read: () => snapshot.phase === 'active' ? snapshot : undefined,
+    receiveProtectedAuthResult: options.receiveProtectedAuthResult,
+  });
+
   function stop(status?: 'CLOSING' | 'ENDED') {
     if (aborter.signal.aborted) return;
     clearTimeout(timer);
@@ -96,6 +111,7 @@ export function createConversationController(options: Options) {
       scope.presented = undefined;
       scope.stop = undefined;
     }
+    reply.interrupt();
     aborter.abort();
     publish({ phase: 'stopped', status });
   }
@@ -175,12 +191,26 @@ export function createConversationController(options: Options) {
         scope.uncertain = false;
         const active = { phase: 'active', status: 'ACTIVE', ...result.conversation,
           canInput: !processingTurnId, greeting: intent.kind === 'start' ? firstGreeting(home.child.nickname) : undefined } as const;
-        if (processingTurnId) return publish(active);
+        // 시작 200·409 및 유실 후 발견한 기존 대화는 위에서 resume으로 바뀐다.
+        // 생성 201만 허용한다. 인사 도중 나가도 같은 대화에서 다시 틀지 않는다.
+        greetingPending = greetingPending && intent.kind === 'start' && !processingTurnId
+          && !scope.voice.pending && scope.greetedId !== conversationId;
+        if (greetingPending) scope.greetedId = conversationId;
+        if (processingTurnId || options.preview) return publish(active);
         voice = createVoiceController({
           client, childId: day.childId, deadline, scope: scope.voice,
           current: () => current() && snapshot.phase === 'active' && snapshot.conversationId === conversationId
-            && !snapshot.processingTurnId,
-          publish: controls => publish({ ...active, voice: controls, canInput: controls.phase === 'idle' && !controls.dialog }),
+            && !snapshot.processingTurnId && (!snapshot.reply || snapshot.canInput),
+          prepareReply: reply.prepareUpload,
+          publish(controls, result) {
+            // 첫 진입 이후에는 새로 누적된 발화와 인사 상태를 유지한다.
+            const previous = snapshot.phase === 'active' ? snapshot : active;
+            const next = { ...previous, voice: controls, reply: undefined, canInput: controls.phase === 'idle' && !controls.dialog };
+            if (greetingPending) return publish({ ...next, canInput: false, reply: { phase: 'loading' } });
+            if (result) void reply.present(next, result);
+            else if (next.canInput) reply.enableInput(next);
+            else publish(next);
+          },
           close: () => leave('CLOSING'), receiveProtectedAuthResult: options.receiveProtectedAuthResult,
           receiveTurn: options.receiveTurn,
         });
@@ -255,13 +285,21 @@ export function createConversationController(options: Options) {
   }
 
   return {
+    beginReply: reply.begin, dismissReply: reply.dismiss,
     begin, retry, stop, exit: () => leave(),
     panelReady() {
       panelReady = true;
       rememberPresentation();
+      if (greetingPending && snapshot.phase === 'active' && !inactive && current()) {
+        greetingPending = false;
+        void reply.greet(snapshot);
+      }
     },
     setInactive(value: boolean) {
       inactive = value;
+      // 보호막 뒤에 준비된 인사는 복귀해도 뒤늦게 시작하지 않는다.
+      if (inactive) greetingPending = false;
+      reply.setForeground(!value);
       if (!inactive) rememberPresentation();
       voice?.setInactive(value);
     },

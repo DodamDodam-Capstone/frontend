@@ -1,11 +1,13 @@
 import { Image as Icon } from 'expo-image';
 import { memo, useEffect, useEffectEvent, useRef } from 'react';
-import { AccessibilityInfo, Animated, StyleSheet, type Text, useWindowDimensions, View } from 'react-native';
+import { AccessibilityInfo, Animated, Platform, StyleSheet, type Text, useWindowDimensions, View } from 'react-native';
 
 import { AppText } from '../components/AppText';
 import { LoadingDots } from '../components/AuthMotion';
 import { colors, fonts } from '../theme/tokens';
 import type { Message } from './conversationData';
+import type { ReplyState } from './reply/replyData';
+import { ReplyFeedback } from './reply/ReplyFeedback';
 import { ConversationFeedback, type Failure } from './ui/ConversationFeedback';
 import { ConversationHistory } from './ui/ConversationHistory';
 import { ConversationScene, ConversationControls } from './ui/ConversationScene';
@@ -34,6 +36,8 @@ export type ConversationScreenProps = {
   latestReply?: string | null;
   messages: readonly Message[];
   processing: boolean;
+  reply?: ReplyState;
+  onDismissReply?: () => void;
   retryAt?: number;
   limited?: boolean;
   onRetry: () => void;
@@ -135,40 +139,52 @@ export function ConversationScreen(props: ConversationScreenProps) {
   const layout = props.layout ?? conversationLayout(window.width, window.height, window.fontScale);
   const { scale } = layout;
   const { opening } = props;
+  const active = !opening && phase === 'active';
+  const reply = active && !processing ? props.reply : undefined;
+  const noSpeech = reply?.failure === 'noSpeech';
+  const announcement = reply?.phase === 'done' ? (noSpeech ? '잘 못 들었어.' : reply.notice) : undefined;
+  useEffect(() => {
+    // 답변 음성과 팝업 제목은 별도 공지하지 않는다. Android는 화면의 live region이 담당한다.
+    if (Platform.OS === 'ios' && announcement) {
+      AccessibilityInfo.announceForAccessibilityWithOptions(announcement, { queue: true });
+    }
+  }, [announcement]);
+
   if (phase === 'checking' && !props.checkingStart) {
     return <View style={styles.screen}><Waiting reduceMotion={props.reduceMotion} scale={scale} /></View>;
   }
 
-  const active = !opening && phase === 'active';
   const failure = phase === 'startFailed' || phase === 'retryStart' || phase === 'uncertain' || phase === 'restoreFailed' ? phase : undefined;
   const last = messages[messages.length - 1];
   // null은 마지막 실제 발화에 표시할 답변이 없다는 뜻이다. 속성을 생략한 호출만 목록을 참고한다.
   const { latestReply = last?.role === 'dodam' ? last.text : undefined } = props;
   const emptyResume = active && props.emptyResume && !greeting && !processing && !messages.length;
+  const showFailure = reply?.failure === 'failed' || reply?.failure === 'timeout';
   const voice = active && !processing ? props.voice : undefined;
   const voiceLine = voice?.phase === 'pending' && voice.pendingKind === 'processing'
     ? '잠깐만,\n네 이야기를 생각하고 있어.' : voice ? voiceLines[voice.phase] : undefined;
   // 녹음 정리 중에는 듣기 안내를 걷고, 기존 인사나 이전 답변도 잠깐 다시 띄우지 않는다.
   const stopping = voice?.phase === 'stopping';
-  const line = processing ? '조금만 기다려 줘.\n답을 생각하고 있어.'
+  const line = noSpeech ? announcement : processing ? '조금만 기다려 줘.\n답을 생각하고 있어.'
     : stopping ? undefined : voiceLine ?? (emptyResume ? '우리 이야기 이어서 해볼까?' : greeting ?? latestReply ?? undefined);
 
-  const hidden = !!failure || !!opening || !!voice?.dialog;
+  const hidden = !!failure || !!opening || showFailure || !!voice?.dialog;
   return <View style={styles.row}>
     {/* 팝업을 열고 닫을 때도 Android가 대화 패널을 다른 부모로 옮기지 않도록 한다. */}
     <View collapsable={false} style={styles.row} pointerEvents={hidden ? 'none' : 'auto'} accessibilityElementsHidden={hidden}
       importantForAccessibility={hidden ? 'no-hide-descendants' : 'auto'}>
-      <ConversationScene layout={layout} opening={!!opening} showHome={!failure && !opening} recording={voice?.phase === 'recording'}
+      <ConversationScene layout={layout} opening={!!opening} showHome={!failure && !opening && !showFailure} recording={voice?.phase === 'recording'}
         greeting={active && !voiceLine && !stopping ? greeting : undefined}
-        line={active ? line : undefined} announceLine={!!voiceLine || emptyResume} onHome={onHome} />
+        line={active ? line : undefined} announceLine={!!voiceLine || emptyResume || noSpeech} liveLine={noSpeech} onHome={onHome} />
       <Animated.View testID="conversation-panel" style={panelStyle(layout, opening)}>
-        <PanelHeader scale={scale} serviceDate={serviceDate} active={active} obscured={!!voice?.dialog} />
+        <PanelHeader scale={scale} serviceDate={serviceDate} active={active && !showFailure} obscured={!!voice?.dialog} />
         {opening ? null : active ? <>
           <ConversationHistory scale={scale} messages={messages} greeting={greeting ?? props.resumeGreeting} />
-          <ConversationControls scale={scale} processing={processing} voice={voice} reduceMotion={props.reduceMotion} />
+          <ConversationControls scale={scale} processing={processing} voice={voice} reply={reply} reduceMotion={props.reduceMotion} />
         </> : <Waiting reduceMotion={props.reduceMotion} scale={scale} label={waitingLabel(phase)} />}
       </Animated.View>
     </View>
+    {showFailure && props.onDismissReply && <ReplyFeedback timeout={reply?.failure === 'timeout'} onDismiss={props.onDismissReply} />}
     {voice?.dialog && <VoiceFeedback key={voice.dialog} kind={voice.dialog} pending={voice.phase === 'pending' && voice.pendingKind !== 'processing'}
       onConfirm={voice.onConfirm} onDismiss={voice.onDismiss} />}
     {!opening && failure && <ConversationFeedback phase={failure} limited={props.limited} retryAt={props.retryAt}

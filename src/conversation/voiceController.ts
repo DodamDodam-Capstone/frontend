@@ -4,6 +4,7 @@ import { Linking, Platform } from 'react-native';
 import type { ApiClient, ApiResult } from '../api/client';
 import { getMicrophonePermission, requestMicrophonePermission } from '../onboarding/microphonePermission';
 import type { Turn } from './conversationData';
+import type { ReplyOwner, ReplyResult } from './reply/replyData';
 import { VoiceFileError } from './voiceFile';
 import { createVoiceRecorder } from './voiceRecorder';
 import { requestVoice, type VoiceOutcome, type VoiceUpload } from './voiceRequest';
@@ -84,7 +85,8 @@ type Options = {
   deadline: number;
   client: ApiClient;
   current: () => boolean;
-  publish: (controls: VoiceControls) => void;
+  prepareReply?: (owner: ReplyOwner, data: unknown) => ReplyResult | undefined;
+  publish: (controls: VoiceControls, reply?: ReplyResult) => void;
   close: () => void;
   receiveProtectedAuthResult: (result: ApiResult, current: () => boolean) => Promise<boolean>;
   receiveTurn?: (handoff: VoiceHandoff) => void;
@@ -104,7 +106,7 @@ export function createVoiceController(options: Options) {
     return !stopped && options.current() && performance.now() < options.deadline;
   }
 
-  function update(phase: VoiceControls['phase'], dialog?: VoiceControls['dialog']) {
+  function update(phase: VoiceControls['phase'], dialog?: VoiceControls['dialog'], reply?: ReplyResult) {
     // 이미 교체된 버튼이나 닫힌 팝업의 이벤트는 다음 동작으로 해석하지 않는다.
     const next: VoiceControls = {
       phase, dialog, retryAt: scope.retryAt,
@@ -123,7 +125,7 @@ export function createVoiceController(options: Options) {
       onDismiss() { if (controls === next && current() && dialog) update(phase); },
     };
     controls = next;
-    options.publish(next);
+    options.publish(next, reply);
   }
 
   function discard() {
@@ -228,6 +230,7 @@ export function createVoiceController(options: Options) {
     const live = () => current() && !signal.aborted && upload === item;
     update('sending');
     let outcome: VoiceOutcome;
+    let reply: ReplyResult | undefined;
     try {
       const permission = await getMicrophonePermission();
       if (!live()) return;
@@ -240,6 +243,12 @@ export function createVoiceController(options: Options) {
         sent() {
           // POST 직전부터 같은 계정·아이·대화의 복구 수신자가 원본과 키를 소유한다.
           rememberPending({ upload: item, outcome: { kind: 'lost' } });
+        },
+        acceptFinal(turnId, data) {
+          if (!options.prepareReply) return true;
+          const { childId, conversationId, clientRequestId } = item;
+          reply = options.prepareReply({ childId, conversationId, clientRequestId, turnId }, data);
+          return !!reply;
         },
         onRejected: () => takeBack(scope, item),
         onLimited(retryAt) { scope.retryAt = retryAt; },
@@ -267,6 +276,8 @@ export function createVoiceController(options: Options) {
       return update('ready', outcome.kind === 'network' ? 'network' : 'sendError');
     }
     discard();
+    // 원본과 전송 잠금을 정리한 다음 녹음 대기와 답변 상태를 한 번에 게시한다.
+    if (reply) return update('idle', undefined, reply);
     switch (outcome.kind) {
       case 'closed': return options.close();
       case 'succeeded': return update('idle');

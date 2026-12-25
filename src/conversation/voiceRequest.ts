@@ -28,6 +28,7 @@ type Controls = {
   signal: AbortSignal;
   sent: () => void;
   onRejected?: () => void;
+  acceptFinal?: (turnId: string, data: unknown) => boolean;
   onLimited: (until: number) => void;
   receiveProtectedAuthResult: (result: ApiResult, current: () => boolean) => Promise<boolean>;
 };
@@ -131,7 +132,12 @@ export async function requestVoice(client: ApiClient, request: VoiceUpload, cont
   }
   const parsed = await parseApiResponse(response, { kind: 'json', statuses: [200, 201, 202] });
   if (!current()) return ignored;
-  if (parsed.kind === 'json') return readTurn(parsed.data, response.status, request, path);
+  if (parsed.kind === 'json') {
+    const outcome = readTurn(parsed.data, response.status, request, path);
+    if ((outcome.kind === 'succeeded' || outcome.kind === 'failed') && controls.acceptFinal
+      && !controls.acceptFinal(outcome.turnId, parsed.data)) return { kind: 'lost' };
+    return outcome;
+  }
   const { kind } = classifyRecovery(parsed, 'general');
   switch (kind) {
     case 'rate_limited': return { kind: 'limited', retryAt };
