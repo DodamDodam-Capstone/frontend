@@ -208,6 +208,7 @@ export function createConversationController(options: Options) {
             const next = { ...previous, voice: controls, reply: undefined, canInput: controls.phase === 'idle' && !controls.dialog };
             if (greetingPending) return publish({ ...next, canInput: false, reply: { phase: 'loading' } });
             if (result) void reply.present(next, result);
+            else if (next.canInput) reply.enableInput(next);
             else publish(next);
           },
           close: () => leave('CLOSING'), receiveProtectedAuthResult: options.receiveProtectedAuthResult,

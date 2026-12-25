@@ -176,6 +176,10 @@ it.each(['exit', 'account', 'expiry', 'inactive'])('%s 뒤 도착한 본문은 �
   if (reason === 'account') await replace();
   if (reason === 'expiry') await jest.advanceTimersByTimeAsync(1001);
   if (reason === 'inactive') { flow.setInactive(true); flow.setInactive(false); }
+  if (reason === 'expiry' || reason === 'inactive') {
+    // GET 본문만 기다리던 경우 해제할 플레이어가 없다. 응답이 오지 않아도 녹음을 허용한다.
+    expect(flow.getSnapshot()).toMatchObject({ canInput: true, reply: { phase: 'done' } });
+  }
   const content = new Uint8Array([1]);
   release(content.buffer);
   await pending;
@@ -337,4 +341,88 @@ it('접근 차단 헤더 이후 본문을 기다리던 중 앱을 떠나도 자�
   expect(entry.takeConversationReturn(route.visit)).toBeUndefined();
   expect(play).not.toHaveBeenCalled();
   entry.stop();
+});
+
+it.each(['인사', '답변', '만료', '계정 교체'])('%s 중단 후 정리 전에 이전 마이크 콜백을 직접 호출해도 녹음되지 않는다', async reason => {
+  const recorder = { start: jest.fn<ReturnType<typeof createVoiceRecorder>['start']>().mockResolvedValue(undefined),
+    stop: jest.fn<ReturnType<typeof createVoiceRecorder>['stop']>(), discard: jest.fn() };
+  jest.mocked(createVoiceRecorder).mockReturnValue(recorder);
+  const { flow, play, entry, replace } = await setup(bytes(), false, undefined, reason === '인사');
+  const state = flow.getSnapshot();
+  if (state.phase !== 'active' || !state.voice) throw Error('missing active voice');
+  const mic = state.voice;
+  let release!: () => void;
+  const wait = new Promise<'cancelled'>(resolve => { release = () => resolve('cancelled'); });
+  const greet = jest.spyOn(player, 'playGreeting').mockReturnValue(wait);
+  play.mockReturnValue(wait);
+  if (reason === '인사') flow.panelReady();
+  else void flow.beginReply(owner)!({ turn, audio });
+  await jest.advanceTimersByTimeAsync(0);
+  const controls = reason === '인사' ? greet.mock.calls[0][0] : play.mock.calls[0][1];
+  controls.playing(true);
+  const enabled = jest.fn();
+  flow.subscribe(() => {
+    const next = flow.getSnapshot();
+    if (next.phase === 'active' && next.canInput) enabled();
+  });
+  if (reason === '만료') await jest.advanceTimersByTimeAsync(1001);
+  for (let i = 0; i < 2; i++) {
+    flow.setInactive(true);
+    flow.setInactive(false);
+    mic.onPress();
+    mic.onPress();
+    await jest.advanceTimersByTimeAsync(0);
+    controls.playing(true);
+  }
+  await jest.advanceTimersByTimeAsync(0);
+  expect(controls.signal.aborted).toBe(true);
+  expect(recorder.start).not.toHaveBeenCalled();
+  expect(enabled).not.toHaveBeenCalled();
+  expect(flow.getSnapshot()).toMatchObject({ canInput: false, reply: { phase: 'loading' } });
+  if (reason === '계정 교체') await replace();
+  release();
+  await jest.advanceTimersByTimeAsync(0);
+  controls.playing(true);
+  if (reason === '계정 교체') {
+    expect(flow.getSnapshot().phase).toBe('stopped');
+    expect(enabled).not.toHaveBeenCalled();
+  } else {
+    expect(enabled).toHaveBeenCalledTimes(1);
+    expect(flow.getSnapshot()).toMatchObject({ canInput: true, reply: { phase: 'done' } });
+    if (reason === '만료') expect(flow.getSnapshot()).toMatchObject({ reply: { notice: '지금은 소리를 들을 수 없어. 글로 읽어 줘.' } });
+    mic.onPress();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(recorder.start).toHaveBeenCalledTimes(1);
+  }
+  entry.stop();
+});
+
+it.each(['계속', '비활성', '교체'])('이전 화면 정리 중 새 인사는 대기하고 %s 상태에서 현재 방문만 처리한다', async reason => {
+  let release!: () => void;
+  const wait = new Promise<'cancelled'>(resolve => { release = () => resolve('cancelled'); });
+  const greet = jest.spyOn(player, 'playGreeting').mockReturnValueOnce(wait).mockResolvedValue('finished');
+  const first = await setup(bytes(), false, undefined, true);
+  first.flow.panelReady();
+  const [stale] = greet.mock.calls[0];
+  stale.playing(true);
+  first.flow.exit();
+  first.entry.stop();
+  const next = await setup(bytes(), false, undefined, true);
+  next.flow.panelReady();
+  expect(stale.signal.aborted).toBe(true);
+  expect(greet).toHaveBeenCalledTimes(1);
+  expect(next.flow.getSnapshot()).toMatchObject({ canInput: false, reply: { phase: 'loading' } });
+  if (reason === '비활성') {
+    next.flow.setInactive(true);
+    next.flow.setInactive(false);
+  }
+  if (reason === '교체') await next.replace();
+  release();
+  await jest.advanceTimersByTimeAsync(0);
+  stale.playing(true);
+  expect(first.flow.getSnapshot().phase).toBe('stopped');
+  expect(greet).toHaveBeenCalledTimes(reason === '계속' ? 2 : 1);
+  if (reason === '교체') expect(next.flow.getSnapshot().phase).toBe('stopped');
+  else expect(next.flow.getSnapshot()).toMatchObject({ phase: 'active', canInput: true, turns: [] });
+  next.entry.stop();
 });

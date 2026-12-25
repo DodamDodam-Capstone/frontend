@@ -18,28 +18,57 @@ type Options = Pick<AudioControls, 'current' | 'receiveProtectedAuthResult'> & {
   leave: (status: 'CLOSING' | 'ENDED') => void;
 };
 
+// iOS 오디오 세션은 화면을 넘어 공유된다. 이전 계정·발화·플레이어 대신 정리 완료 신호만 인계한다.
+let releasing: Promise<void> | undefined;
+
+function trackRelease(playback: Promise<unknown>) {
+  const clear = () => { if (releasing === release) releasing = undefined; };
+  const release = playback.then(clear, clear);
+  releasing = release;
+}
+
 export function createReplyReceiver(options: Options) {
   let foreground = true;
   let pending: ReplyOwner | undefined;
   let playing: AbortController | undefined;
+  let playback: ReturnType<typeof playReply> | undefined;
+  let waiting: ActiveConversation | undefined;
   let checkingAccess = false;
   const received = new Set<string>();
 
   function interrupt() {
     pending = undefined;
     checkingAccess = false;
+    // GET만 진행 중이면 해제할 재생기가 없으므로 본문 수신을 기다리지 않는다.
+    if (playback) trackRelease(playback);
+    playback = undefined;
     playing?.abort();
     playing = undefined;
   }
 
-  function setForeground(active: boolean) {
-    foreground = active;
-    if (active || checkingAccess) return;
+  function enableInput(state: ActiveConversation) {
+    if (!releasing) return options.publish(state);
+    const locked: ActiveConversation = { ...state, canInput: false, reply: { ...state.reply, phase: 'loading' } };
+    waiting = locked;
+    options.publish(locked);
+    void releasing.then(() => {
+      if (waiting !== locked) return;
+      waiting = undefined;
+      if (options.current() && options.read() === locked) options.publish(state);
+    });
+  }
+
+  function stopAudio(reply: ReplyState) {
     interrupt();
     const state = options.read();
-    if (state?.reply && state.reply.phase !== 'done' && options.current()) {
-      options.publish({ ...state, canInput: true, reply: { phase: 'done' } });
+    if (state?.reply && state !== waiting && state.reply.phase !== 'done' && options.current()) {
+      enableInput({ ...state, canInput: true, reply });
     }
+  }
+
+  function setForeground(active: boolean) {
+    foreground = active;
+    if (!active && !checkingAccess) stopAudio({ phase: 'done' });
   }
 
   // 화면의 애칭 인사와 발화 목록은 그대로 둔다. 답변과는 오디오 잠금과 이탈 정리만 공유한다.
@@ -48,17 +77,23 @@ export function createReplyReceiver(options: Options) {
     playing = attempt;
     const current = () => foreground && playing === attempt && !attempt.signal.aborted && options.current();
     try {
-      await playGreeting({
+      if (releasing) await releasing;
+      if (!current()) return;
+      playback = playGreeting({
         current, signal: attempt.signal,
         playing: audible => {
           if (current()) options.publish({ ...state, reply: { phase: audible ? 'playing' : 'loading' } });
         },
       });
+      await playback;
     } catch {
       // 공통 인사 음원이 없어도 이미 표시한 애칭 인사로 계속할 수 있다.
     } finally {
       if (current()) options.publish({ ...state, canInput: true, reply: undefined });
-      if (playing === attempt) playing = undefined;
+      if (playing === attempt) {
+        playback = undefined;
+        playing = undefined;
+      }
     }
   }
 
@@ -120,12 +155,12 @@ export function createReplyReceiver(options: Options) {
         timer = setTimeout(expire, Math.min(Math.ceil(left), 2147483647));
         return;
       }
-      attempt.abort();
-      show(fallback);
-      playing = undefined;
+      stopAudio(fallback);
     }
     expire();
     try {
+      if (releasing) await releasing;
+      if (!current()) return;
       const response = await requestReplyAudio(options.client, audio, {
         current, signal: attempt.signal, receiveProtectedAuthResult: options.receiveProtectedAuthResult,
         // 수신된 권한·대화 종료 응답은 음성 자체가 만료돼도 현재 문맥에서 끝까지 판정한다.
@@ -144,9 +179,10 @@ export function createReplyReceiver(options: Options) {
         return;
       }
       if (response.kind !== 'ready') return show(fallback);
-      const outcome = await playReply(response.media, {
+      playback = playReply(response.media, {
         current: valid, signal: attempt.signal, playing: active => show({ phase: active ? 'playing' : 'loading' }),
       });
+      const outcome = await playback;
       show(outcome === 'finished' && valid() ? { phase: 'done' } : fallback);
     } catch {
       if (checkingAccess && current()) options.leave('CLOSING');
@@ -156,6 +192,7 @@ export function createReplyReceiver(options: Options) {
       attempt.signal.removeEventListener('abort', clearExpiry);
       if (playing === attempt) {
         checkingAccess = false;
+        playback = undefined;
         playing = undefined;
       }
     }
@@ -168,5 +205,5 @@ export function createReplyReceiver(options: Options) {
     }
   }
 
-  return { begin, greet, prepareUpload, present, dismiss, interrupt, setForeground };
+  return { begin, greet, enableInput, prepareUpload, present, dismiss, interrupt, setForeground };
 }
