@@ -4,6 +4,7 @@ import { Image, Pressable, StyleSheet, useWindowDimensions, View } from 'react-n
 import { AppText } from '../../components/AppText';
 import { useRetrySeconds } from '../../components/useRetrySeconds';
 import { colors, fonts } from '../../theme/tokens';
+import type { ReplyState } from '../reply/replyData';
 import type { VoiceControls } from '../voiceTypes';
 import { VoiceButton } from './VoiceButton';
 import type { ConversationLayout } from './useConversationEntrance';
@@ -12,13 +13,14 @@ const hello = require('../../../assets/images/onboarding/girl-wave.png');
 const neutral = require('../../../assets/images/conversation-motion/dodami-neutral.png');
 const back = require('./assets/back.svg');
 const tail = require('./assets/tail.svg');
+const speakerIcon = require('../reply/playing.svg');
 const listening = require('../../../assets/images/conversation-motion/dodami-listening-hold.webp');
 const now = () => performance.now();
 const finish = require('./assets/end.svg');
 
-type Props = { recording?: boolean; layout: ConversationLayout; opening: boolean; showHome: boolean; greeting?: string; line?: string; announceLine?: boolean; onHome: () => void };
+type Props = { recording?: boolean; layout: ConversationLayout; opening: boolean; showHome: boolean; greeting?: string; line?: string; announceLine?: boolean; liveLine?: boolean; onHome: () => void };
 
-export function ConversationScene({ recording, layout, opening, showHome, greeting, line, announceLine, onHome }: Props) {
+export function ConversationScene({ recording, layout, opening, showHome, greeting, line, announceLine, liveLine, onHome }: Props) {
   const { scale, panelLeft, centerX, feet, size, top, large, gap } = layout;
   const bubbleWidth = Math.min((large ? 506 : 420) * scale, 2 * (panelLeft - centerX - 12 * scale));
   return (
@@ -35,7 +37,7 @@ export function ConversationScene({ recording, layout, opening, showHome, greeti
         {!!line && (
           <View style={[styles.bubble, { bottom: size + gap, minHeight: (large ? 132 : line.includes('\n') ? 114 : 100) * scale,
             maxWidth: bubbleWidth, minWidth: 322 * scale, paddingHorizontal: 24 * scale, paddingVertical: 14 * scale }]}>
-            <AppText numberOfLines={3} adjustsFontSizeToFit={!!greeting} style={[styles.bold, {
+            <AppText accessibilityLiveRegion={liveLine ? 'polite' : undefined} numberOfLines={3} adjustsFontSizeToFit={!!greeting} style={[styles.bold, {
               fontSize: 24 * scale, lineHeight: 34 * scale,
             }]}>{line}</AppText>
             <Icon accessible={false} testID="conversation-tail" source={tail} contentFit="fill"
@@ -52,8 +54,8 @@ export function ConversationScene({ recording, layout, opening, showHome, greeti
   );
 }
 
-export function ConversationControls({ scale, processing, voice, reduceMotion }: {
-  scale: number; processing: boolean; voice?: VoiceControls; reduceMotion: boolean;
+export function ConversationControls({ scale, processing, voice, reply, reduceMotion }: {
+  scale: number; processing: boolean; voice?: VoiceControls; reply?: ReplyState; reduceMotion: boolean;
 }) {
   const seconds = useRetrySeconds(voice?.retryAt, now);
   const hint = voice?.phase === 'recording' ? '말을 마치면 아래 버튼을 한 번 눌러 줘.'
@@ -62,18 +64,34 @@ export function ConversationControls({ scale, processing, voice, reduceMotion }:
   const grow = Math.max(1, Math.min(1.35, fontScale));
   const micSize = 128 * scale * grow;
   const endSize = 100 * scale * grow;
+  const playing = reply?.phase === 'playing';
+  const label = '도담이가 말해요';
+  const visibleLabel = fontScale > 1.2 ? label.replace(' ', '\n') : label;
+  const notice = processing ? '이전 이야기의 답을 기다리고 있어요.' : hint ?? reply?.notice;
   return (
     <View style={{ paddingHorizontal: 28 * scale, paddingBottom: 36 * scale }}>
-      {(processing || hint) && (
-        <View style={[styles.notice, hint && styles.voiceNotice, { marginTop: 23 * scale, minHeight: 57 * scale }]}>
-          <AppText accessibilityLiveRegion={processing ? 'polite' : 'none'} style={[styles.bold, hint ? styles.voiceHint : styles.hint, { fontSize: 18 * scale, lineHeight: 24 * scale }]}>
-            {hint ?? '이전 이야기의 답을 기다리고 있어요.'}
+      {!!notice && (
+        <View style={[styles.notice, !!hint && styles.voiceNotice, !!reply?.notice && styles.audioNotice,
+          { marginTop: 23 * scale, minHeight: 57 * scale }]}>
+          <AppText accessibilityLiveRegion={hint ? 'none' : 'polite'} style={[styles.bold,
+            hint ? styles.voiceHint : reply?.notice ? styles.audioHint : styles.hint, { fontSize: 18 * scale, lineHeight: 24 * scale }]}>
+            {notice}
           </AppText>
         </View>
       )}
       <View style={[styles.controls, { marginTop: 31 * scale }]}>
         <View style={styles.side} />
-        <VoiceButton seconds={seconds} scale={scale} size={micSize} processing={processing} voice={voice} reduceMotion={reduceMotion} />
+        {playing ? (
+          <View accessible accessibilityRole="button" accessibilityState={{ disabled: true, busy: true }}
+            accessibilityLabel={label}
+            style={[styles.circle, { backgroundColor: '#E7F6CB', gap: 9 * scale, minHeight: micSize, width: micSize }]}>
+            <Icon accessible={false} testID="reply-playing" source={speakerIcon} style={{ width: 49 * scale, height: 49 * scale }} />
+            <AppText style={[styles.bold, styles.playing, { fontSize: 15 * scale, lineHeight: 18 * scale }]}>{visibleLabel}</AppText>
+          </View>
+        ) : (
+          <VoiceButton seconds={seconds} scale={scale} size={micSize} processing={processing}
+            voice={voice} loadingReply={reply?.phase === 'loading'} reduceMotion={reduceMotion} />
+        )}
         <View style={styles.side}>
           <View accessible accessibilityRole="button" accessibilityLabel="이야기 마치기" accessibilityState={{ disabled: true }}
             style={[styles.circle, styles.end, { minHeight: endSize, width: endSize, marginRight: 6 * scale }]}>
@@ -95,6 +113,9 @@ const styles = StyleSheet.create({
     borderRadius: 80, boxShadow: '0px 4px 10px #3826100F', zIndex: 1 },
   notice: { backgroundColor: '#F2EEE6', borderColor: '#DFD7C9', borderWidth: 1.5,
     borderRadius: 14, justifyContent: 'center', padding: 6 },
+  audioNotice: { backgroundColor: '#FFEFDF', borderColor: '#EAB57F' },
+  audioHint: { color: '#79431A' },
+  playing: { color: '#376E17' },
   voiceNotice: { backgroundColor: '#EFF7DB', borderColor: '#BBDD89' },
   voiceHint: { color: '#395425' },
   hint: { color: '#524735' },

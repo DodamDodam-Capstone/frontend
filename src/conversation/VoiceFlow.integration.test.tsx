@@ -9,6 +9,8 @@ import { createApiClient } from '../api/client';
 import type { ExampleRequest, ExampleTransport } from '../api/exampleTransport';
 import * as mockApi from '../api/mockAuthMe';
 import { createHomeFixture, MOCK_CHILD_ID } from '../home/homeFixture';
+import * as player from './reply/replyPlayer';
+import * as preview from './reply/replyPreview';
 import * as voiceController from './voiceController';
 import { createVoiceFile, type VoiceFile } from './voiceFile';
 import { voiceFileFixture } from './voiceFileFixture';
@@ -44,7 +46,7 @@ const talk = '눌러서 말하기';
 const send = '멈추고 보내기';
 const checkPermission = jest.mocked(getRecordingPermissionsAsync);
 const requestPermission = jest.mocked(requestRecordingPermissionsAsync);
-const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL'] as const;
+const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL', 'EXPO_PUBLIC_REPLY_PREVIEW'] as const;
 const saved = keys.map(key => process.env[key]);
 const savedAppState = AppState.currentState;
 
@@ -59,6 +61,8 @@ beforeEach(() => {
   jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request'));
   checkPermission.mockReset().mockResolvedValue(permission(PermissionStatus.GRANTED));
   requestPermission.mockReset();
+  jest.spyOn(player, 'playGreeting').mockResolvedValue('finished');
+  delete process.env.EXPO_PUBLIC_REPLY_PREVIEW;
   process.env.EXPO_PUBLIC_APP_ENV = 'development';
   process.env.EXPO_PUBLIC_API_MODE = 'mock';
   process.env.EXPO_PUBLIC_API_BASE_URL = 'https://api.example.invalid/api/v1';
@@ -958,4 +962,83 @@ test('네이티브 multipart 직렬화에서 파일 바이트와 요청 UUID가 
     globalThis.FormData = original;
     file.dispose();
   }
+});
+
+test('녹음 시험은 직접 보낸 뒤에만 재생하고 두 발화의 순서를 홈·앱 복귀에도 유지한다', async () => {
+  process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
+  const change = observeAppState();
+  const first = recorder();
+  const audio = jest.spyOn(preview, 'previewAudio').mockImplementation(async () =>
+    new Response(new Uint8Array([1, 2]).buffer, { headers: { 'Content-Type': 'audio/mp4' } }));
+  const playing = deferred<'finished'>();
+  const play = jest.spyOn(player, 'playReply').mockReturnValueOnce(playing.promise).mockResolvedValue('finished');
+  const api = await openConversation();
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
+  const label = '도담이, 토끼가 창밖으로 뭘 볼 수 있을까?';
+  await act(async () => { await jest.advanceTimersByTimeAsync(3000); });
+  expect(api.turnRequests()).toHaveLength(0);
+  expect(screen.queryByLabelText(label)).not.toBeOnTheScreen();
+  await tap(talk);
+  await tap(send);
+  await act(async () => { await jest.advanceTimersByTimeAsync(700); });
+  expect(first.file.size).toBe(0);
+  expect(play).toHaveBeenCalledTimes(1);
+  expect(screen.getByLabelText(label)).toBeVisible();
+  expect(screen.getByRole('button', { name: '준비 중', busy: true })).toBeDisabled();
+  const listener = play.mock.calls[0][1];
+  await act(() => listener.playing(true));
+  expect(screen.getByRole('button', { name: '도담이가 말해요', busy: true })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: talk })).not.toBeOnTheScreen();
+  await tap('도담이가 말해요');
+  expect(first.start).toHaveBeenCalledTimes(1);
+  await act(() => playing.resolve('finished'));
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  const second = recorder(recording(2200));
+  await tap(talk);
+  expect(screen.getByLabelText(label)).toBeVisible();
+  await tap(send);
+  await act(async () => { await jest.advanceTimersByTimeAsync(700); });
+  expect(second.file.size).toBe(0);
+  expect(screen.getAllByLabelText(label)).toHaveLength(2);
+  expect(screen.getAllByText('별이야, 오늘 만나서 반가워!', { includeHiddenElements: true })).toHaveLength(1);
+  expect(screen.queryByText(/토끼가 사는 집이야/, { includeHiddenElements: true })).not.toBeOnTheScreen();
+  await tap('홈으로');
+  await tap('이어하기');
+  expect(screen.getAllByLabelText(label)).toHaveLength(2);
+  await change('background');
+  await change('active');
+  expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
+  expect(screen.getAllByLabelText(label)).toHaveLength(2);
+  expect(api.turnRequests().map(r => r.method)).toEqual(['POST', 'GET', 'POST', 'GET']);
+  expect(api.turnRequests()[1].path).not.toBe(api.turnRequests()[3].path);
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
+  expect(audio).toHaveBeenCalledTimes(2);
+  expect(play).toHaveBeenCalledTimes(2);
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
+
+test.each(['AI_TIMEOUT', 'STT_NO_SPEECH', 'AI_UPSTREAM_FAILED'])('200 FAILED %s는 녹음 오류와 구분해 한 번만 표시한다', async errorCode => {
+  const device = recorder();
+  const play = jest.spyOn(player, 'playReply');
+  const api = await openConversation(async () => new Response(JSON.stringify({ data: { turn: {
+    turnId, status: 'FAILED', sequence: 1, errorCode, childText: '아이 문장', childTextVisibility: 'VISIBLE',
+    replyText: '허용된 글', replyTextVisibility: errorCode === 'AI_UPSTREAM_FAILED' ? 'REDACTED' : 'OMITTED',
+  }, audio: null } }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  await tap(talk);
+  await tap(send);
+  if (errorCode === 'AI_TIMEOUT') {
+    expect(await screen.findByRole('alert', { name: '답변 시간이 지났어요' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: talk })).not.toBeOnTheScreen();
+    await tap('확인');
+  } else if (errorCode === 'STT_NO_SPEECH') {
+    expect(screen.getByText('잘 못 들었어.')).toBeVisible();
+  } else {
+    expect(screen.getByText('목소리 대신 글로 읽어 줘.')).toBeVisible();
+    expect(screen.getByLabelText('도담이, 허용된 글')).toBeVisible();
+  }
+  expect(screen.getByLabelText('아이, 아이 문장')).toBeVisible();
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  expect(play).not.toHaveBeenCalled();
+  expect(device.file.size).toBe(0);
+  expect(api.turnRequests()).toHaveLength(1);
 });

@@ -1,5 +1,4 @@
 import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
-
 import { AppState, type Animated } from 'react-native';
 
 import type { HomeData } from '../home/homeData';
@@ -7,6 +6,7 @@ import { useEntrySession } from '../navigation/entrySession';
 import { createConversationController, type ConversationVisit } from './conversationController';
 import { firstGreeting } from './conversationData';
 import { ConversationScreen } from './ConversationScreen';
+import { greetingEnabled, previewMode, previewReply } from './reply/replyPreview';
 import type { ConversationLayout } from './ui/useConversationEntrance';
 
 type Props = ConversationVisit & {
@@ -22,8 +22,10 @@ type Props = ConversationVisit & {
 
 export function ConversationEntry({ layout, opening, visit, scope, returnIntent, home, deadline, reduceMotion, onHome, onRequestHome }: Props) {
   const session = useEntrySession();
+  const mode = previewMode();
+  const preview = !!mode && mode !== 'voice';
   const [controller] = useState(() => createConversationController({
-    client: session.client, scope, returnIntent, home, deadline, onHome,
+    client: session.client, scope, returnIntent, home, deadline, onHome, preview, greetingAudio: greetingEnabled(),
     current: () => session.isHomeVisitCurrent(visit),
     receiveProtectedAuthResult: session.receiveProtectedAuthResult,
     rememberHomeRetry: retryAt => session.rememberHomeRetry(visit, retryAt),
@@ -53,6 +55,16 @@ export function ConversationEntry({ layout, opening, visit, scope, returnIntent,
     if (!opening && state.phase === 'active') controller.panelReady();
   }, [controller, opening, state.phase]);
 
+  const previewId = preview && !opening && state.phase === 'active' && state.greeting ? state.conversationId : undefined;
+  useLayoutEffect(() => {
+    if (!previewId) return;
+    const sample = previewReply(home.child.childId, previewId);
+    if (!sample) return;
+    const receive = controller.beginReply(sample.owner);
+    const timer = setTimeout(() => { void receive?.(sample.data); }, 1500);
+    return () => clearTimeout(timer);
+  }, [controller, home.child.childId, previewId]);
+
   if (state.phase === 'stopped' || !session.isHomeVisitCurrent(visit)) return null;
   // 이미 인증된 홈에서 begin() 직전의 초기 스냅숏만 건너뛴다. 계정 재확인은 상위 보호 화면이 맡는다.
   if (opening && state.phase === 'checking' && !state.checkingStart) return null;
@@ -61,6 +73,7 @@ export function ConversationEntry({ layout, opening, visit, scope, returnIntent,
   const latestReply = latest?.messages.find(message => message.role === 'dodam')?.text ?? null;
   const error = 'limited' in state ? state : undefined;
   return <ConversationScreen layout={layout} opening={opening} phase={state.phase} checkingStart={state.phase === 'checking' && state.checkingStart}
+    reply={active?.reply} onDismissReply={controller.dismissReply}
     voice={active?.voice} serviceDate={home.availability.serviceDate} reduceMotion={reduceMotion}
     messages={active?.turns.flatMap(turn => turn.messages) ?? []} processing={!!active?.processingTurnId}
     emptyResume={active?.turns.length === 0 && !active.greeting && active.processingTurnId === null}

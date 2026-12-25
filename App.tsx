@@ -11,6 +11,8 @@ import { EntrySplash } from './src/components/EntrySplash';
 import { ErrorMessage } from './src/components/ErrorMessage';
 import { useRetryWaiting } from './src/components/useRetryWaiting';
 import { useReduceMotion } from './src/components/useReduceMotion';
+import { cleanReplyCache } from './src/conversation/reply/replyPlayer';
+import { previewMode } from './src/conversation/reply/replyPreview';
 import { readEnvironment } from './src/config/env';
 import { createEntryController, type EntrySnapshot } from './src/navigation/entryController';
 import { EntryDestination } from './src/navigation/EntryDestination';
@@ -70,7 +72,7 @@ function EntryContent({ controller }: { controller: EntryController }) {
 export default function App() {
   const [startup] = useState(() => {
     const environment = readEnvironment();
-    const result = createApiClient(environment);
+    const result = createApiClient(environment, previewMode() ? { scenario: 'childRegistered' } : undefined);
     if (!result.ok) return null;
     const client = result.value;
     const childCharacters = CHILD_CHARACTERS;
@@ -104,6 +106,7 @@ export default function App() {
   useEffect(() => {
     if (!startup) return;
     const { controller } = startup;
+    cleanReplyCache();
     let inactive = false;
     const subscription = AppState.addEventListener('change', status => {
       if (status === 'background') controller.suspend();

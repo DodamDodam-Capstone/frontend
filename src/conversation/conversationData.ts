@@ -26,7 +26,7 @@ function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function parseTurn(value: unknown): Turn | undefined {
+export function parseTurn(value: unknown): Turn | undefined {
   if (!record(value)) return;
   const { turnId, sequence, status, childText, replyText, childTextVisibility, replyTextVisibility } = value;
   if (!isUuid(turnId) || typeof sequence !== 'number' || !Number.isSafeInteger(sequence) || sequence < 0

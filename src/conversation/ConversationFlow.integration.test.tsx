@@ -6,6 +6,7 @@ import App from '../../App';
 import type { ExampleRequest, ExampleTransport } from '../api/exampleTransport';
 import * as mockApi from '../api/mockAuthMe';
 import { createHomeFixture, MOCK_CHILD_ID } from '../home/homeFixture';
+import * as player from './reply/replyPlayer';
 
 jest.mock('../navigation/entryPrivacy', () => ({
   EntryPrivacySurface: jest.requireActual<typeof import('react-native')>('react-native').View,
@@ -36,7 +37,7 @@ const start = `/children/${MOCK_CHILD_ID}/conversations`;
 const conversationId = '33333333-3333-4333-8333-333333333333';
 const resume = `${start}/${conversationId}/resume`;
 const requestId = '55555555-5555-4555-8555-555555555555';
-const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL'] as const;
+const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL', 'EXPO_PUBLIC_REPLY_PREVIEW'] as const;
 const saved = keys.map(key => process.env[key]);
 
 beforeEach(() => {
@@ -44,6 +45,8 @@ beforeEach(() => {
   jest.useFakeTimers({ now: Date.parse(now) });
   jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(true);
   jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request'));
+  jest.spyOn(player, 'playGreeting').mockResolvedValue('finished');
+  delete process.env.EXPO_PUBLIC_REPLY_PREVIEW;
   process.env.EXPO_PUBLIC_APP_ENV = 'development';
   process.env.EXPO_PUBLIC_API_MODE = 'mock';
   process.env.EXPO_PUBLIC_API_BASE_URL = 'https://api.example.invalid/api/v1';
@@ -188,6 +191,7 @@ test('DEV Mock에서 대화하기 연타는 한 번만 시작하고 홈 복귀 �
   expectResumeGreeting();
   expect(screen.getByText(resumeHint)).toBeVisible();
   expect(api.posts()).toEqual([start, continued, continued]);
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
   expect(globalThis.fetch).not.toHaveBeenCalled();
 });
 
@@ -264,6 +268,7 @@ test('시작 409는 충돌한 ID로 복원하고, 복원 실패 후 직접 재�
   expect(screen.queryByText(/별이/)).not.toBeOnTheScreen();
   await tap('다시 불러오기');
   expect(api.posts()).toEqual([start, resume, resume]);
+  expect(player.playGreeting).not.toHaveBeenCalled();
   for (const request of api.calls(resume)) expect(request).not.toHaveProperty('body');
   const messages = await screen.findAllByText(/첫 질문|서버 대체문|둘째 답변/);
   expect(messages).toHaveLength(3);
@@ -670,6 +675,7 @@ test.each<[string, boolean]>([
   await change('active');
   expect(api.calls(home)).toHaveLength(2);
   expect(api.posts()).toEqual(seen ? [start, resume] : [start]);
+  expect(player.playGreeting).toHaveBeenCalledTimes(step === '전환 후 비활성' ? 1 : 0);
   if (!seen) expect(screen.getByRole('button', { name: '이어하기' })).toBeEnabled();
 });
 
@@ -1026,6 +1032,7 @@ test('시작 200 후 모든 발화를 생략해도 오른쪽 인사만 유지하
   expectResumeGreeting();
   expect(screen.queryByText(resumeHint, { includeHiddenElements: true })).toBeNull();
   expect(api.posts()).toEqual([start, resume]);
+  expect(player.playGreeting).not.toHaveBeenCalled();
 });
 
 test('0턴 복원 안내는 전환이 끝난 뒤 한 번 읽히고 홈 복귀 시 대화 말풍선을 즉시 제거한다', async () => {
@@ -1050,4 +1057,92 @@ test('0턴 복원 안내는 전환이 끝난 뒤 한 번 읽히고 홈 복귀 �
   await act(() => motion.finish[1]());
   expect(screen.getByRole('button', { name: '이어하기' })).toBeEnabled();
   expect(api.posts()).toEqual([resume]);
+});
+
+function holdGreeting() {
+  let controls!: Parameters<typeof player.playGreeting>[0];
+  let finish!: (value: 'finished' | 'failed') => void;
+  jest.mocked(player.playGreeting).mockImplementation(listener => {
+    controls = listener;
+    return new Promise(resolve => {
+      finish = resolve;
+      listener.signal.addEventListener('abort', () => resolve('cancelled'));
+    });
+  });
+  return { status: (playing: boolean) => controls.playing(playing), end: (ok: boolean) => finish(ok ? 'finished' : 'failed'),
+    aborted: () => controls.signal.aborted };
+}
+
+test.each(['201 먼저', '진입 완료 먼저'])('공통 인사 · %s여도 두 조건이 갖춰져야 한 번만 재생한다', async order => {
+  const audio = holdGreeting();
+  const motion = holdEntrance();
+  const held = pending();
+  const api = server(({ path }) => path === start ? held.promise : undefined);
+  await enter();
+  await tap('대화하기');
+  const created = () => act(() => held.resolve(started(201)));
+  const opened = () => act(() => motion.finish[0]());
+  if (order === '201 먼저') await created();
+  else await opened();
+  expect(player.playGreeting).not.toHaveBeenCalled();
+  if (order === '201 먼저') await opened();
+  else await created();
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
+  expect(screen.getAllByText(greeting, { includeHiddenElements: true })).toHaveLength(2);
+  expect(screen.getByRole('button', { name: '준비 중', busy: true })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: '눌러서 말하기' })).not.toBeOnTheScreen();
+  await act(() => audio.status(true));
+  expect(screen.getByRole('button', { name: '도담이가 말해요', busy: true })).toBeDisabled();
+  expect(screen.getByTestId('reply-playing', { includeHiddenElements: true })).toBeOnTheScreen();
+  await screen.rerender(<App />);
+  await act(() => audio.status(false));
+  expect(screen.getByRole('button', { name: '준비 중' })).toBeDisabled();
+  await act(() => audio.status(true));
+  await act(() => audio.end(order === '201 먼저'));
+  expect(screen.getByRole('button', { name: '눌러서 말하기' })).toBeEnabled();
+  expect(screen.queryByText(/글로 읽어 줘/)).not.toBeOnTheScreen();
+  expect(screen.getAllByText(greeting, { includeHiddenElements: true })).toHaveLength(2);
+  expect(within(screen.getByTestId('conversation-history')).getAllByLabelText(/^(아이|도담이), /)).toHaveLength(1);
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
+  expect(api.conversationCalls().map(r => r.path)).toEqual([start]);
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
+
+test.each(['홈', '비활성', '백그라운드', '기한'])('공통 인사 도중 %s 이탈은 즉시 중단하고 지연된 재생·복귀로 반복하지 않는다', async reason => {
+  if (reason === '기한') jest.setSystemTime(Date.parse('2026-12-21T23:59:55+09:00'));
+  const change = observeAppState();
+  const audio = holdGreeting();
+  const api = server();
+  await enter();
+  await tap('대화하기');
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
+  if (reason !== '비활성') await act(() => audio.status(true));
+  if (reason === '홈') await tap('홈으로');
+  else if (reason === '기한') await act(async () => { await jest.advanceTimersByTimeAsync(6000); });
+  else await change(reason === '비활성' ? 'inactive' : 'background');
+  expect(audio.aborted()).toBe(true);
+  await act(() => audio.status(true));
+  if (reason === '홈') await tap('이어하기');
+  else if (reason !== '기한') await change('active');
+  if (reason !== '기한') expect(await screen.findByRole('button', { name: '눌러서 말하기' })).toBeEnabled();
+  else expect(screen.queryByText(greeting, { includeHiddenElements: true })).toBeNull();
+  expect(screen.queryByRole('button', { name: '도담이가 말해요' })).toBeNull();
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
+  expect(api.calls(start)).toHaveLength(1);
+  expect(api.conversationCalls().filter(r => r.path.includes('/turns'))).toHaveLength(0);
+});
+
+test('응답 유실 뒤 활성 대화를 복원하면 첫 행만 유지하고 공통 인사를 다시 틀지 않는다', async () => {
+  let created = false;
+  const api = server(({ path }) => {
+    if (path === start) { created = true; throw new TypeError('offline'); }
+    if (created && path === home) return json(200, { data: createHomeFixture({ activeConversationId: conversationId }) });
+    if (path === resume) return restored();
+  });
+  await enter();
+  await tap('대화하기');
+  await tap('다시 확인');
+  expectResumeGreeting();
+  expect(player.playGreeting).not.toHaveBeenCalled();
+  expect(api.posts()).toEqual([start, resume]);
 });
