@@ -4,6 +4,7 @@ import { serviceSecond } from '../home/homeData';
 export type Message = { id: string; role: 'child' | 'dodam'; text: string };
 export type Turn = {
   turnId: string;
+  clientRequestId?: string;
   sequence: number;
   status: 'PROCESSING' | 'SUCCEEDED' | 'FAILED';
   messages: Message[];
@@ -69,6 +70,11 @@ export function parseConversation(value: unknown, day: ConversationDay, resumeId
     const turn = parseTurn(item);
     if (!turn || seen.has(turn.turnId.toLowerCase()) || order.has(turn.sequence)) return;
     if ((turn.status === 'PROCESSING') !== (turn.turnId.toLowerCase() === processingTurnId?.toLowerCase())) return;
+    if (record(item) && 'clientRequestId' in item) {
+      if (!isUuid(item.clientRequestId)) return;
+      turn.clientRequestId = item.clientRequestId;
+    }
+    if (turn.status === 'PROCESSING') turn.messages = turn.messages.filter(message => message.role === 'child');
     seen.add(turn.turnId.toLowerCase());
     order.add(turn.sequence);
     turns.push(turn);

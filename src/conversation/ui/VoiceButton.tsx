@@ -5,7 +5,7 @@ import { AccessibilityInfo, Platform, Pressable, StyleSheet, View } from 'react-
 import { AppText } from '../../components/AppText';
 import { LoadingDots } from '../../components/AuthMotion';
 import { colors, fonts } from '../../theme/tokens';
-import type { VoiceControls } from '../voiceTypes';
+import type { TurnRecoveryView, VoiceControls } from '../voiceTypes';
 
 const microphone = require('./assets/microphone.svg');
 
@@ -14,19 +14,24 @@ const labels = {
   ready: '보내기', sending: '보내는 중', pending: '확인 안 됨', blocked: '눌러서 말하기',
 };
 
-type Props = { voice?: VoiceControls; loadingReply?: boolean; seconds: number; size: number; scale: number; processing: boolean; reduceMotion: boolean };
+type Props = {
+  voice?: VoiceControls; waitPhase?: TurnRecoveryView['phase']; obscured: boolean;
+  loadingReply?: boolean; seconds: number; size: number; scale: number; reduceMotion: boolean;
+};
 
-export function VoiceButton({ voice, loadingReply, seconds, size, scale, processing, reduceMotion }: Props) {
+export function VoiceButton({ voice, waitPhase, obscured, loadingReply, seconds, size, scale, reduceMotion }: Props) {
   const ref = useRef<View>(null);
   const phase = loadingReply ? 'preparing' : voice?.phase;
   const recording = phase === 'recording';
   const ready = phase === 'ready';
   const accepted = voice?.phase === 'pending' && voice.pendingKind === 'processing';
-  const waiting = phase === 'sending' || accepted;
+  const waiting = phase === 'sending' || accepted || !!waitPhase;
   const limited = seconds > 0 && (phase === 'idle' || ready);
-  const enabled = !voice?.dialog && !limited && (phase === 'idle' || recording || ready);
-  const busy = processing || waiting || phase === 'preparing' || phase === 'stopping';
-  const label = processing || accepted ? '생각하는 중' : limited ? seconds + '초 후 가능' : phase ? labels[phase] : '준비 중';
+  const enabled = !waiting && !obscured && !limited && (phase === 'idle' || recording || ready);
+  const busy = waiting || phase === 'preparing' || phase === 'stopping';
+  const label = waitPhase === 'checking' ? '확인하는 중'
+    : waitPhase || accepted ? '생각하는 중' : limited ? seconds + '초 후 가능'
+    : phase === 'idle' && voice?.rerecord ? '다시 말하기' : phase ? labels[phase] : '준비 중';
 
   // 자동 정지 때 기존 터치 대상을 교체한다. 뒤늦게 도착하는 이전 버튼의 콜백도 폐기한다.
   const current = useRef(phase);
@@ -35,9 +40,9 @@ export function VoiceButton({ voice, loadingReply, seconds, size, scale, process
     return () => { current.current = undefined; };
   }, [enabled, phase]);
 
-  // Android는 버튼의 live region만 사용한다. iOS에서는 준비 단계와 초 단위 갱신을 읽지 않는다.
+  // Android는 복원 안내와 버튼 중 한 곳만 읽는다. 준비 단계와 초 단위 갱신은 읽지 않는다.
   const restoreFocus = useRef(false);
-  const spoken = !voice?.dialog && (recording || waiting || ready || phase === 'pending') && !limited ? label : undefined;
+  const spoken = !obscured && (recording || waiting || ready || phase === 'pending') && !limited ? label : undefined;
   const announced = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (Platform.OS === 'ios' && spoken && announced.current !== spoken && !restoreFocus.current) {
@@ -59,7 +64,7 @@ export function VoiceButton({ voice, loadingReply, seconds, size, scale, process
   return (
     <Pressable key={ready ? 'send' : 'mic'} ref={ref} disabled={!enabled}
       accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled: !enabled, busy }}
-      accessibilityLiveRegion={spoken ? 'polite' : 'none'}
+      accessibilityLiveRegion={spoken && waitPhase !== 'resuming' ? 'polite' : 'none'}
       onPress={() => { if (enabled && current.current === phase) voice?.onPress(); }}
       style={({ pressed }) => [
         styles.button, { width: size, minHeight: size, gap: (recording ? 16 : waiting ? 15 : 9) * scale },

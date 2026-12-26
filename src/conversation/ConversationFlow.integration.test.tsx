@@ -37,7 +37,7 @@ const start = `/children/${MOCK_CHILD_ID}/conversations`;
 const conversationId = '33333333-3333-4333-8333-333333333333';
 const resume = `${start}/${conversationId}/resume`;
 const requestId = '55555555-5555-4555-8555-555555555555';
-const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL', 'EXPO_PUBLIC_REPLY_PREVIEW'] as const;
+const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL', 'EXPO_PUBLIC_REPLY_PREVIEW', 'EXPO_PUBLIC_TURN_PREVIEW'] as const;
 const saved = keys.map(key => process.env[key]);
 
 beforeEach(() => {
@@ -47,6 +47,7 @@ beforeEach(() => {
   jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request'));
   jest.spyOn(player, 'playGreeting').mockResolvedValue('finished');
   delete process.env.EXPO_PUBLIC_REPLY_PREVIEW;
+  delete process.env.EXPO_PUBLIC_TURN_PREVIEW;
   process.env.EXPO_PUBLIC_APP_ENV = 'development';
   process.env.EXPO_PUBLIC_API_MODE = 'mock';
   process.env.EXPO_PUBLIC_API_BASE_URL = 'https://api.example.invalid/api/v1';
@@ -119,6 +120,8 @@ async function tap(name: string | RegExp) {
 test.each(['development', 'test', 'production'])('%s real에서는 대화 화면 대신 기존 목적지만 열고 대화 API를 호출하지 않는다', async env => {
   process.env.EXPO_PUBLIC_APP_ENV = env;
   process.env.EXPO_PUBLIC_API_MODE = 'real';
+  process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
+  process.env.EXPO_PUBLIC_TURN_PREVIEW = 'walkthrough';
   const handlers = jest.spyOn(mockApi, 'registerExampleHandlers');
   const fetch = jest.mocked(globalThis.fetch).mockImplementation(async input => {
     const path = new URL(String(input)).pathname;
@@ -140,6 +143,8 @@ test.each(['development', 'test', 'production'])('%s real에서는 대화 화면
 
 test('test mock에서도 이어하기는 기존 임시 목적지를 유지한다', async () => {
   process.env.EXPO_PUBLIC_APP_ENV = 'test';
+  process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
+  process.env.EXPO_PUBLIC_TURN_PREVIEW = 'delayed';
   const api = server(({ path }) => path === home
     ? json(200, { data: createHomeFixture({ activeConversationId: conversationId }) }) : undefined);
   await enter();
@@ -382,8 +387,13 @@ test.each(['조회 오류', '조회 제한', '복원 오류'])('%s 뒤 홈 재�
 test('이미 발화한 대화에 복귀하면 최신 기록만 사용하고 처리 중에는 입력을 잠근다', async () => {
   const change = observeAppState();
   let returning = false;
+  const lookup = start + '/' + conversationId + '/turns/' + requestId;
   const api = server(({ path }) => {
     if (path === home) return json(200, { data: createHomeFixture({ activeConversationId: conversationId }) });
+    if (path === lookup) return json(200, { data: { turn: {
+      turnId: requestId, sequence: 1, status: 'SUCCEEDED', childTextVisibility: 'OMITTED', childText: null,
+      replyTextVisibility: 'VISIBLE', replyText: '복원 뒤 완성된 답변',
+    }, audio: null } });
     if (path === resume) return returning ? json(200, { data: {
       conversationId, status: 'ACTIVE', serviceDate: now.slice(0, 10), processingTurnId: requestId,
       turns: [{ turnId: requestId, sequence: 1, status: 'PROCESSING' }],
@@ -403,6 +413,14 @@ test('이미 발화한 대화에 복귀하면 최신 기록만 사용하고 처�
   expectResumeGreeting();
   expect(screen.queryByText(/첫 질문|둘째 답변/, { includeHiddenElements: true })).toBeNull();
   expect(api.conversationCalls()).toEqual([{ method: 'POST', path: resume }, { method: 'POST', path: resume }]);
+  // 로컬 녹음이나 요청 키가 없어도 복원한 processingTurnId로만 상태를 확인한다.
+  await act(async () => { await jest.advanceTimersByTimeAsync(1000); });
+  expect(screen.getAllByLabelText('도담이, 복원 뒤 완성된 답변')).toHaveLength(1);
+  expect(screen.getByRole('button', { name: '눌러서 말하기' })).toBeEnabled();
+  await act(async () => { await jest.advanceTimersByTimeAsync(31000); });
+  expect(api.conversationCalls()).toEqual([
+    { method: 'POST', path: resume }, { method: 'POST', path: resume }, { method: 'GET', path: lookup },
+  ]);
 });
 
 test('새 홈에서 이용 시간이 늘어나도 원래 기한을 넘긴 복원 응답은 표시하지 않는다', async () => {
@@ -489,9 +507,11 @@ test('계정 확인 대기 중에는 홈과 대화 내용을 노출하지 않고
   expect(api.posts()).toEqual([]);
 });
 
-test('진행 중 발화를 복원하면 입력이 잠기고 후속 조회·재생·종료를 호출하지 않는다', async () => {
+test('진행 중 발화를 복원하면 해당 ID만 조회하고 홈 이탈 후에는 조회·재생·종료를 호출하지 않는다', async () => {
   const turnId = '88888888-8888-4888-8888-888888888888';
+  const lookup = start + '/' + conversationId + '/turns/' + turnId;
   const api = server(({ path }) => {
+    if (path === lookup) return json(200, { data: { turn: { turnId, sequence: 1, status: 'PROCESSING' } } });
     if (path === home) return json(200, { data: createHomeFixture({ activeConversationId: conversationId }) });
     if (path === resume) return json(200, { data: {
       conversationId, status: 'ACTIVE', serviceDate: now.slice(0, 10), processingTurnId: turnId,
@@ -505,10 +525,16 @@ test('진행 중 발화를 복원하면 입력이 잠기고 후속 조회·재�
   expect(screen.queryByText(resumeHint)).toBeNull();
   expect(screen.getByRole('button', { name: '이야기 마치기' })).toBeDisabled();
   expectResumeGreeting();
-  await act(() => { jest.advanceTimersByTime(10000); });
+  await act(async () => { await jest.advanceTimersByTimeAsync(10000); });
+  expect(api.calls(lookup)).toHaveLength(5);
+  expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
   await tap('홈으로');
   expect(await screen.findByRole('button', { name: '이어하기' })).toBeEnabled();
-  expect(api.conversationCalls()).toEqual([{ method: 'POST', path: resume }]);
+  await act(async () => { await jest.advanceTimersByTimeAsync(31000); });
+  expect(api.conversationCalls()).toEqual([
+    { method: 'POST', path: resume }, ...Array(5).fill({ method: 'GET', path: lookup }),
+  ]);
+  expect(player.playGreeting).not.toHaveBeenCalled();
   expect(api.calls(home)).toHaveLength(2);
 });
 
@@ -639,6 +665,79 @@ function holdEntrance() {
   });
   return { finish, stop, directions };
 }
+
+test('진입 전환 중 바로 완료된 발화는 패널이 열린 뒤부터 아이 문장을 700ms 먼저 보여 주고 완료 기록은 즉시 복원한다', async () => {
+  const motion = holdEntrance();
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  const previous = {
+    turnId: '77777777-7777-4777-8777-777777777777', sequence: 1, status: 'SUCCEEDED',
+    childText: '먼저 한 이야기', childTextVisibility: 'VISIBLE', replyText: '이전 답변', replyTextVisibility: 'VISIBLE',
+  };
+  const turnId = '88888888-8888-4888-8888-888888888888';
+  const lookup = start + '/' + conversationId + '/turns/' + turnId;
+  const childText = '구름이 보여.';
+  const replyText = '하얀 구름이구나!';
+  const child = { turnId, sequence: 2, status: 'PROCESSING', childTextVisibility: 'VISIBLE', childText };
+  const final = { ...child, status: 'SUCCEEDED', replyTextVisibility: 'VISIBLE', replyText };
+  const hidden = { includeHiddenElements: true };
+  let visits = 0;
+  const api = server(({ path }) => {
+    if (path === home) return json(200, { data: createHomeFixture({ activeConversationId: conversationId }) });
+    if (path === resume) {
+      visits++;
+      const turn = visits === 1 ? { turnId, sequence: 2, status: 'PROCESSING' } : visits === 2 ? child : final;
+      return json(200, { data: {
+        conversationId, status: 'ACTIVE', serviceDate: now.slice(0, 10), processingTurnId: visits < 3 ? turnId : null,
+        turns: [previous, turn],
+      } });
+    }
+    if (path === lookup) return json(200, { data: { turn: final, audio: {
+      url: '/api/v1' + lookup + '/audio', contentType: 'audio/mp4', expiresAt: new Date(Date.now() + 60000).toISOString(),
+    } } });
+    if (path === lookup + '/audio') return new Response(new Uint8Array([1, 2]).buffer, { headers: { 'Content-Type': 'audio/mp4' } });
+  });
+  const advance = async (ms: number) => act(async () => { await jest.advanceTimersByTimeAsync(ms); });
+  await enter();
+  await tap('이어하기');
+  await act(() => motion.finish[0]());
+  expect(screen.getByLabelText('도담이, ' + previous.replyText)).toBeVisible();
+  // 홈에서 첫 자동 조회 시각이 지난다. 다시 들어가면 같은 발화의 상태를 즉시 확인한다.
+  await tap('홈으로');
+  await act(() => motion.finish[1]());
+  await advance(1500);
+  expect(api.calls(lookup)).toHaveLength(0);
+  await tap('이어하기');
+  await advance(350);
+  expect(screen.queryByText(childText, hidden)).not.toBeOnTheScreen();
+  expect(screen.queryByText(replyText, hidden)).not.toBeOnTheScreen();
+  expect(api.calls(lookup + '/audio')).toHaveLength(0);
+  await act(() => motion.finish[2]());
+  expect(api.calls(lookup)).toHaveLength(1);
+  expect(screen.getByLabelText('아이, ' + childText)).toBeVisible();
+  expect(screen.getByLabelText('도담이, ' + previous.replyText)).toBeVisible();
+  expect(screen.queryByText(replyText, hidden)).not.toBeOnTheScreen();
+  await advance(699);
+  expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
+  expect(screen.queryByText(replyText, hidden)).not.toBeOnTheScreen();
+  expect(api.calls(lookup + '/audio')).toHaveLength(0);
+  expect(play).not.toHaveBeenCalled();
+  await advance(1);
+  expect(screen.getAllByText(replyText, hidden)).toHaveLength(2);
+  expect(api.calls(lookup + '/audio')).toHaveLength(1);
+  expect(play).toHaveBeenCalledTimes(1);
+  await tap('홈으로');
+  await act(() => motion.finish[3]());
+  await tap('이어하기');
+  await act(() => motion.finish[4]());
+  expect(screen.getByLabelText('아이, ' + childText)).toBeVisible();
+  expect(screen.getByLabelText('도담이, ' + replyText)).toBeVisible();
+  expect(screen.getByRole('button', { name: '눌러서 말하기' })).toBeEnabled();
+  await advance(3000);
+  expect(api.conversationCalls().map(request => request.path)).toEqual([resume, resume, lookup, lookup + '/audio', resume]);
+  expect(play).toHaveBeenCalledTimes(1);
+  expect(player.playGreeting).not.toHaveBeenCalled();
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
 
 test.each<[string, boolean]>([
   ['첫 마운트 전 비활성', false], ['시작 응답 전 비활성', false], ['전환 중 비활성', false],

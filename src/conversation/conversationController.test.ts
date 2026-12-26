@@ -4,6 +4,8 @@ import { createApiClient, type ApiFetch } from '../api/client';
 import { createHomeFixture } from '../home/homeFixture';
 import { createEntryController } from '../navigation/entryController';
 import { createConversationController, type ConversationScope } from './conversationController';
+import { audioPath } from './reply/replyData';
+import * as player from './reply/replyPlayer';
 
 const startedAt = '2026-12-21T12:00:00+09:00';
 const home = createHomeFixture({ serverTime: startedAt });
@@ -39,7 +41,7 @@ function setup(handler: ApiFetch, activeConversationId: string | null = null, sc
 }
 
 beforeEach(() => { jest.useFakeTimers({ now: Date.parse(startedAt) }); });
-afterEach(() => { jest.useRealTimers(); });
+afterEach(() => { jest.restoreAllMocks(); jest.useRealTimers(); });
 
 it('확정 거절 뒤에도 같은 시작 키로만 재시도하며 성공 인사는 발화로 만들지 않는다', async () => {
   let failed = false;
@@ -938,4 +940,252 @@ it.each(['key', 'session', 'deadline'])('다시 시도 팝업이 열린 뒤 %s �
   if (reason === 'deadline') jest.advanceTimersByTime(60000);
   await flow.retry();
   expect(calls).toHaveBeenCalledTimes(2);
+});
+
+function finalAudio() {
+  return { url: audioPath({ childId: home.child.childId, conversationId }, turnId),
+    contentType: 'audio/wav', expiresAt: new Date(Date.now() + 10000).toISOString() };
+}
+
+function audioResponse() {
+  return new Response(new Uint8Array([1, 2]).buffer, { headers: { 'Content-Type': 'audio/wav' } });
+}
+
+it.each([0, 250, 700, 2000])('수동 확인 팝업을 닫고 아이 문장을 실제로 %ims 표시한 만큼만 답변 대기에서 뺀다', async elapsed => {
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  const child = { ...turn, childTextVisibility: 'VISIBLE', childText: '이전 문장' };
+  const { flow, calls } = setup(async url => url.endsWith('/resume') ? json({ data: resumed })
+    : url.endsWith('/audio') ? audioResponse() : json({ data: { turn: child } }), conversationId);
+  await flow.begin();
+  flow.panelReady();
+  function check() {
+    const state = flow.getSnapshot();
+    if (state.phase !== 'active' || !state.recovery?.dialog) throw Error('missing manual recovery');
+    expect(state.transcribing).toBeFalsy();
+    state.recovery.onCheck();
+  }
+  check();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(flow.getSnapshot()).toMatchObject({ recovery: { dialog: 'unknown' },
+    turns: [{ messages: [{ role: 'child', text: '이전 문장' }] }] });
+  await jest.advanceTimersByTimeAsync(1500);
+  const held = pendingResponse();
+  calls.mockImplementationOnce(() => held.promise);
+  check();
+  await jest.advanceTimersByTimeAsync(elapsed);
+  held.resolve(json({ data: { audio: finalAudio(), turn: { ...child, status: 'SUCCEEDED',
+    childTextVisibility: 'REDACTED', childText: '대체문', replyTextVisibility: 'VISIBLE', replyText: '답변' } } }));
+  await jest.advanceTimersByTimeAsync(0);
+  expect(JSON.stringify(flow.getSnapshot())).not.toContain('이전 문장');
+  if (elapsed < 700) {
+    await jest.advanceTimersByTimeAsync(699 - elapsed);
+    expect(play).not.toHaveBeenCalled();
+    expect(calls).toHaveBeenCalledTimes(3);
+    expect(flow.getSnapshot()).toMatchObject({ awaitingReply: true, canInput: false,
+      turns: [{ messages: [{ role: 'child', text: '대체문' }] }] });
+    await jest.advanceTimersByTimeAsync(1);
+  }
+  expect(flow.getSnapshot()).toMatchObject({ canInput: true, processingTurnId: null,
+    turns: [{ messages: [{ role: 'child', text: '대체문' }, { role: 'dodam', text: '답변' }] }] });
+  expect(calls).toHaveBeenCalledTimes(4);
+  expect(play).toHaveBeenCalledTimes(1);
+  flow.stop();
+});
+
+it.each(['전환 중', '전환 뒤', '비활성', '이탈'])('이어하기의 첫 아이 문장은 패널을 실제로 본 동안만 인정하고 진입 전에 음성을 요청하지 않는다 · %s', async mode => {
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  const child = { ...turn, childTextVisibility: 'VISIBLE', childText: '첫 문장' };
+  const final = { ...child, status: 'SUCCEEDED', replyTextVisibility: 'VISIBLE', replyText: '답변' };
+  const target = { childId: home.child.childId, conversationId, turnId, sequence: turn.sequence };
+  const nextAt = mode === '비활성' || mode === '전환 뒤' ? 250 : 0;
+  const { options, calls } = setup(async url => {
+    if (url.endsWith('/resume')) return json({ data: { ...resumed, turns: [child] } });
+    if (url.endsWith('/audio')) return audioResponse();
+    return json({ data: { turn: final, audio: finalAudio() } });
+  }, conversationId, { serviceDate, voice: { conversationId, recovery: { target, nextAt } } });
+  const flow = createConversationController({ ...options, devMock: true });
+  await flow.begin();
+  await jest.advanceTimersByTimeAsync(0);
+  if (nextAt === 0) {
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(calls).toHaveBeenCalledTimes(2);
+    if (mode === '이탈') flow.exit();
+    flow.panelReady();
+  } else {
+    flow.panelReady();
+    if (mode === '비활성') {
+      await jest.advanceTimersByTimeAsync(100);
+      flow.setInactive(true);
+      await jest.advanceTimersByTimeAsync(1000);
+      flow.setInactive(false);
+    }
+  }
+  await jest.advanceTimersByTimeAsync(mode === '비활성' ? 599 : 699);
+  expect(calls).toHaveBeenCalledTimes(2);
+  expect(play).not.toHaveBeenCalled();
+  if (mode === '이탈') {
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(flow.getSnapshot().phase).toBe('stopped');
+    expect(calls).toHaveBeenCalledTimes(2);
+    return;
+  }
+  expect(flow.getSnapshot()).toMatchObject({ awaitingReply: true, canInput: false,
+    turns: [{ messages: [{ role: 'child', text: '첫 문장' }] }] });
+  await jest.advanceTimersByTimeAsync(1);
+  expect(flow.getSnapshot()).toMatchObject({ canInput: true, turns: [{ messages: [{ role: 'child' }, { role: 'dodam' }] }] });
+  expect(calls).toHaveBeenCalledTimes(3);
+  expect(play).toHaveBeenCalledTimes(1);
+  flow.stop();
+});
+
+it('복원 발화는 진행 중 아이 대체문만 표시하고 같은 ID·순서에서 최종 결과로 교체한다', async () => {
+  const { options, calls } = setup(async url => {
+    if (url.endsWith('/resume')) return json({ data: resumed });
+    return json({ data: { turn: { ...turn, childTextVisibility: 'REDACTED', childText: '대체문',
+      replyTextVisibility: 'VISIBLE', replyText: '미완성' } } });
+  }, conversationId);
+  const flow = createConversationController({ ...options, devMock: true });
+  await flow.begin();
+  await jest.advanceTimersByTimeAsync(1000);
+  expect(flow.getSnapshot()).toMatchObject({ recovery: { phase: 'resuming' }, canInput: false,
+    turns: [{ messages: [{ role: 'child', text: '대체문' }] }] });
+  calls.mockResolvedValueOnce(json({ data: { turn: { ...turn, status: 'FAILED', errorCode: 'AI_UPSTREAM_FAILED',
+    childTextVisibility: 'OMITTED', childText: null, replyTextVisibility: 'VISIBLE', replyText: '허용된 답변' }, audio: null } }));
+  await jest.advanceTimersByTimeAsync(2000);
+  expect(flow.getSnapshot()).toMatchObject({ processingTurnId: null, canInput: true, voice: { phase: 'idle' },
+    turns: [{ messages: [{ role: 'dodam', text: '허용된 답변' }] }],
+    reply: { phase: 'done', notice: '목소리 대신 글로 읽어 줘.' } });
+  await jest.advanceTimersByTimeAsync(31000);
+  expect(calls.mock.calls.map(([, init]) => init.method)).toEqual(['POST', 'GET', 'GET']);
+  flow.stop();
+});
+
+it.each(['지연', '잘못된 본문'])('상태 조회 409 %s에서 대화를 즉시 가리고 복귀할 때도 보호 후 세션을 확인한다', async mode => {
+  const blocked = json({}, 409);
+  if (mode === '지연') jest.spyOn(blocked, 'text').mockImplementation(() => new Promise<string>(() => {}));
+  const refreshEntry = jest.fn(async () => {});
+  const { options, calls } = setup(async url => url.endsWith('/resume') ? json({ data: resumed }) : blocked, conversationId);
+  const flow = createConversationController({ ...options, devMock: true, refreshEntry });
+  await flow.begin();
+  flow.panelReady();
+  expect(options.scope.presented).toBeDefined();
+  await jest.advanceTimersByTimeAsync(1000);
+  expect(flow.getSnapshot().phase).toBe(mode === '지연' ? 'checking' : 'stopped');
+  expect(options.scope.presented).toBeUndefined();
+  flow.setInactive(true);
+  flow.setInactive(false);
+  await jest.advanceTimersByTimeAsync(30000);
+  expect(refreshEntry).toHaveBeenCalledTimes(1);
+  expect(flow.getSnapshot().phase).toBe('stopped');
+  expect(calls).toHaveBeenCalledTimes(2);
+});
+
+it('409 헤더 뒤 보호 화면에서 본문을 기다리던 시간은 아이 문장의 표시 시간에 넣지 않는다', async () => {
+  const child = { ...turn, childTextVisibility: 'VISIBLE', childText: '아이 문장' };
+  const blocked = error(409, 'TURN_IN_PROGRESS');
+  const body = await blocked.clone().text();
+  let release!: () => void;
+  jest.spyOn(blocked, 'text').mockImplementation(() => new Promise<string>(resolve => { release = () => resolve(body); }));
+  const { flow, calls } = setup(async url => url.endsWith('/resume')
+    ? json({ data: { ...resumed, turns: [child] } }) : blocked, conversationId);
+  await flow.begin();
+  flow.panelReady();
+  function check() {
+    const state = flow.getSnapshot();
+    if (state.phase !== 'active' || !state.recovery?.dialog) throw Error('missing manual recovery');
+    state.recovery.onCheck();
+  }
+  check();
+  await jest.advanceTimersByTimeAsync(1500);
+  expect(flow.getSnapshot()).toEqual({ phase: 'checking' });
+  release();
+  await jest.advanceTimersByTimeAsync(0);
+  calls.mockResolvedValueOnce(json({ data: { audio: null, turn: { ...child, status: 'SUCCEEDED',
+    replyTextVisibility: 'VISIBLE', replyText: '답변' } } }));
+  check();
+  await jest.advanceTimersByTimeAsync(699);
+  expect(flow.getSnapshot()).toMatchObject({ awaitingReply: true, turns: [{ messages: [{ role: 'child' }] }] });
+  await jest.advanceTimersByTimeAsync(1);
+  expect(flow.getSnapshot()).toMatchObject({ canInput: true, turns: [{ messages: [{ role: 'child' }, { role: 'dodam' }] }] });
+  flow.stop();
+});
+
+it.each(['IDEMPOTENCY_CONFLICT', 'TURN_IN_PROGRESS'])('409 %s는 종료로 단정하지 않고 같은 발화의 수동 확인만 허용한다', async code => {
+  const { options, calls } = setup(async url => url.endsWith('/resume') ? json({ data: resumed }) : error(409, code), conversationId);
+  const flow = createConversationController({ ...options, devMock: true });
+  await flow.begin();
+  await jest.advanceTimersByTimeAsync(31000);
+  const state = flow.getSnapshot();
+  expect(state).toMatchObject({ canInput: false, recovery: { dialog: 'unknown' } });
+  expect(calls).toHaveBeenCalledTimes(2);
+  if (state.phase !== 'active') throw Error('not active');
+  calls.mockResolvedValueOnce(json({ data: { turn: { ...turn, status: 'SUCCEEDED' }, audio: null } }));
+  state.recovery?.onCheck();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(flow.getSnapshot()).toMatchObject({ canInput: true, voice: { phase: 'idle' } });
+  expect(calls).toHaveBeenCalledTimes(3);
+  expect(options.onHome).not.toHaveBeenCalled();
+  flow.stop();
+});
+
+it('처리 중 아이 문구의 허용 범위가 바뀌면 이전 원문과 도담이 미완성 문구를 모두 제거한다', async () => {
+  const { options, calls } = setup(async () => json({ data: { ...resumed, turns: [{ ...turn,
+    childTextVisibility: 'VISIBLE', childText: '첫 문장', replyTextVisibility: 'VISIBLE', replyText: '미완성' }] } }), conversationId);
+  const flow = createConversationController({ ...options, devMock: true });
+  await flow.begin();
+  expect(flow.getSnapshot()).toMatchObject({ turns: [{ messages: [{ text: '첫 문장' }] }] });
+  calls.mockResolvedValueOnce(json({ data: { turn: { ...turn, childTextVisibility: 'REDACTED', childText: '대체' } } }));
+  await jest.advanceTimersByTimeAsync(1000);
+  expect(flow.getSnapshot()).toMatchObject({ turns: [{ messages: [{ text: '대체' }] }] });
+  calls.mockResolvedValueOnce(json({ data: { turn: { turnId, status: 'PROCESSING', childTextVisibility: 'OMITTED', childText: null } } }));
+  await jest.advanceTimersByTimeAsync(2000);
+  expect(flow.getSnapshot()).toMatchObject({ turns: [{ messages: [] }], canInput: false });
+  calls.mockResolvedValueOnce(json({ data: { turn: { ...turn, status: 'SUCCEEDED', childTextVisibility: 'OMITTED',
+    replyTextVisibility: 'REDACTED', replyText: '최종 대체' }, audio: null } }));
+  await jest.advanceTimersByTimeAsync(2000);
+  expect(flow.getSnapshot()).toMatchObject({ turns: [{ messages: [{ role: 'dodam', text: '최종 대체' }] }], canInput: true });
+  flow.stop();
+});
+
+it.each(['일치', '기한', '다른 키', '다른 순번'])('두 번째 복원에서만 키가 생기면 같은 처리 중 발화에만 보완하고 기존 제한을 유지한다 · %s', async mode => {
+  let visits = 0;
+  let reads = 0;
+  const { options } = setup(async url => {
+    if (url.endsWith('/resume')) {
+      const first = ++visits === 1;
+      const value = { ...turn, sequence: !first && mode === '다른 순번' ? 3 : turn.sequence,
+        clientRequestId: first ? (mode === '다른 키' ? conversationId : undefined) : requestId };
+      return json({ data: { ...resumed, turns: [value] } });
+    }
+    if (++reads === 1 && mode !== '기한') return error(429, 'RATE_LIMITED', {}, { 'Retry-After': '5' });
+    if (mode === '기한') return json({ data: { turn } });
+    return json({ data: { turn: { ...turn, status: 'SUCCEEDED' }, audio: null } });
+  }, conversationId);
+  const first = createConversationController({ ...options, devMock: true });
+  await first.begin();
+  await jest.advanceTimersByTimeAsync(1000);
+  first.stop();
+  const next = createConversationController({ ...options, devMock: true });
+  await next.begin();
+  const ticket = options.scope.voice?.recovery;
+  expect(ticket?.until).toBe(30000);
+  expect(ticket?.target.clientRequestId).toBe(mode === '다른 키' ? conversationId : mode === '다른 순번' ? undefined : requestId);
+  const state = next.getSnapshot();
+  if (state.phase !== 'active') throw Error('not active');
+  if (mode === '기한') {
+    await jest.advanceTimersByTimeAsync(29000);
+    expect(next.getSnapshot()).toMatchObject({ recovery: { dialog: 'unknown' }, canInput: false });
+  } else {
+    expect(state.recovery).toMatchObject({ dialog: 'limited', retryAt: 6000 });
+    state.recovery?.onCheck();
+    await jest.advanceTimersByTimeAsync(8000);
+    expect(reads).toBe(1);
+    state.recovery?.onCheck();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(reads).toBe(2);
+    expect(next.getSnapshot()).toMatchObject(mode === '일치'
+      ? { canInput: true, processingTurnId: null, voice: { phase: 'idle' } }
+      : { canInput: false, recovery: { dialog: 'unknown' } });
+  }
+  next.stop();
 });

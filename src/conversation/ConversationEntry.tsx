@@ -1,6 +1,7 @@
 import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { AppState, type Animated } from 'react-native';
 
+import { readEnvironment } from '../config/env';
 import type { HomeData } from '../home/homeData';
 import { useEntrySession } from '../navigation/entrySession';
 import { createConversationController, type ConversationVisit } from './conversationController';
@@ -22,10 +23,12 @@ type Props = ConversationVisit & {
 
 export function ConversationEntry({ layout, opening, visit, scope, returnIntent, home, deadline, reduceMotion, onHome, onRequestHome }: Props) {
   const session = useEntrySession();
+  const { appEnv, apiMode } = readEnvironment();
   const mode = previewMode();
   const preview = !!mode && mode !== 'voice';
   const [controller] = useState(() => createConversationController({
     client: session.client, scope, returnIntent, home, deadline, onHome, preview, greetingAudio: greetingEnabled(),
+    devMock: appEnv === 'development' && apiMode === 'mock', refreshEntry: session.refreshEntry,
     current: () => session.isHomeVisitCurrent(visit),
     receiveProtectedAuthResult: session.receiveProtectedAuthResult,
     rememberHomeRetry: retryAt => session.rememberHomeRetry(visit, retryAt),
@@ -73,8 +76,9 @@ export function ConversationEntry({ layout, opening, visit, scope, returnIntent,
   const latestReply = latest?.messages.find(message => message.role === 'dodam')?.text ?? null;
   const error = 'limited' in state ? state : undefined;
   return <ConversationScreen layout={layout} opening={opening} phase={state.phase} checkingStart={state.phase === 'checking' && state.checkingStart}
+    transcribing={active?.transcribing} awaitingReply={active?.awaitingReply}
     reply={active?.reply} onDismissReply={controller.dismissReply}
-    voice={active?.voice} serviceDate={home.availability.serviceDate} reduceMotion={reduceMotion}
+    recovery={active?.recovery} voice={active?.voice} serviceDate={home.availability.serviceDate} reduceMotion={reduceMotion}
     messages={active?.turns.flatMap(turn => turn.messages) ?? []} processing={!!active?.processingTurnId}
     emptyResume={active?.turns.length === 0 && !active.greeting && active.processingTurnId === null}
     resumeGreeting={active && !active.greeting ? firstGreeting(home.child.nickname) : undefined}

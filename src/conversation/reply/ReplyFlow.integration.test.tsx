@@ -65,6 +65,15 @@ async function sample(mode: string) {
   expect(screen.queryByRole('button', { name: '눌러서 말하기' })).not.toBeOnTheScreen();
   expect(screen.getAllByText(greeting, { includeHiddenElements: true })).toHaveLength(2);
   await act(() => { jest.advanceTimersByTime(1500); });
+  if (['audio', 'silent', 'unavailable', 'expired', 'failed'].includes(mode)) {
+    expect(screen.getByLabelText('아이, 토끼가 사는 집이야. 창문도 있어!')).toBeVisible();
+    expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
+    await act(async () => { await jest.advanceTimersByTimeAsync(699); });
+    expect(screen.queryByText(reply, { includeHiddenElements: true })).not.toBeOnTheScreen();
+    expect(player.playReply).not.toHaveBeenCalled();
+    await act(async () => { await jest.advanceTimersByTimeAsync(1); });
+    expect(screen.getAllByText(reply, { includeHiddenElements: true })).toHaveLength(2);
+  }
   expect(greet).not.toHaveBeenCalled();
   expect(globalThis.fetch).not.toHaveBeenCalled();
 }

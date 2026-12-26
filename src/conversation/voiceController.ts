@@ -4,7 +4,8 @@ import { Linking, Platform } from 'react-native';
 import type { ApiClient, ApiResult } from '../api/client';
 import { getMicrophonePermission, requestMicrophonePermission } from '../onboarding/microphonePermission';
 import type { Turn } from './conversationData';
-import type { ReplyOwner, ReplyResult } from './reply/replyData';
+import type { RecoveryState } from './turnRecoveryController';
+import type { ReplyOwner, ReplyResult, ReplyState } from './reply/replyData';
 import { VoiceFileError } from './voiceFile';
 import { createVoiceRecorder } from './voiceRecorder';
 import { requestVoice, type VoiceOutcome, type VoiceUpload } from './voiceRequest';
@@ -20,6 +21,7 @@ export type VoiceScope = {
   prompt?: PermissionPrompt;
   conversationId: string;
   pending?: VoiceHandoff;
+  recovery?: RecoveryState;
   expiry?: ReturnType<typeof setTimeout>;
   retryAt?: number;
   checkSettings?: boolean;
@@ -35,7 +37,9 @@ function takeBack(scope: VoiceScope, item: VoiceUpload) {
 }
 
 export function clearVoice(scope?: VoiceScope) {
-  if (!scope?.pending) return;
+  if (!scope) return;
+  scope.recovery = undefined;
+  if (!scope.pending) return;
   const { upload } = scope.pending;
   takeBack(scope, upload);
   upload.file.dispose();
@@ -66,10 +70,13 @@ export function reconcileVoice(scope: VoiceScope, childId: string, turns: Turn[]
     return;
   }
   // resume의 발화 순서나 마지막 문장으로 응답 유실 건의 성공을 추정하지 않는다.
-  if (outcome.kind === 'processing') {
-    const { turnId } = outcome;
+  const target = scope.recovery?.target;
+  const turnId = outcome.kind === 'processing' ? outcome.turnId
+    : target?.clientRequestId === upload.clientRequestId ? target.turnId : undefined;
+  if (turnId) {
     const turn = turns.find(item => item.turnId.toLowerCase() === turnId.toLowerCase());
-    if (turn && turn.status !== 'PROCESSING') {
+    if (turn && turn.status !== 'PROCESSING' && (target?.sequence === undefined || turn.sequence === target.sequence)
+      && (!turn.clientRequestId || turn.clientRequestId.toLowerCase() === upload.clientRequestId.toLowerCase())) {
       clearVoice(scope);
       receive?.({ upload, outcome: turn.status === 'SUCCEEDED' ? { kind: 'succeeded', turnId }
         : { kind: 'failed', turnId, errorCode: turn.errorCode } });
@@ -86,7 +93,7 @@ type Options = {
   client: ApiClient;
   current: () => boolean;
   prepareReply?: (owner: ReplyOwner, data: unknown) => ReplyResult | undefined;
-  publish: (controls: VoiceControls, reply?: ReplyResult) => void;
+  publish: (controls: VoiceControls, reply?: ReplyResult, failure?: ReplyState['failure']) => void;
   close: () => void;
   receiveProtectedAuthResult: (result: ApiResult, current: () => boolean) => Promise<boolean>;
   receiveTurn?: (handoff: VoiceHandoff) => void;
@@ -106,7 +113,7 @@ export function createVoiceController(options: Options) {
     return !stopped && options.current() && performance.now() < options.deadline;
   }
 
-  function update(phase: VoiceControls['phase'], dialog?: VoiceControls['dialog'], reply?: ReplyResult) {
+  function update(phase: VoiceControls['phase'], dialog?: VoiceControls['dialog'], reply?: ReplyResult, failed?: ReplyState['failure']) {
     // 이미 교체된 버튼이나 닫힌 팝업의 이벤트는 다음 동작으로 해석하지 않는다.
     const next: VoiceControls = {
       phase, dialog, retryAt: scope.retryAt,
@@ -125,7 +132,7 @@ export function createVoiceController(options: Options) {
       onDismiss() { if (controls === next && current() && dialog) update(phase); },
     };
     controls = next;
-    options.publish(next, reply);
+    options.publish(next, reply, failed);
   }
 
   function discard() {
@@ -281,6 +288,9 @@ export function createVoiceController(options: Options) {
     switch (outcome.kind) {
       case 'closed': return options.close();
       case 'succeeded': return update('idle');
+      case 'stt_no_speech': return update('idle', undefined, undefined, 'noSpeech');
+      case 'ai_timeout': return update('idle', undefined, undefined, 'timeout');
+      case 'ai_upstream_failed': return update('idle', undefined, undefined, 'failed');
       case 'audio_too_large':
       case 'request_too_large': return update('idle', 'tooLarge');
       case 'audio_format_unsupported':
@@ -290,9 +300,18 @@ export function createVoiceController(options: Options) {
   }
 
   return {
-    begin(prompt?: PermissionPrompt) {
-      if (prompt && !scope.pending) return void finishPrompt(prompt);
-      update(scope.pending ? 'pending' : 'idle');
+    begin(prompt?: PermissionPrompt, processing = false) {
+      if (prompt && !scope.pending && !processing) return void finishPrompt(prompt);
+      update(scope.pending || processing ? 'pending' : 'idle');
+    },
+    complete(result: ReplyResult, turn: Turn) {
+      if (stopped || inactive || controls.phase !== 'pending') return;
+      const pending = scope.pending;
+      clearVoice(scope);
+      if (pending) options.receiveTurn?.({ upload: pending.upload, outcome: turn.status === 'SUCCEEDED'
+        ? { kind: 'succeeded', turnId: turn.turnId }
+        : { kind: 'failed', turnId: turn.turnId, errorCode: turn.errorCode } });
+      if (!stopped) update('idle', undefined, result);
     },
     setInactive(value: boolean) {
       inactive = value;

@@ -37,11 +37,12 @@ function setup(handler: ApiFetch, issue: () => Promise<Response> = async () => j
   if (!result.ok) throw Error('config');
   const scope: VoiceScope = { conversationId };
   let state!: VoiceControls;
+  const publish = jest.fn((next: VoiceControls) => { state = next; });
   const receiveTurn = jest.fn<(handoff: VoiceHandoff) => void>();
   const options = {
     scope, childId, client: result.value, current: jest.fn(() => true), deadline: 5000,
     close: jest.fn(), receiveProtectedAuthResult: async () => false,
-    receiveTurn, publish: (next: VoiceControls) => { state = next; },
+    receiveTurn, publish,
   };
   const voice = createVoiceController(options);
   voice.begin();
@@ -221,14 +222,15 @@ it('429 이후 기한 전 재시도와 자동 전송을 막고 수동 전송은 
   expect(flow.file.size).toBe(0);
 });
 
-it.each<[number, string, string]>([
-  [413, 'AUDIO_TOO_LARGE', 'tooLarge'], [415, 'AUDIO_FORMAT_UNSUPPORTED', 'format'],
-  [422, 'STT_NO_SPEECH', 'recordingError'], [502, 'AI_UPSTREAM_FAILED', 'recordingError'], [504, 'AI_TIMEOUT', 'recordingError'],
-])('HTTP %d %s는 오류 분류를 인계하고 원본을 폐기한다', async (status, code, dialog) => {
+it.each<[number, string, string | undefined, string | undefined]>([
+  [413, 'AUDIO_TOO_LARGE', 'tooLarge', undefined], [415, 'AUDIO_FORMAT_UNSUPPORTED', 'format', undefined],
+  [422, 'STT_NO_SPEECH', undefined, 'noSpeech'], [502, 'AI_UPSTREAM_FAILED', undefined, 'failed'], [504, 'AI_TIMEOUT', undefined, 'timeout'],
+])('HTTP %d %s는 오류 분류를 인계하고 원본을 폐기한다', async (status, code, dialog, failure) => {
   const flow = setup(async () => json({ error: { code, requestId: turnId, message: 'fixture' } }, status));
   await flow.record();
   expect(flow.receiveTurn.mock.calls[0][0].outcome.kind).toBe(code.toLowerCase());
   expect(flow.state()).toMatchObject({ phase: 'idle', dialog });
+  expect(flow.options.publish).toHaveBeenLastCalledWith(flow.state(), undefined, failure);
   expect(flow.file.size).toBe(0);
   expect(flow.post).toHaveBeenCalledTimes(1);
 });
@@ -390,4 +392,40 @@ it.each([400, 403, 404, 413, 415, 422, 429])('HTTP %d 거절 헤더를 받은 �
   expect(flow.scope.retryAt).toBe(status === 429 ? 2000 : undefined);
   expect(flow.receiveTurn).not.toHaveBeenCalled();
   expect(flow.post).toHaveBeenCalledTimes(1);
+});
+
+it.each(['아이 생략', '도담이 생략', '양쪽 대체'])('키 조회가 이미 복원된 발화를 확인하면 %s 범위를 그 행에만 반영하고 음성을 재요청하지 않는다', async visibility => {
+  const home = createHomeFixture({ childId, serverTime: '2026-12-24T10:00:00+09:00', activeConversationId: conversationId });
+  const { serviceDate } = home.availability;
+  const base = { turnId, status: 'SUCCEEDED', sequence: 2, childText: '지난 아이 문구', childTextVisibility: 'VISIBLE',
+    replyText: '지난 도담이 문구', replyTextVisibility: 'VISIBLE' };
+  const older = { ...base, turnId: childId, sequence: 1, childText: '앞', replyTextVisibility: 'OMITTED' };
+  const newer = { ...base, turnId: conversationId, sequence: 3, childText: '뒤', replyTextVisibility: 'OMITTED' };
+  const flow = setup(async url => {
+    if (url.endsWith('/resume')) return json({ data: { conversationId, serviceDate, status: 'ACTIVE',
+      processingTurnId: null, turns: [newer, base, older] } });
+    if (!url.includes('/turn-requests/')) throw Error('offline');
+    return json({ data: { turn: { ...base, clientRequestId: url.split('/').pop(),
+      childTextVisibility: visibility === '아이 생략' ? 'OMITTED' : 'REDACTED', childText: '아이 대체',
+      replyTextVisibility: visibility === '도담이 생략' ? 'OMITTED' : 'REDACTED', replyText: '도담이 대체' },
+      audio: { url: statusUrl + '/audio', contentType: 'audio/mp4', expiresAt: new Date(Date.now() + 10000).toISOString() } } });
+  });
+  await flow.record();
+  flow.voice.stop();
+  const { client, receiveProtectedAuthResult } = flow.options;
+  const entry = createConversationController({ client, receiveProtectedAuthResult, devMock: true,
+    home, scope: { serviceDate, voice: flow.scope }, current: () => true,
+    deadline: 5000, onHome: jest.fn(), rememberHomeRetry: jest.fn() });
+  await entry.begin();
+  await jest.advanceTimersByTimeAsync(1000);
+  const state = entry.getSnapshot();
+  if (state.phase !== 'active') throw Error('not active');
+  expect(state.canInput).toBe(true);
+  expect(state.turns.map(item => item.sequence)).toEqual([1, 2, 3]);
+  expect(state.turns.flatMap(item => item.messages.map(message => message.text))).toEqual([
+    '앞', ...(visibility === '아이 생략' ? [] : ['아이 대체']), ...(visibility === '도담이 생략' ? [] : ['도담이 대체']), '뒤',
+  ]);
+  expect(flow.file.size).toBe(0);
+  expect(flow.post.mock.calls.map(([, init]) => init.method)).toEqual(['POST', 'POST', 'GET']);
+  entry.stop();
 });
