@@ -108,6 +108,8 @@ export function createVoiceController(options: Options) {
   let stopped = false;
   let inactive = false;
   let requesting = false;
+  let endPrompt = false;
+  let sendQueued = false;
 
   function current() {
     return !stopped && options.current() && performance.now() < options.deadline;
@@ -119,23 +121,24 @@ export function createVoiceController(options: Options) {
       phase, dialog, retryAt: scope.retryAt,
       pendingKind: phase === 'pending' ? (scope.pending?.outcome.kind === 'processing' ? 'processing' : 'uncertain') : undefined,
       onPress() {
-        if (controls !== next || inactive || !current() || dialog || (scope.retryAt ?? 0) > performance.now()) return;
+        if (controls !== next || endPrompt || inactive || !current() || dialog || (scope.retryAt ?? 0) > performance.now()) return;
         if (phase === 'idle') void start();
         if (phase === 'recording') void finish(false);
         if (phase === 'ready') void send();
       },
       onConfirm() {
-        if (controls !== next || inactive || !current() || !dialog) return;
+        if (controls !== next || endPrompt || inactive || !current() || !dialog) return;
         if (dialog === 'permission' || dialog === 'settings') void allow(dialog);
         else update(phase);
       },
-      onDismiss() { if (controls === next && current() && dialog) update(phase); },
+      onDismiss() { if (controls === next && !endPrompt && current() && dialog) update(phase); },
     };
     controls = next;
     options.publish(next, reply, failed);
   }
 
   function discard() {
+    sendQueued = false;
     attempt.abort();
     recorder?.discard();
     recorder = undefined;
@@ -205,7 +208,8 @@ export function createVoiceController(options: Options) {
         if (interrupted) return failure();
         if (controls.phase === 'recording') void finish(true);
       });
-      if (!live()) return device.discard();
+      if (recorder !== device) return;
+      if (!live()) return discard();
       update('recording');
     } catch (error) { if (!signal.aborted) failure(error); }
   }
@@ -213,6 +217,7 @@ export function createVoiceController(options: Options) {
   async function finish(automatic: boolean) {
     if (!recorder || controls.phase !== 'recording') return;
     const { signal } = attempt;
+    sendQueued = !automatic;
     update('stopping');
     try {
       const result = await recorder.stop();
@@ -220,8 +225,11 @@ export function createVoiceController(options: Options) {
       recorder = undefined;
       upload = Object.freeze({ file: result.file, childId: options.childId,
         conversationId: scope.conversationId, clientRequestId: uuid.v4() });
-      if (automatic || result.automatic) update('ready');
-      else await send();
+      if (sendQueued && !result.automatic) await send();
+      else {
+        sendQueued = false;
+        update('ready');
+      }
     } catch (error) { if (!signal.aborted) failure(error); }
   }
 
@@ -232,9 +240,10 @@ export function createVoiceController(options: Options) {
 
   async function send() {
     const item = upload;
-    if (!item || scope.pending || !current()) return;
+    if (!item || endPrompt || scope.pending || !current()) return;
     const { signal } = attempt;
     const live = () => current() && !signal.aborted && upload === item;
+    sendQueued = true;
     update('sending');
     let outcome: VoiceOutcome;
     let reply: ReplyResult | undefined;
@@ -249,6 +258,7 @@ export function createVoiceController(options: Options) {
         current: live, signal, receiveProtectedAuthResult: options.receiveProtectedAuthResult,
         sent() {
           // POST 직전부터 같은 계정·아이·대화의 복구 수신자가 원본과 키를 소유한다.
+          sendQueued = false;
           rememberPending({ upload: item, outcome: { kind: 'lost' } });
         },
         acceptFinal(turnId, data) {
@@ -266,6 +276,7 @@ export function createVoiceController(options: Options) {
       outcome = { kind: 'lost' };
     }
     if (!live() || outcome.kind === 'ignored') return;
+    sendQueued = false;
     const handoff = { upload: item, outcome };
     const pending = outcome.kind === 'lost' || outcome.kind === 'processing' || outcome.kind === 'turn_in_progress'
       || outcome.kind === 'idempotency_conflict';
@@ -300,6 +311,26 @@ export function createVoiceController(options: Options) {
   }
 
   return {
+    openEndPrompt() {
+      if (endPrompt || stopped) return;
+      endPrompt = true;
+      if (controls.phase === 'preparing' && !requesting) {
+        discard();
+        update('idle');
+      } else if (controls.phase === 'recording') {
+        void finish(true);
+      } else if (sendQueued) {
+        // 정지가 끝나기 전에 취소해도 이전 전송 의사를 복원하지 않는다.
+        sendQueued = false;
+        if (controls.phase === 'sending') {
+          // 권한·CSRF 대기만 중지하고 원본과 요청 키는 수동 전송에 재사용한다.
+          attempt.abort();
+          attempt = new AbortController();
+          update('ready');
+        }
+      }
+    },
+    cancelEndPrompt() { endPrompt = false; },
     begin(prompt?: PermissionPrompt, processing = false) {
       if (prompt && !scope.pending && !processing) return void finishPrompt(prompt);
       update(scope.pending || processing ? 'pending' : 'idle');

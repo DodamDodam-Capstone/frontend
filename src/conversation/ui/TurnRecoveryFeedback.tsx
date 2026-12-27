@@ -8,6 +8,7 @@ import type { TurnRecoveryView } from '../voiceTypes';
 type Props = Pick<TurnRecoveryView, 'phase' | 'onCheck' | 'retryAt'> & {
   kind: NonNullable<TurnRecoveryView['dialog']>;
   onHome: () => void;
+  onEnd?: () => void;
 };
 
 const copy = {
@@ -17,7 +18,7 @@ const copy = {
 };
 const now = () => performance.now();
 
-export function TurnRecoveryFeedback({ phase, kind, retryAt, onCheck, onHome }: Props) {
+export function TurnRecoveryFeedback({ phase, kind, retryAt, onCheck, onHome, onEnd }: Props) {
   const { fontScale } = useWindowDimensions();
   const deadline = kind === 'limited' && retryAt && Number.isFinite(retryAt) && retryAt > 0 ? retryAt : undefined;
   const seconds = useRetrySeconds(deadline, now);
@@ -27,21 +28,21 @@ export function TurnRecoveryFeedback({ phase, kind, retryAt, onCheck, onHome }: 
   const description = copy[kind][1];
   const heading = fontScale > 1.2 ? title.replace(' 못했어요', '\n못했어요') : title;
 
-  // 종료 기능 연결 전에는 보조 버튼과 시스템 뒤로 모두 기존 홈 복귀 경로를 쓴다.
+  const exit = onEnd ?? onHome;
   useEffect(() => {
     const back = BackHandler.addEventListener('hardwareBackPress', () => {
-      onHome();
+      exit();
       return true;
     });
     return () => back.remove();
-  }, [onHome]);
+  }, [exit]);
 
-  return <View style={dialogStyles.overlay} accessibilityViewIsModal importantForAccessibility="yes" onAccessibilityEscape={onHome}>
+  return <View style={dialogStyles.overlay} accessibilityViewIsModal importantForAccessibility="yes" onAccessibilityEscape={exit}>
     <FeedbackDialog
       title={released ? '다시 확인할 수 있어요' : heading}
       description={released ? '버튼을 눌러 다시 확인해 주세요.' : description}
       primary={{ label: seconds ? seconds + '초 후 다시 확인' : '다시 확인', disabled: seconds > 0, onPress: onCheck }}
-      secondary={{ label: '홈으로', onPress: onHome }}
+      secondary={{ label: onEnd ? '마치기' : '홈으로', onPress: exit }}
     />
   </View>;
 }

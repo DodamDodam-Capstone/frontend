@@ -34,6 +34,7 @@ export function ConversationEntry({ layout, opening, visit, scope, returnIntent,
     rememberHomeRetry: retryAt => session.rememberHomeRetry(visit, retryAt),
   }));
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+  const end = useSyncExternalStore(controller.end.subscribe, controller.end.getSnapshot);
   useLayoutEffect(() => {
     controller.setInactive(AppState.currentState !== 'active');
     const subscription = AppState.addEventListener('change', status => {
@@ -70,7 +71,7 @@ export function ConversationEntry({ layout, opening, visit, scope, returnIntent,
 
   if (state.phase === 'stopped' || !session.isHomeVisitCurrent(visit)) return null;
   // 이미 인증된 홈에서 begin() 직전의 초기 스냅숏만 건너뛴다. 계정 재확인은 상위 보호 화면이 맡는다.
-  if (opening && state.phase === 'checking' && !state.checkingStart) return null;
+  if (opening && state.phase === 'checking' && !state.checkingStart && end.phase === 'idle') return null;
   const active = state.phase === 'active' ? state : undefined;
   const latest = active?.turns[active.turns.length - 1];
   const latestReply = latest?.messages.find(message => message.role === 'dodam')?.text ?? null;
@@ -83,5 +84,6 @@ export function ConversationEntry({ layout, opening, visit, scope, returnIntent,
     emptyResume={active?.turns.length === 0 && !active.greeting && active.processingTurnId === null}
     resumeGreeting={active && !active.greeting ? firstGreeting(home.child.nickname) : undefined}
     latestReply={latestReply} greeting={active?.greeting} retryAt={error?.retryAt} limited={error?.limited} connection={error?.connection}
-    onHome={onRequestHome} onRetry={() => { void controller.retry(); }} />;
+    end={active || end.phase !== 'idle' ? end : undefined}
+    onHome={() => { if (!controller.end.back()) onRequestHome(); }} onRetry={() => { void controller.retry(); }} />;
 }

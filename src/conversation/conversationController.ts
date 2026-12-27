@@ -3,6 +3,7 @@ import { uuid } from 'expo-modules-core';
 import type { ApiClient, ApiResult, AuthContext } from '../api/client';
 import type { HomeData } from '../home/homeData';
 import { createReplyReceiver, type ActiveConversation } from './reply/replyReceiver';
+import { createEndController, type EndIntent } from './endController';
 import { firstGreeting } from './conversationData';
 import { requestConversation, type RequestIntent } from './conversationRequest';
 import { createTurnRecovery } from './turnRecoveryController';
@@ -26,6 +27,9 @@ export type ConversationScope = {
   uncertain?: boolean;
   limit?: number | null;
   stop?: () => void;
+  back?: () => boolean;
+  ending?: EndIntent;
+  expire?: (context: AuthContext) => boolean;
   pendingLimit?: {
     context: AuthContext; startKey?: string; retryAt: number;
     conversation?: { serviceDate: string; deadline: number };
@@ -66,7 +70,7 @@ type Options = ConversationVisit & {
 
 export function createConversationController(options: Options) {
   const { home, scope, client, returnIntent } = options;
-  let deadline = Math.min(options.deadline, returnIntent?.deadline ?? Infinity);
+  let deadline = Math.min(options.deadline, returnIntent?.deadline ?? Infinity, scope.ending?.deadline ?? Infinity);
   const day = { ...home.availability, childId: home.child.childId };
   const listeners = new Set<() => void>();
   const aborter = new AbortController();
@@ -107,32 +111,79 @@ export function createConversationController(options: Options) {
     receiveProtectedAuthResult: options.receiveProtectedAuthResult,
   });
 
-  function stop(status?: 'CLOSING' | 'ENDED') {
+  const end = createEndController({
+    scope, client, childId: day.childId, deadline: () => deadline,
+    current: () => scope.stop === stop && options.current() && client.isCurrentContext(context)
+      && day.serviceDate === scope.serviceDate,
+    activeId: () => snapshot.phase === 'active' ? snapshot.conversationId : undefined,
+    prompt(open) {
+      if (open) voice?.openEndPrompt();
+      else voice?.cancelEndPrompt();
+      recovery?.setInactive(open || inactive);
+    },
+    protect() {
+      stopActivity(true);
+      publish({ phase: 'checking' });
+    },
+    home: leave,
+    login() {
+      if (context && scope.expire?.(context)) return;
+      recheck();
+    },
+    recheck,
+  });
+
+  // 종료 결과를 기다리는 동안에도 기존 녹음·발화·재생은 즉시 무효화한다.
+  function stopActivity(discard: boolean) {
     if (aborter.signal.aborted) return;
-    clearTimeout(timer);
+    aborter.abort();
+    greetingPending = false;
     recovery?.stop();
+    recovery = undefined;
     voice?.stop();
+    voice = undefined;
+    reply.interrupt();
+    if (scope.stop !== stop) return;
+    scope.presented = undefined;
+    if (discard) {
+      clearVoice(scope.voice);
+      scope.voice = undefined;
+    }
+  }
+
+  function stop(status?: 'CLOSING' | 'ENDED') {
+    if (snapshot.phase === 'stopped') return;
+    clearTimeout(timer);
+    end.stop();
+    stopActivity(!!status || performance.now() >= deadline);
     if (scope.stop === stop) {
-      if (status || performance.now() >= deadline) clearVoice(scope.voice);
       // 네이티브 전경 세대가 먼저 바뀌었으면 진입 컨트롤러가 문맥을 폐기할 때 인계한다.
       if (options.current()) retainPendingLimit(scope, client, options.rememberHomeRetry);
-      scope.presented = undefined;
+      scope.back = undefined;
       scope.stop = undefined;
     }
-    reply.interrupt();
-    aborter.abort();
     publish({ phase: 'stopped', status });
   }
 
   function leave(status?: 'CLOSING' | 'ENDED') {
-    if (aborter.signal.aborted || scope.stop !== stop) return;
+    if (scope.stop !== stop) return;
     stop(status);
     if (options.current()) options.onHome();
   }
 
+  function recheck() {
+    if (!options.refreshEntry) return leave();
+    stop();
+    void options.refreshEntry();
+  }
+
   function scheduleClose() {
     clearTimeout(timer);
-    timer = setTimeout(() => leave('CLOSING'), Math.max(0, deadline - performance.now()));
+    timer = setTimeout(() => {
+      if (end.getSnapshot().phase === 'midnight') return;
+      if (snapshot.phase === 'active' || scope.ending) end.midnight();
+      else leave('CLOSING');
+    }, Math.max(0, Math.ceil(deadline - performance.now())));
   }
 
   function failure() {
@@ -156,11 +207,7 @@ export function createConversationController(options: Options) {
         scope.presented = undefined;
         publish({ phase: 'checking' });
       },
-      recheck() {
-        if (!options.refreshEntry) return leave();
-        stop();
-        void options.refreshEntry();
-      },
+      recheck,
       publish(view) {
         if (view.dialog || view.phase !== 'thinking') transcribing = false;
         visible = { ...visible, recovery: view, canInput: false, transcribing };
@@ -190,7 +237,7 @@ export function createConversationController(options: Options) {
         return true;
       },
     });
-    if (inactive) publish(initial);
+    if (inactive || end.getSnapshot().phase === 'confirm') publish(initial);
     else recovery.setInactive(false);
   }
 
@@ -222,7 +269,11 @@ export function createConversationController(options: Options) {
     });
     if (!ownsAttempt() || result.kind === 'ignored') return;
     scope.pendingLimit = undefined;
-    if (intent.kind === 'start' && result.kind !== 'lost') scope.uncertain = false;
+    if (attempt.kind === 'start' && result.kind !== 'lost') {
+      scope.uncertain = false;
+      // 종료된 대화의 시작 키는 폐기하고 다음 명시적 대화 시작에서만 새 키를 만든다.
+      if (result.kind === 'ended') scope.startKey = undefined;
+    }
     if ((result.kind === 'available' || result.kind === 'existing') && result.deadline !== undefined && result.deadline < deadline) {
       deadline = result.deadline;
       if (!current()) return leave('CLOSING');
@@ -307,6 +358,17 @@ export function createConversationController(options: Options) {
     if (aborter.signal.aborted || snapshot.phase !== 'checking' || scope.stop === stop || !options.current()) return;
     scope.stop?.();
     scope.stop = stop;
+    scope.back = end.back;
+    if (scope.ending) {
+      // 복귀가 허용돼도 종료한 대화를 resume하거나 새 대화를 열지 않는다.
+      if (day.serviceDate !== scope.serviceDate
+        || (home.activeConversationId && home.activeConversationId.toLowerCase() !== scope.ending.conversationId)) {
+        scope.ending = undefined;
+        return leave();
+      }
+      scheduleClose();
+      return end.restore();
+    }
     if (!current()) return leave('CLOSING');
     // 복귀는 동일 ACTIVE에 대한 resume만 가능하다. start나 다른 대화로 대체하지 않는다.
     if (returnIntent && (returnIntent.conversationId !== home.activeConversationId?.toLowerCase()
@@ -355,7 +417,7 @@ export function createConversationController(options: Options) {
 
   return {
     beginReply: reply.begin, dismissReply: reply.dismiss,
-    begin, retry, stop, exit: () => leave(),
+    begin, retry, stop, end, exit: () => { if (!aborter.signal.aborted) leave(); },
     panelReady() {
       panelReady = true;
       rememberPresentation();
@@ -366,6 +428,8 @@ export function createConversationController(options: Options) {
     },
     setInactive(value: boolean) {
       inactive = value;
+      end.setInactive(value);
+      if (aborter.signal.aborted) return;
       // 보호막 뒤에 준비된 인사는 복귀해도 뒤늦게 시작하지 않는다.
       if (inactive) {
         greetingPending = false;
@@ -375,7 +439,7 @@ export function createConversationController(options: Options) {
       reply.setForeground(!value);
       if (!inactive) rememberPresentation();
       voice?.setInactive(value);
-      recovery?.setInactive(value);
+      recovery?.setInactive(value || end.getSnapshot().phase === 'confirm');
     },
     signal: aborter.signal,
     getSnapshot: () => snapshot,
