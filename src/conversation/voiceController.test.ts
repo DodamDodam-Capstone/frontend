@@ -8,7 +8,7 @@ import { createEntryController } from '../navigation/entryController';
 import { getMicrophonePermission, requestMicrophonePermission } from '../onboarding/microphonePermission';
 import { createConversationController } from './conversationController';
 import { checkPendingVoicePermission, clearVoice, createVoiceController, reconcileVoice, type VoiceHandoff, type VoiceScope } from './voiceController';
-import { createVoiceFile } from './voiceFile';
+import { createVoiceFile, VoiceFileError } from './voiceFile';
 import { voiceFileFixture } from './voiceFileFixture';
 import { createVoiceRecorder } from './voiceRecorder';
 import type { VoiceControls } from './voiceTypes';
@@ -60,7 +60,7 @@ function setup(handler: ApiFetch, issue: () => Promise<Response> = async () => j
     expect(recorder.start).toHaveBeenCalledTimes(1);
     expect(recorder.stop).toHaveBeenCalledTimes(1);
   }
-  return { options, voice, receiveTurn, scope, file, post, record, state: () => state };
+  return { options, voice, receiveTurn, scope, file, post, recorder, record, state: () => state };
 }
 
 beforeEach(() => {
@@ -68,6 +68,142 @@ beforeEach(() => {
   jest.mocked(getMicrophonePermission).mockResolvedValue('granted');
 });
 afterEach(() => { jest.useRealTimers(); jest.restoreAllMocks(); jest.resetAllMocks(); });
+
+it.each(['녹음 중', '멈추고 보내기 직후', '자동 정지 직후'])('마치기 취소 후 보관한 파일은 직접 보내야 한다 · %s', async timing => {
+  const flow = setup(async () => json({ data: { turn: { turnId, status: 'SUCCEEDED' } } }, 201));
+  flow.state().onPress();
+  await jest.advanceTimersByTimeAsync(0);
+  const finish = flow.state().onPress;
+  const autoStop = flow.recorder.start.mock.calls[0][1];
+  if (timing === '멈추고 보내기 직후') finish();
+  if (timing === '자동 정지 직후') autoStop(false);
+  flow.voice.openEndPrompt();
+  expect(flow.recorder.stop).toHaveBeenCalledTimes(1);
+  flow.voice.openEndPrompt();
+  autoStop(false);
+  finish();
+  // 정지 완료보다 취소가 빨라도 이전의 ‘멈추고 보내기’ 요청이 되살아나지 않는다.
+  if (timing === '멈추고 보내기 직후') flow.voice.cancelEndPrompt();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(flow.state().phase).toBe('ready');
+  if (timing !== '멈추고 보내기 직후') flow.state().onPress();
+  flow.voice.cancelEndPrompt();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(flow.post).not.toHaveBeenCalled();
+  expect(flow.recorder.stop).toHaveBeenCalledTimes(1);
+  expect(await flow.file.bytes()).toEqual(voiceFileFixture());
+  const send = flow.state().onPress;
+  send();
+  send();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(flow.post).toHaveBeenCalledTimes(1);
+  expect(flow.receiveTurn.mock.calls[0][0].upload.file).toBe(flow.file);
+  expect(flow.file.size).toBe(0);
+});
+
+it.each(['정지 중', '정지 완료'])('마치기를 확정하면 %s 원본을 폐기하고 뒤늦은 결과를 무시한다', async timing => {
+  const flow = setup(async () => json({}));
+  flow.state().onPress();
+  await jest.advanceTimersByTimeAsync(0);
+  flow.voice.openEndPrompt();
+  if (timing === '정지 완료') await jest.advanceTimersByTimeAsync(0);
+  flow.voice.stop();
+  clearVoice(flow.scope);
+  flow.options.publish.mockClear();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(flow.file.size).toBe(0);
+  expect(flow.post).not.toHaveBeenCalled();
+  expect(flow.options.publish).not.toHaveBeenCalled();
+});
+
+it('마치기로 정지한 녹음이 유효하지 않으면 오류를 유지하고 다시 녹음해야 한다', async () => {
+  const flow = setup(async () => json({}));
+  flow.recorder.stop.mockRejectedValueOnce(new VoiceFileError('tooLong'));
+  flow.state().onPress();
+  await jest.advanceTimersByTimeAsync(0);
+  flow.voice.openEndPrompt();
+  await jest.advanceTimersByTimeAsync(0);
+  flow.state().onDismiss();
+  flow.voice.cancelEndPrompt();
+  expect(flow.state()).toMatchObject({ phase: 'idle', dialog: 'tooLong' });
+  expect(flow.recorder.discard).toHaveBeenCalledTimes(1);
+  expect(flow.post).not.toHaveBeenCalled();
+});
+
+it.each(['권한 조회', '기기 준비'])('마치기를 취소해도 %s 결과로 녹음을 시작하지 않는다', async timing => {
+  const flow = setup(async () => json({}));
+  flow.state().onPress();
+  if (timing === '기기 준비') await Promise.resolve();
+  flow.voice.openEndPrompt();
+  flow.state().onPress();
+  flow.voice.cancelEndPrompt();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(flow.state().phase).toBe('idle');
+  expect(flow.recorder.start).toHaveBeenCalledTimes(timing === '권한 조회' ? 0 : 1);
+  if (timing === '기기 준비') expect(flow.recorder.discard).toHaveBeenCalledTimes(1);
+  expect(flow.post).not.toHaveBeenCalled();
+});
+
+it('마치기 확인 중에는 마이크 권한을 요청하지 않고 늦은 허용으로도 녹음을 시작하지 않는다', async () => {
+  const flow = setup(async () => json({}));
+  jest.mocked(getMicrophonePermission).mockResolvedValueOnce('requestable');
+  jest.mocked(requestMicrophonePermission).mockResolvedValueOnce('granted');
+  flow.state().onPress();
+  await jest.advanceTimersByTimeAsync(0);
+  flow.voice.openEndPrompt();
+  flow.state().onConfirm();
+  expect(requestMicrophonePermission).not.toHaveBeenCalled();
+  flow.voice.cancelEndPrompt();
+  flow.state().onConfirm();
+  flow.voice.openEndPrompt();
+  await jest.advanceTimersByTimeAsync(0);
+  flow.voice.cancelEndPrompt();
+  expect(requestMicrophonePermission).toHaveBeenCalledTimes(1);
+  expect(flow.state().phase).toBe('idle');
+  expect(createVoiceRecorder).not.toHaveBeenCalled();
+  expect(flow.post).not.toHaveBeenCalled();
+});
+
+it.each(['권한 조회', 'CSRF 준비'])('발화 전송 직전 %s 중 마치기를 취소하면 다시 누르기 전까지 보내지 않는다', async timing => {
+  let grant!: () => void;
+  const wait = new Promise<void>(resolve => { grant = resolve; });
+  const flow = setup(async () => json({}), async () => { await wait; return json(csrf); });
+  if (timing === '권한 조회') {
+    jest.mocked(getMicrophonePermission).mockResolvedValueOnce('granted')
+      .mockImplementationOnce(async () => { await wait; return 'granted'; });
+  }
+  await flow.record();
+  expect(flow.state().phase).toBe('sending');
+  flow.voice.openEndPrompt();
+  flow.voice.cancelEndPrompt();
+  grant();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(flow.state().phase).toBe('ready');
+  expect(flow.post).not.toHaveBeenCalled();
+  flow.state().onPress();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(flow.post).toHaveBeenCalledTimes(1);
+  flow.voice.stop();
+  clearVoice(flow.scope);
+});
+
+it('이미 보낸 발화는 마치기 취소 후에도 중복 전송하지 않고 확인을 기다린다', async () => {
+  let accept!: (response: Response) => void;
+  const flow = setup(() => new Promise(resolve => { accept = resolve; }));
+  await flow.record();
+  const upload = flow.scope.pending?.upload;
+  expect(upload).toBeDefined();
+  flow.voice.openEndPrompt();
+  flow.voice.cancelEndPrompt();
+  flow.state().onPress();
+  accept(json({ data: { turnId, status: 'PROCESSING', statusUrl } }, 202));
+  await jest.advanceTimersByTimeAsync(0);
+  expect(flow.post).toHaveBeenCalledTimes(1);
+  expect(flow.scope.pending?.upload).toBe(upload);
+  expect(flow.state().phase).toBe('pending');
+  flow.voice.stop();
+  clearVoice(flow.scope);
+});
 
 it.each(['먼저 허용', '늦은 허용', '현재 거부', '다시 이탈'])('Android 권한 창의 최근 앱 복귀를 한 번만 적용한다 · %s', async order => {
   jest.replaceProperty(Platform, 'OS', 'android');

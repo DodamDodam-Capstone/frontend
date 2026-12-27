@@ -39,6 +39,9 @@ function readProfile(body: BodyInit | undefined) {
 export function registerExampleHandlers(scenario: ExampleScenario): ExampleTransport {
   let active: { key: string; turns: MockTurn[]; data: { conversationId: string; status: 'ACTIVE'; serviceDate: string;
     startedAt: string; scheduledEndAt: string } } | undefined;
+  // 종료 영수증이 만료돼도 이 Mock 세션에서는 시작 UUID의 재사용을 막는다. 발화·파일은 보관하지 않는다.
+  const endedStartKeys = new Set<string>();
+  const endings = new Map<string, { endedAt: number; summaryStatus: 'EMPTY' | 'PENDING'; pendingStartKey?: string }>();
   let signedIn = scenario !== 'signedOut';
   let registered: MockChild | undefined = scenario === 'childRegistered' ? {
     childId: MOCK_CHILD_ID, name: '도담친구', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE',
@@ -60,6 +63,9 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
     if (method === 'POST' && path === '/auth/logout') {
       if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
       signedIn = false;
+      active = undefined;
+      endings.clear();
+      endedStartKeys.clear();
       return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Request-ID': requestId } });
     }
     if (method === 'POST' && path === '/children') {
@@ -80,13 +86,54 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
     if (registered && path.startsWith(`/children/${registered.childId}/`)) {
       if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
       const root = '/children/' + registered.childId;
-      const home = createHomeFixture({ ...registered, joinedAt: registered.createdAt });
+      const now = Date.now();
+      let closing = false;
+      for (const [id, receipt] of endings) {
+        if (now < receipt.endedAt) {
+          closing = true;
+          continue;
+        }
+        if (receipt.pendingStartKey) {
+          endedStartKeys.add(receipt.pendingStartKey);
+          delete receipt.pendingStartKey;
+        }
+        if (now - receipt.endedAt >= 600_000) endings.delete(id);
+      }
+      const home = createHomeFixture({ ...registered, joinedAt: registered.createdAt, closing });
       const { canEnter, serviceDate, serverTime, closesAt } = home.availability;
-      if (active?.data.serviceDate !== serviceDate) active = undefined;
+      if (active && active.data.serviceDate !== serviceDate) {
+        endedStartKeys.add(active.key);
+        active = undefined;
+      }
       if (method === 'GET' && path === root + '/home') {
         return json(200, { data: { ...home, activeConversationId: active?.data.conversationId ?? null } });
       }
       const start = root + '/conversations';
+      if (method === 'POST' && path.startsWith(start + '/') && path.endsWith('/end')) {
+        const conversationId = path.slice(start.length + 1, -'/end'.length).toLowerCase();
+        if (body !== undefined || !isUuid(conversationId)) return error(400, 'VALIDATION_FAILED');
+        if (active?.data.conversationId === conversationId) {
+          // DEV에서 처리 중인 발화만 1초 동안 CLOSING으로 모의한다. 재확인으로 종료 시각을 늦추지 않는다.
+          const processing = active.turns.some(turn => turn.processing);
+          const summaryStatus = active.turns.some(turn => turn.preview !== 'noSpeech') ? 'PENDING' : 'EMPTY';
+          endings.set(conversationId, { endedAt: now + (processing ? 1000 : 0), summaryStatus, pendingStartKey: active.key });
+          active = undefined;
+        }
+        const receipt = endings.get(conversationId);
+        if (!receipt) return error(403, home.availability.reason === 'OUTSIDE_SERVICE_HOURS'
+          ? 'SERVICE_HOURS_CLOSED' : 'CHILD_SESSION_REQUIRED');
+        if (now < receipt.endedAt) {
+          return json(202, { data: { conversationId, status: 'CLOSING' } }, { 'Retry-After': '1' });
+        }
+        const endedAt = new Date(receipt.endedAt + 9 * 3600_000).toISOString().replace('Z', '+09:00');
+        return json(200, { data: { conversationId, status: 'ENDED', endedAt, summaryStatus: receipt.summaryStatus } });
+      }
+      if (path.startsWith(start + '/')) {
+        const id = path.slice(start.length + 1).split('/')[0].toLowerCase();
+        const receipt = endings.get(id);
+        if (receipt) return error(409, now < receipt.endedAt ? 'CONVERSATION_CLOSING' : 'CONVERSATION_ENDED');
+        if (!active || id !== active.data.conversationId) return error(404, 'RESOURCE_NOT_FOUND');
+      }
       const uploadData = (conversationId: string, item: MockTurn) => {
         const { turnId, sequence, clientRequestId } = item;
         const blank = { turnId, sequence, clientRequestId, childText: null, childTextVisibility: 'OMITTED',
@@ -126,11 +173,14 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
         if (sample?.data.audio?.url === '/api/v1' + path) {
           if ((turn && turn.expiresAt <= Date.now()) || previewMode() === 'expired') return error(410, 'AUDIO_EXPIRED');
           if (previewMode() === 'unavailable') return error(404, 'RESOURCE_NOT_FOUND');
-          return previewAudio();
+          const owner = active;
+          const response = await previewAudio();
+          if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
+          return owner === active ? response : error(409, 'CONVERSATION_ENDED');
         }
       }
       if (method === 'POST' && path === start) {
-        if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');
+        if (home.availability.reason === 'OUTSIDE_SERVICE_HOURS') return error(403, 'SERVICE_HOURS_CLOSED');
         let key: string;
         try {
           if (typeof body !== 'string') return error(400, 'VALIDATION_FAILED');
@@ -140,12 +190,15 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
         } catch {
           return error(400, 'VALIDATION_FAILED');
         }
+        // Mock에서는 다른 대화의 CLOSING·ACTIVE보다 요청한 키의 종료 여부를 우선한다.
+        if (endedStartKeys.has(key)) return error(409, 'CONVERSATION_ENDED');
+        if (closing) return error(409, 'CONVERSATION_CLOSING');
         if (active) {
           if (active.key === key) return json(200, { data: active.data });
           const code = 'ACTIVE_CONVERSATION_EXISTS';
           return json(409, { error: { code, message: code, requestId, fields: [], activeConversationId: active.data.conversationId } });
         }
-        const conversationId = '33333333-3333-4333-8333-' + serviceDate.replace(/-/g, '') + '0001';
+        const conversationId = uuid.v4().toLowerCase();
         active = { key, turns: [], data: { conversationId, status: 'ACTIVE', serviceDate, startedAt: serverTime, scheduledEndAt: closesAt } };
         return json(201, { data: active.data }, { Location: '/api/v1' + start + '/' + conversationId });
       }

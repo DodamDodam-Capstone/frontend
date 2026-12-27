@@ -118,6 +118,14 @@ function observeAppState() {
 async function tap(name: string) {
   await userEvent.setup().press(await screen.findByRole('button', { name }));
 }
+const endConfirm = '마치고 홈으로';
+const endCancel = '계속 이야기하기';
+
+async function finishConversation() {
+  await tap('홈으로');
+  await tap(endConfirm);
+}
+
 
 async function doubleTap(name: string) {
   const button = screen.getByRole('button', { name });
@@ -169,6 +177,7 @@ async function openConversation(onUpload?: HandleRequest, onOther?: HandleReques
   expect(conversationId).toBeDefined();
   return {
     conversationId,
+    endPath: `${start}/${conversationId}/end`,
     path: `${start}/${conversationId}/turns`,
     uploads: () => requests.filter(r => r.method === 'POST' && r.path.endsWith('/turns')),
     statusGets: () => requests.filter(r => r.method === 'GET' && /\/turn(s|-requests)\//.test(r.path) && !r.path.endsWith('/audio')),
@@ -422,30 +431,42 @@ test('설정에서 허용한 뒤 같은 대화로 돌아와도 직접 눌러야 
   expect(device.start).toHaveBeenCalledTimes(1);
 });
 
-test.each(['홈으로', 'Android 뒤로', '백그라운드'])('녹음 중 %s 이탈은 전송 없이 정리하고 같은 대화를 다시 열 수 있다', async exit => {
-  const change = observeAppState();
+test.each(['홈으로', 'Android 뒤로', '이야기 마치기'])('녹음 중 %s 확인을 취소하면 같은 파일을 직접 보낼 때만 올린다', async exit => {
   if (exit === 'Android 뒤로') jest.replaceProperty(Platform, 'OS', 'android');
   const back = jest.spyOn(BackHandler, 'addEventListener');
+  const pressBack = () => act(() => { expect(back.mock.lastCall?.[1]({ type: 'hardwareBackPress', timeStamp: 0 })).toBe(true); });
   const device = recorder();
   const api = await openConversation();
   await tap(talk);
-  expect(screen.getByRole('button', { name: send })).toBeEnabled();
-  if (exit === 'Android 뒤로') {
-    await act(() => { expect(back.mock.lastCall?.[1]({ type: 'hardwareBackPress', timeStamp: 0 })).toBe(true); });
-  } else if (exit === '백그라운드') {
-    await change('background');
-    expect(screen.queryByText(/별이/, { includeHiddenElements: true })).not.toBeOnTheScreen();
-    await change('active');
-  } else {
-    await tap('홈으로');
-  }
+  if (exit === 'Android 뒤로') await pressBack();
+  else await tap(exit);
+  expect(device.stop).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('button', { name: endConfirm })).toBeEnabled();
+  expect(api.posts()).toEqual([start]);
+  if (exit === 'Android 뒤로') await pressBack();
+  else await tap(endCancel);
+  await advance(31000);
+  expect(screen.getByRole('button', { name: '보내기' })).toBeEnabled();
+  expect(device.start).toHaveBeenCalledTimes(1);
+  expect(await device.file.bytes()).toEqual(device.bytes);
+  expect(api.posts()).toEqual([start]);
+  await doubleTap('보내기');
+  await checkUpload(api, device.bytes);
+  await advance(700);
+  expect(device.file.size).toBe(0);
+  expect(device.stop).toHaveBeenCalledTimes(1);
+  expect(api.uploads()).toHaveLength(1);
+});
+
+test('녹음 중 기기 홈은 종료·전송 없이 정리하고 같은 대화를 복원한다', async () => {
+  const change = observeAppState();
+  const device = recorder();
+  const api = await openConversation();
+  await tap(talk);
+  await change('background');
+  expect(screen.queryByText(/별이/, { includeHiddenElements: true })).not.toBeOnTheScreen();
   expect(device.discard).toHaveBeenCalled();
-  if (exit !== '백그라운드') {
-    await change('background');
-    await change('active');
-    expect(api.posts()).toEqual([start]);
-    await tap('이어하기');
-  }
+  await change('active');
   expect(api.posts()).toEqual([start, start + '/' + api.conversationId + '/resume']);
   expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
   expect(device.start).toHaveBeenCalledTimes(1);
@@ -538,7 +559,7 @@ test('29.9초 자동 정지 후 30초 파일을 같은 자리의 보내기를 �
   expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
 });
 
-test('자동 정지 후 홈으로 나가면 보내지 않은 파일을 폐기하고 이어하기에서도 전송하지 않는다', async () => {
+test('자동 정지 후 종료 확인을 취소하면 보존하고 확정하면 미전송 파일을 폐기한다', async () => {
   const device = recorder(recording(30000));
   const api = await openConversation();
   await tap(talk);
@@ -546,9 +567,12 @@ test('자동 정지 후 홈으로 나가면 보내지 않은 파일을 폐기하
   await device.finish();
   expect(screen.getByRole('button', { name: '보내기' })).toBeEnabled();
   await tap('홈으로');
+  await tap(endCancel);
+  expect(screen.getByRole('button', { name: '보내기' })).toBeEnabled();
+  expect(await device.file.bytes()).toEqual(device.bytes);
+  await finishConversation();
   expect(device.file.size).toBe(0);
-  await tap('이어하기');
-  expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
+  expect(api.posts()).toEqual([start, api.endPath]);
   expect(api.uploads()).toHaveLength(0);
 });
 
@@ -578,7 +602,7 @@ test('처음 권한을 거절하면 확인 뒤에도 파일이나 요청을 만�
   expect(api.posts()).toEqual([start]);
 });
 
-test('정지 직후 홈으로 나가면 뒤늦게 받은 파일도 폐기하고 전송하지 않는다', async () => {
+test('정지 직후 종료를 확정하면 뒤늦게 받은 파일도 폐기하고 전송하지 않는다', async () => {
   const device = recorder();
   const stopped = deferred<{ file: VoiceFile; automatic: boolean }>();
   device.stop.mockReturnValueOnce(stopped.promise);
@@ -586,11 +610,11 @@ test('정지 직후 홈으로 나가면 뒤늦게 받은 파일도 폐기하고 
   await tap(talk);
   await tap(send);
   expect(device.stop).toHaveBeenCalledTimes(1);
-  await tap('홈으로');
+  await finishConversation();
   await act(() => stopped.resolve({ file: device.file, automatic: false }));
-  expect(await screen.findByRole('button', { name: '이어하기' })).toBeEnabled();
+  expect(await screen.findByRole('button', { name: '대화하기' })).toBeEnabled();
   expect(device.file.size).toBe(0);
-  expect(api.posts()).toEqual([start]);
+  expect(api.posts()).toEqual([start, api.endPath]);
 });
 
 test('녹음 정지와 자동 완료가 겹치면 이전 탭으로 보내지 않고 다음 보내기를 기다린다', async () => {
@@ -671,21 +695,28 @@ test.each(['정상', '단절'])('429 본문 %s 시 제한 해제 후 직접 보�
   expect(device.start).toHaveBeenCalledTimes(1);
 });
 
-test('보내는 중 홈으로 나간 뒤 늦은 201이 와도 이전 대화를 다시 열거나 두 번째 요청을 보내지 않는다', async () => {
+test('발화 전송 도중 종료 확정 후 늦은 201로 이전 내용·음성·입력을 되살리지 않는다', async () => {
   const device = recorder();
-  const api = await openConversation();
+  const late = deferred<Response>();
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  const api = await openConversation(() => late.promise);
   await tap(talk);
   await tap(send);
+  const key = await checkUpload(api, device.bytes);
   expect(screen.getByRole('button', { name: '보내는 중' })).toBeDisabled();
-  await tap('홈으로');
-  expect(await screen.findByRole('button', { name: '이어하기' })).toBeEnabled();
-  expect(await device.file.bytes()).toEqual(device.bytes);
-  await act(async () => { await jest.advanceTimersByTimeAsync(700); });
-  expect(screen.getByRole('button', { name: '이어하기' })).toBeEnabled();
+  await finishConversation();
+  expect(device.file.size).toBe(0);
+  await act(() => late.resolve(new Response(JSON.stringify({ data: {
+    turn: { ...answered, turnId, sequence: 1, clientRequestId: key },
+    audio: { url: '/api/v1' + api.path + '/' + turnId + '/audio', contentType: 'audio/mp4', expiresAt: new Date(Date.now() + 60000).toISOString() },
+  } }), { status: 201, headers: { 'Content-Type': 'application/json' } })));
+  await advance(32000);
+  expect(screen.queryByText(answered.replyText, hidden)).not.toBeOnTheScreen();
   expect(screen.queryByRole('button', { name: talk })).not.toBeOnTheScreen();
-  expect(api.posts()).toEqual([start, api.path]);
-  await tap('로그아웃');
-  expect(await screen.findByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  expect(play).not.toHaveBeenCalled();
+  expect(api.turnRequests()).toHaveLength(1);
+  expect(api.posts()).toEqual([start, api.path, api.endPath]);
+  expect(await screen.findByRole('button', { name: '대화하기' })).toBeEnabled();
   expect(device.file.size).toBe(0);
 });
 
@@ -745,6 +776,48 @@ const answered = {
 async function advance(ms: number) {
   await act(async () => { await jest.advanceTimersByTimeAsync(ms); });
 }
+
+test.each(['녹음', '종료 확인창', '전송', '종료 대기'])('KST 자정에 %s 중이면 내용을 가리고 늦은 응답·재생·재요청을 차단한다', async stage => {
+  jest.setSystemTime(Date.parse('2026-12-24T23:59:55+09:00'));
+  const device = recorder();
+  const late = deferred<Response>();
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  const api = await openConversation(() => late.promise, async (request, standard) => {
+    if (request.path.endsWith('/end')) {
+      return new Response(JSON.stringify({ data: { conversationId: request.path.split('/').at(-2), status: 'CLOSING' } }), {
+        status: 202, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Retry-After': '10' },
+      });
+    }
+    return standard(request);
+  });
+  await tap(talk);
+  if (stage === '전송') await tap(send);
+  if (stage === '종료 확인창') await tap('이야기 마치기');
+  if (stage === '종료 대기') {
+    await finishConversation();
+    expect(device.file.size).toBe(0);
+    expect(api.posts()).toEqual([start, api.endPath]);
+  }
+  const key = stage === '전송' ? await checkUpload(api, device.bytes) : undefined;
+  await advance(5000);
+  expect(screen.getByText('오늘 이야기는 여기까지예요')).toBeVisible();
+  expect(screen.queryByTestId('conversation-history', hidden)).toBeNull();
+  expect(screen.queryByRole('button', { name: /말하기|보내기|마치고 홈으로/ })).toBeNull();
+  if (stage === '녹음') expect(device.discard).toHaveBeenCalled();
+  else expect(device.file.size).toBe(0);
+  if (stage === '전송') {
+    await act(() => late.resolve(new Response(JSON.stringify({ data: {
+      turn: { ...answered, turnId, sequence: 1, clientRequestId: key }, audio: null,
+    } }), { status: 201, headers: { 'Content-Type': 'application/json' } })));
+  }
+  await advance(31000);
+  expect(api.posts()).toEqual(stage === '전송' ? [start, api.path] : stage === '종료 대기' ? [start, api.endPath] : [start]);
+  expect(api.statusGets()).toHaveLength(0);
+  expect(play).not.toHaveBeenCalled();
+  expect(screen.queryByText(answered.replyText, hidden)).toBeNull();
+  await tap('홈으로');
+  expect(await screen.findByText('오전 8시에 만나요')).toBeVisible();
+});
 
 test('202 후 1초와 다음 2초에만 조회하고 같은 발화의 답변을 한 번 전달한다', async () => {
   const device = recorder();
@@ -849,13 +922,13 @@ test.each(['홈 복귀', '계정 변경'])('상태 GET 중 %s 이후 도착한 �
   const key = await checkUpload(api, device.bytes);
   await advance(1000);
   expect(api.statusGets()).toHaveLength(1);
-  if (reason === '홈 복귀') await tap('홈으로');
+  if (reason === '홈 복귀') await finishConversation();
   else {
     await change('background');
     switched = true;
     await change('active');
   }
-  expect(await screen.findByRole('button', { name: '이어하기' })).toBeEnabled();
+  expect(await screen.findByRole('button', { name: reason === '홈 복귀' ? '대화하기' : '이어하기' })).toBeEnabled();
   await act(() => late.resolve(turnResponse({ ...answered, clientRequestId: key }, {
     url: '/api/v1' + api.path + '/' + turnId + '/audio', contentType: 'audio/mp4',
     expiresAt: new Date(Date.now() + 60000).toISOString(),
@@ -864,13 +937,13 @@ test.each(['홈 복귀', '계정 변경'])('상태 GET 중 %s 이후 도착한 �
   expect(screen.queryByText(answered.replyText, { includeHiddenElements: true })).not.toBeOnTheScreen();
   expect(play).not.toHaveBeenCalled();
   expect(api.turnRequests().map(r => r.method)).toEqual(['POST', 'GET']);
-  expect(api.posts()).toEqual([start, api.path]);
-  if (reason === '계정 변경') expect(device.file.size).toBe(0);
-  else expect(await device.file.bytes()).toEqual(device.bytes);
+  expect(api.posts()).toEqual(reason === '홈 복귀' ? [start, api.path, api.endPath] : [start, api.path]);
+  expect(device.file.size).toBe(0);
 });
 
 test('복원 GET의 404가 보류된 POST보다 먼저 와도 같은 키와 파일로 조회만 하고 최종 발화를 한 번 반영한다', async () => {
   const device = recorder();
+  const change = observeAppState();
   const post = deferred<Response>();
   let lookups = 0;
   const api = await openConversation(async () => post.promise, async (request, standard) => {
@@ -885,8 +958,8 @@ test('복원 GET의 404가 보류된 POST보다 먼저 와도 같은 키와 파�
   await tap(send);
   const key = await checkUpload(api, device.bytes);
   const lookup = start + '/' + api.conversationId + '/turn-requests/' + key;
-  await tap('홈으로');
-  await tap('이어하기');
+  await change('background');
+  await change('active');
   await advance(1000);
   expect(api.statusGets().map(r => r.path)).toEqual([lookup]);
   expect(screen.getByRole('button', { name: '확인하는 중' })).toBeDisabled();
@@ -1118,19 +1191,24 @@ test.each(['홈', '백그라운드', '비활성'])('아이만 표시된 시점�
   await fireEvent.press(screen.getByRole('button', { name: send }));
   await advance(700);
   expectChildFirst(exampleChild, exampleReply);
-  if (exit === '홈') await tap('홈으로');
+  if (exit === '홈') await finishConversation();
   else await change(exit === '비활성' ? 'inactive' : 'background');
   if (exit !== '비활성') {
     expect(screen.queryByText(exampleChild, hidden)).not.toBeOnTheScreen();
     expect(screen.queryByText(exampleReply, hidden)).not.toBeOnTheScreen();
   }
-  if (exit === '홈') await tap('이어하기');
-  else await change('active');
-  expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
-  expectExampleHistory(1);
+  if (exit === '홈') {
+    expect(await screen.findByRole('button', { name: '대화하기' })).toBeEnabled();
+    expect(api.posts()).toEqual([start, api.path, api.endPath]);
+  } else {
+    await change('active');
+    expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
+    expectExampleHistory(1);
+  }
   await advance(5000);
   expectNoTranscription();
-  expectExampleHistory(1);
+  if (exit !== '홈') expectExampleHistory(1);
+  else expect(screen.queryByText(exampleReply, hidden)).not.toBeOnTheScreen();
   expect(api.turnRequests().map(r => r.method)).toEqual(['POST']);
   expect(play).not.toHaveBeenCalled();
   expect(player.playGreeting).toHaveBeenCalledTimes(1);
@@ -1197,6 +1275,7 @@ test('처리 중 공개된 아이 문장은 답변보다 먼저 한 번만 표�
 test('DEV 지연 미리보기에서만 202를 조회해 새 답변을 한 번 읽고, 이어하기에서는 중복 재생하지 않는다', async () => {
   process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
   process.env.EXPO_PUBLIC_TURN_PREVIEW = 'delayed';
+  const change = observeAppState();
   const device = recorder();
   const playing = deferred<'finished'>();
   const play = jest.spyOn(player, 'playReply').mockReturnValue(playing.promise);
@@ -1226,8 +1305,8 @@ test('DEV 지연 미리보기에서만 202를 조회해 새 답변을 한 번 �
   expect(screen.getByRole('button', { name: talk })).toBeEnabled();
   expectExampleHistory(1);
   const before = api.turnRequests();
-  await tap('홈으로');
-  await tap('이어하기');
+  await change('background');
+  await change('active');
   await advance(31000);
   expectExampleHistory(1);
   expect(api.turnRequests()).toEqual(before);
@@ -1262,10 +1341,16 @@ test.each(['진행 중', '키 404'])('자동 조회 종료 후 다시 확인 결
   expect(screen.getByRole('button', { name: '다시 확인' })).toBeEnabled();
   expect(screen.queryByRole('button', { name: '다시 말하기' })).not.toBeOnTheScreen();
   expect(await device.file.bytes()).toEqual(device.bytes);
-  await tap('홈으로');
+  await tap('마치기');
+  expect(screen.queryByRole('button', { name: '다시 확인' })).not.toBeOnTheScreen();
+  await tap(endCancel);
+  expect(screen.getByRole('button', { name: '다시 확인' })).toBeEnabled();
+  await tap('마치기');
+  await tap(endConfirm);
   await advance(31000);
   expect(api.statusGets()).toHaveLength(automatic + 1);
-  expect(api.posts()).toEqual([start, api.path]);
+  expect(api.posts()).toEqual([start, api.path, api.endPath]);
+  expect(device.file.size).toBe(0);
   expect(device.start).toHaveBeenCalledTimes(1);
 });
 
@@ -1274,6 +1359,7 @@ test.each([
   ['키 포함', 'OMITTED', 'REDACTED'], ['키 생략', 'REDACTED', 'OMITTED'],
   ['키 포함', 'OMITTED', 'OMITTED'], ['키 생략', 'REDACTED', 'REDACTED'],
 ])('유실 뒤 복원한 발화에 키 조회 결과를 한 번만 적용한다 (%s, 아이 %s, 답변 %s)', async (mode, child, reply) => {
+  const change = observeAppState();
   const device = recorder();
   const childText = child === 'VISIBLE' ? '아이 원문' : child === 'REDACTED' ? '아이 대체문' : null;
   const replyText = reply === 'VISIBLE' ? '답변 원문' : reply === 'REDACTED' ? '답변 대체문' : null;
@@ -1297,8 +1383,8 @@ test.each([
   await tap(talk);
   await tap(send);
   key = await checkUpload(api, device.bytes);
-  await tap('홈으로');
-  await tap('이어하기');
+  await change('background');
+  await change('active');
   // 유실 건은 복원 목록에 요청 키가 있어도 해당 키로 먼저 확인한다.
   expect(screen.getByRole('button', { name: '확인하는 중' })).toBeDisabled();
   expect(await device.file.bytes()).toEqual(device.bytes);
@@ -1350,6 +1436,7 @@ test('조회 중 대화가 종료 처리되면 홈을 다시 읽고 녹음·조�
 });
 
 test('DEV walkthrough 6회에서 조회·수동 확인·재녹음이 섞여도 보낸 횟수만큼만 새 키를 쓴다', async () => {
+  const change = observeAppState();
   process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
   process.env.EXPO_PUBLIC_TURN_PREVIEW = 'walkthrough';
   const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
@@ -1412,8 +1499,8 @@ test('DEV walkthrough 6회에서 조회·수동 확인·재녹음이 섞여도 �
   }
   const beforeResume = api.turnRequests();
   expect(api.statusGets()).toHaveLength(9);
-  await tap('홈으로');
-  await tap('이어하기');
+  await change('background');
+  await change('active');
   expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
   await advance(31000);
   expectExampleHistory(5);
@@ -1425,7 +1512,8 @@ test('DEV walkthrough 6회에서 조회·수동 확인·재녹음이 섞여도 �
   expect(globalThis.fetch).not.toHaveBeenCalled();
 });
 
-test('수동 확인 GET 도중 홈 이탈 후 같은 발화를 이어도 직접 다시 확인하기 전까지 조회하지 않는다', async () => {
+test('수동 확인 GET 도중 앱을 전환하면 복귀 후 직접 다시 확인하기 전까지 조회하지 않는다', async () => {
+  const change = observeAppState();
   const device = recorder();
   const stale = deferred<Response>();
   let calls = 0;
@@ -1449,8 +1537,8 @@ test('수동 확인 GET 도중 홈 이탈 후 같은 발화를 이어도 직접 
   await tap('다시 확인');
   expect(api.statusGets()).toHaveLength(2);
   expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
-  await tap('홈으로');
-  await tap('이어하기');
+  await change('background');
+  await change('active');
   await advance(5000);
   expect(api.statusGets()).toHaveLength(2);
   await act(() => stale.resolve(turnResponse({ ...answered, replyText: '이전 방문의 답변' })));
@@ -1465,7 +1553,8 @@ test('수동 확인 GET 도중 홈 이탈 후 같은 발화를 이어도 직접 
   expect(api.posts()).toEqual([start, api.path, start + '/' + api.conversationId + '/resume']);
 });
 
-test.each(['기본', 'voice'])('%s DEV에서 전송 중 홈 이탈 후 기존 키로 접수를 확인하고 다시 녹음할 수 있다', async mode => {
+test.each(['기본', 'voice'])('%s DEV에서 전송 중 앱 전환 후 기존 키로 접수를 확인하고 다시 녹음할 수 있다', async mode => {
+  const change = observeAppState();
   if (mode === 'voice') process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
   const first = recorder();
   const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
@@ -1476,12 +1565,12 @@ test.each(['기본', 'voice'])('%s DEV에서 전송 중 홈 이탈 후 기존 �
   await tap(send);
   const key = await checkUpload(api, first.bytes);
   expect(screen.getByRole('button', { name: '보내는 중' })).toBeDisabled();
-  await tap('홈으로');
+  await change('background');
   expectNoTranscription();
   await advance(1000);
   expect(api.statusGets()).toHaveLength(0);
   expect(await first.file.bytes()).toEqual(first.bytes);
-  await tap('이어하기');
+  await change('active');
   await advance(5000);
   expect(screen.getByRole('button', { name: talk })).toBeEnabled();
   const lookup = start + '/' + api.conversationId + '/turn-requests/' + key;
@@ -1495,11 +1584,13 @@ test.each(['기본', 'voice'])('%s DEV에서 전송 중 홈 이탈 후 기존 �
   await tap(talk);
   expect(next.start).toHaveBeenCalledTimes(1);
   expect(screen.getByRole('button', { name: send })).toBeEnabled();
-  await tap('홈으로');
+  await change('background');
+  expect(next.discard).toHaveBeenCalled();
   expect(api.posts()).toEqual([start, api.path, start + '/' + api.conversationId + '/resume']);
 });
 
 test.each(['이탈', '유지'])('CSRF 명시 거절 뒤 토큰 갱신 대기 중 화면 %s 시 중복 전송하지 않는다', async action => {
+  const change = observeAppState();
   const device = recorder();
   const refresh = deferred<void>();
   let rejected = false;
@@ -1520,13 +1611,13 @@ test.each(['이탈', '유지'])('CSRF 명시 거절 뒤 토큰 갱신 대기 중
   const key = await checkUpload(api, device.bytes);
   expect(refreshCalls).toBe(1);
   if (action === '이탈') {
-    await tap('홈으로');
+    await change('background');
     expect(device.file.size).toBe(0);
   }
   await act(() => refresh.resolve());
   expect(api.uploads()).toHaveLength(1);
   if (action === '이탈') {
-    await tap('이어하기');
+    await change('active');
     expect(screen.queryByRole('button', { name: '확인하는 중' })).not.toBeOnTheScreen();
     expect(device.file.size).toBe(0);
     expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
@@ -1550,6 +1641,7 @@ test.each(['이탈', '유지'])('CSRF 명시 거절 뒤 토큰 갱신 대기 중
 test.each([
   ['동일', 'SUCCEEDED'], ['동일', 'FAILED'], ['다른', 'SUCCEEDED'], ['다른', 'FAILED'],
 ])('202 후 이어하기에서 %s 발화를 %s로 복원하면 일치하는 발화의 잠금과 파일만 해제한다', async (match, status) => {
+  const change = observeAppState();
   const device = recorder();
   const api = await openConversation(processing, async (request, standard) => {
     const response = await standard(request);
@@ -1567,9 +1659,9 @@ test.each([
   await tap(talk);
   await tap(send);
   expect(await screen.findByRole('button', { name: '생각하는 중' })).toBeDisabled();
-  await tap('홈으로');
+  await change('background');
   expect(await device.file.bytes()).toEqual(device.bytes);
-  await tap('이어하기');
+  await change('active');
   expect(await screen.findByLabelText('아이, 시험 질문')).toBeVisible();
   if (match === '동일') {
     expect(screen.getByRole('button', { name: talk })).toBeEnabled();
@@ -1667,10 +1759,16 @@ test.each([
   expect(api.turnRequests()).toHaveLength(1);
 });
 
-test.each(['202', '응답 유실'])('%s이면 홈에서 조회를 멈추고 이어하기에서 동일한 발화만 조회하며 원본·키를 보존한다', async kind => {
+test.each(['202', '응답 유실'])('%s이면 배경에서 조회를 멈추고 복귀 시 동일한 발화만 조회하며 원본·키를 보존한다', async kind => {
+  const change = observeAppState();
+  let sessionFailure = false;
   const device = recorder();
   const controllers = jest.spyOn(voiceController, 'createVoiceController');
   const api = await openConversation(kind === '202' ? processing : lostResponse, async (request, standard) => {
+    if (sessionFailure && request.path === '/auth/me') {
+      sessionFailure = false;
+      throw new TypeError('offline');
+    }
     if (request.path.endsWith('/' + turnId)) return turnResponse({ status: 'PROCESSING' });
     if (request.path.includes('/turn-requests/')) return voiceError(404, 'RESOURCE_NOT_FOUND');
     return standard(request);
@@ -1680,11 +1778,11 @@ test.each(['202', '응답 유실'])('%s이면 홈에서 조회를 멈추고 이�
   const key = await checkUpload(api, device.bytes);
   const name = kind === '202' ? '생각하는 중' : '확인하는 중';
   expect(await screen.findByRole('button', { name })).toBeDisabled();
-  await tap('홈으로');
+  await change('background');
   await advance(5000);
   expect(api.statusGets()).toHaveLength(0);
   expect(await device.file.bytes()).toEqual(device.bytes);
-  await tap('이어하기');
+  await change('active');
   expect(await screen.findByRole('button', { name })).toBeDisabled();
   await advance(9500);
   const lookup = kind === '202' ? api.path + '/' + turnId : start + '/' + api.conversationId + '/turn-requests/' + key;
@@ -1698,7 +1796,12 @@ test.each(['202', '응답 유실'])('%s이면 홈에서 조회를 멈추고 이�
     : { kind: 'lost', network: true });
   expect(await device.file.bytes()).toEqual(device.bytes);
   expect(device.start).toHaveBeenCalledTimes(1);
-  await tap('홈으로');
+  // 세션 재확인 실패 후 홈에서 로그아웃하면 아직 확인되지 않은 원본도 지운다.
+  sessionFailure = true;
+  await change('background');
+  await change('active');
+  await tap('다시 시도');
+  expect(await device.file.bytes()).toEqual(device.bytes);
   await tap('로그아웃');
   expect(await screen.findByRole('header', { name: '보호자 로그인' })).toBeVisible();
   expect(device.file.size).toBe(0);
@@ -1758,7 +1861,7 @@ test('네이티브 multipart 직렬화에서 파일 바이트와 요청 UUID가 
   }
 });
 
-test('녹음 시험은 직접 보낸 뒤에만 재생하고 두 발화의 순서를 홈·앱 복귀에도 유지한다', async () => {
+test('녹음 시험은 직접 보낸 뒤에만 재생하고 두 발화의 순서를 종료 취소와 앱 복귀 후에도 유지한다', async () => {
   process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
   const change = observeAppState();
   const first = recorder();
@@ -1812,7 +1915,7 @@ test('녹음 시험은 직접 보낸 뒤에만 재생하고 두 발화의 순서
   expectExampleHistory(2);
   expect(screen.getAllByText('별이야, 오늘 만나서 반가워!', { includeHiddenElements: true })).toHaveLength(1);
   await tap('홈으로');
-  await tap('이어하기');
+  await tap(endCancel);
   expectExampleHistory(2);
   await change('background');
   await change('active');
@@ -1860,10 +1963,10 @@ test.each(['AI_TIMEOUT', 'STT_NO_SPEECH', 'AI_UPSTREAM_FAILED'])('200 FAILED %s�
 });
 
 // 실제 replyPlayer와 iOS 세션 해제 Promise를 연결하고, 네이티브 경계만 제어한다.
-test.each(['인사 비활성', '답변 비활성', '답변 만료', '홈 재진입', '배경 복귀', '인사 해제 실패', '답변 해제 시간 초과'])(
+test.each(['인사 비활성', '답변 비활성', '답변 만료', '인사 배경 복귀', '배경 복귀', '인사 해제 실패', '답변 해제 시간 초과'])(
   'iOS %s 후 정리 중에는 빠른 복귀와 연타로도 녹음할 수 없다', async reason => {
     jest.replaceProperty(Platform, 'OS', 'ios');
-    const greeting = reason.startsWith('인사') || reason === '홈 재진입';
+    const greeting = reason.startsWith('인사');
     const expired = reason === '답변 만료';
     const change = observeAppState();
     const release = deferred<void>();
@@ -1901,8 +2004,7 @@ test.each(['인사 비활성', '답변 비활성', '답변 만료', '홈 재진�
     await act(() => notify({ isLoaded: true, playing: true }));
     expect(screen.getByRole('button', { name: '도담이가 말해요' })).toBeDisabled();
     if (expired) await act(async () => { await jest.advanceTimersByTimeAsync(60000); });
-    else if (reason === '홈 재진입') { await tap('홈으로'); await tap('이어하기'); }
-    else await change(reason === '배경 복귀' ? 'background' : 'inactive');
+    else await change(reason.endsWith('배경 복귀') ? 'background' : 'inactive');
     expect(setIsAudioActiveAsync).toHaveBeenCalledWith(false);
     expect(native.release).toHaveBeenCalledTimes(1);
     await change('active');

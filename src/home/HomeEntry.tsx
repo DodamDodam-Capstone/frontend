@@ -97,7 +97,6 @@ export function HomeEntry({
 
   const load = useCallback(async (action: 'enter' | 'refresh' | 'retry' = 'enter') => {
     if (!childId || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
-    const returning = action === 'enter' ? takeConversationReturn?.(visit) : undefined;
     const retryAt = getHomeRetryAt(visit);
     // 429는 기한이 지나도 같은 계정·아이의 명시적인 재시도에서만 해제한다.
     if (retryAt !== undefined) {
@@ -107,6 +106,7 @@ export function HomeEntry({
       }
       rememberHomeRetry(visit, undefined);
     }
+    const returning = action !== 'refresh' ? takeConversationReturn?.(visit) : undefined;
     const aborter = new AbortController();
     request.current = aborter;
     const isCurrent = () => request.current === aborter && isHomeVisitCurrent(visit);
@@ -138,7 +138,19 @@ export function HomeEntry({
         registrationEntrancePending.current = false;
         setState({ kind: 'ready', data, refreshAt: receivedAt + delay, talkUntil, talkLocked, animateRegistrationEntry: enterWithFade });
         const conversationId = data.activeConversationId;
-        if (returning?.returnIntent && conversationId && talkUntil !== undefined && !talkLocked
+        const ending = returning?.scope.ending;
+        if (returning && ending) {
+          if (data.availability.reason === 'OUTSIDE_SERVICE_HOURS' || returning.scope.serviceDate !== data.availability.serviceDate
+            || (conversationId && conversationId.toLowerCase() !== ending.conversationId)) {
+            returning.scope.ending = undefined;
+            return;
+          }
+          // CLOSING에는 활성 ID가 없을 수 있다. 이전에 확정한 종료 의사만 복원한다.
+          ending.deadline = Math.min(ending.deadline, sentAt + delay - 999);
+          opened.current = true;
+          setConversation(returning);
+          setDestination({ route: HOME_DESTINATIONS.conversation, childId, intent: 'resume', conversationId: ending.conversationId });
+        } else if (returning?.returnIntent && conversationId && talkUntil !== undefined && !talkLocked
           && returning.scope.serviceDate === data.availability.serviceDate
           && returning.returnIntent.conversationId === conversationId.toLowerCase()
           && monotonicNow() < returning.returnIntent.deadline) {
@@ -216,11 +228,11 @@ export function HomeEntry({
   useEffect(() => {
     if (blocked || (!destination && !returnPhase) || Platform.OS !== 'android') return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (destination) backToHome(true);
+      if (destination && !conversation?.scope.back?.()) backToHome(true);
       return true;
     });
     return () => subscription.remove();
-  }, [backToHome, blocked, destination, returnPhase]);
+  }, [backToHome, blocked, conversation, destination, returnPhase]);
 
   function open(next: HomeDestination) {
     if (blocked || returnPhase || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
@@ -251,7 +263,8 @@ export function HomeEntry({
   // 요청 중에는 민감한 화면 트리를 제거하되 현재 방문의 목적지와 조회 결과는 유지한다.
   if (logoutPending) return null;
 
-  const deadline = state.kind === 'ready' ? state.talkUntil : undefined;
+  // CLOSING 복귀에서도 안내가 끝날 때까지 같은 화면을 유지한다. 실제 요청 기한은 이전 값으로 제한한다.
+  const deadline = state.kind === 'ready' ? state.talkUntil ?? state.refreshAt : undefined;
   const renderConversation = conversation && destination?.route === HOME_DESTINATIONS.conversation
     && state.kind === 'ready' && deadline !== undefined
     ? (layout: ConversationLayout, opening?: Animated.Value) => (

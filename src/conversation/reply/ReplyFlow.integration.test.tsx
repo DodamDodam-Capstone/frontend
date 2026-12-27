@@ -92,7 +92,7 @@ test.each([['development', 'real'], ['test', 'mock'], ['production', 'real']])('
   expect(previewMode()).toBeUndefined();
 });
 
-test.each(['home', 'inactive', 'background', 'finished'])('%s에서 스피커 표시와 재생을 정리하며 이어하기에서는 다시 재생하지 않는다', async action => {
+test.each(['home', 'inactive', 'background', 'finished'])('%s에서 스피커 표시와 재생을 정리하고 늦은 이벤트를 무시한다', async action => {
   let controls!: Parameters<typeof player.playReply>[1];
   let finish!: () => void;
   const play = jest.spyOn(player, 'playReply').mockImplementation((_, listener) => {
@@ -123,9 +123,15 @@ test.each(['home', 'inactive', 'background', 'finished'])('%s에서 스피커 �
     await change('active');
   }
   if (action === 'home' || action === 'background') {
-    if (action === 'home') await press('홈으로');
+    if (action === 'home') {
+      await press('홈으로');
+      await press('마치고 홈으로');
+    }
     expect(controls.signal.aborted).toBe(true);
-    if (action === 'home') await press('이어하기');
+    if (action === 'home') {
+      expect(await screen.findByRole('button', { name: '대화하기' })).toBeEnabled();
+      expect(screen.queryByText(reply, { includeHiddenElements: true })).toBeNull();
+    }
     else expect(await screen.findByRole('header', { name: '오늘의 이야기' })).toBeVisible();
   } else {
     expect(screen.getByRole('button', { name: '준비 중' })).toBeDisabled();

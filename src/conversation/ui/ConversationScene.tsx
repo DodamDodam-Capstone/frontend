@@ -1,4 +1,5 @@
 import { Image as Icon } from 'expo-image';
+import type { Ref } from 'react';
 import { Image, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 
 import { AppText } from '../../components/AppText';
@@ -19,14 +20,14 @@ const thinkingPose = require('../../../assets/images/conversation-motion/dodami-
 const now = () => performance.now();
 const finish = require('./assets/end.svg');
 
-type Props = { recording?: boolean; thinking?: boolean; layout: ConversationLayout; opening: boolean; showHome: boolean; greeting?: string; line?: string; announceLine?: boolean; liveLine?: boolean; onHome: () => void };
+type Props = { recording?: boolean; thinking?: boolean; layout: ConversationLayout; opening: boolean; showHome: boolean; greeting?: string; line?: string; announceLine?: boolean; liveLine?: boolean; onHome: () => void; homeRef?: Ref<View>; farewell?: boolean };
 
-export function ConversationScene({ recording, thinking, layout, opening, showHome, greeting, line, announceLine, liveLine, onHome }: Props) {
+export function ConversationScene({ recording, thinking, layout, opening, showHome, greeting, line, announceLine, liveLine, onHome, homeRef, farewell }: Props) {
   const { scale, panelLeft, centerX, feet, size, top, large, gap } = layout;
   const bubbleWidth = Math.min((large ? 506 : 420) * scale, 2 * (panelLeft - centerX - 12 * scale));
   return (
     <View style={{ width: panelLeft, opacity: opening ? 0 : 1 }} aria-hidden={opening}>
-      {showHome && <Pressable accessibilityRole="button" accessibilityLabel="홈으로" onPress={onHome}
+      {showHome && <Pressable ref={homeRef} accessibilityRole="button" accessibilityLabel="홈으로" onPress={onHome}
         style={({ pressed }) => [styles.home, {
           top, left: 34 * scale, paddingHorizontal: 12 * scale, paddingVertical: 6 * scale,
           minWidth: Math.max(96, 126 * scale), minHeight: Math.max(48, 48 * scale), opacity: pressed ? 0.8 : 1,
@@ -49,16 +50,17 @@ export function ConversationScene({ recording, thinking, layout, opening, showHo
           <Icon accessible={false} testID={thinking ? 'conversation-thinking' : 'conversation-listening'}
             source={thinking ? thinkingPose : listening} autoplay={false} useAppleWebpCodec={false}
             contentFit="contain" placeholder={neutral} placeholderContentFit="contain" style={{ width: size, height: size }} />
-        ) : <Image accessible={false} testID="conversation-pose" source={greeting ? hello : neutral} resizeMode="contain" fadeDuration={0}
+        ) : <Image accessible={false} testID="conversation-pose" source={greeting || farewell ? hello : neutral} resizeMode="contain" fadeDuration={0}
           style={{ width: size, height: size }} />}
       </View>
     </View>
   );
 }
 
-export function ConversationControls({ scale, waitPhase, obscured, voice, reply, reduceMotion }: {
+export function ConversationControls({ scale, waitPhase, obscured, voice, reply, reduceMotion, onEnd, endRef }: {
   scale: number; waitPhase?: TurnRecoveryView['phase']; obscured: boolean;
   voice?: VoiceControls; reply?: ReplyState; reduceMotion: boolean;
+  onEnd?: () => void; endRef?: Ref<View>;
 }) {
   const seconds = useRetrySeconds(voice?.retryAt, now);
   const hint = voice?.phase === 'recording' ? '말을 마치면 아래 버튼을 한 번 눌러 줘.'
@@ -100,11 +102,17 @@ export function ConversationControls({ scale, waitPhase, obscured, voice, reply,
             voice={voice} loadingReply={reply?.phase === 'loading'} reduceMotion={reduceMotion} />
         )}
         <View style={styles.side}>
-          <View accessible accessibilityRole="button" accessibilityLabel="이야기 마치기" accessibilityState={{ disabled: true }}
-            style={[styles.circle, styles.end, { minHeight: endSize, width: endSize, marginRight: 6 * scale }]}>
-            <Icon accessible={false} testID="conversation-end-icon" source={finish} style={{ width: 32 * scale, height: 32 * scale }} />
-            <AppText style={[styles.bold, styles.disabled, { fontSize: 14 * scale }]}>이야기 마치기</AppText>
-          </View>
+          <Pressable ref={endRef} accessibilityRole="button" accessibilityLabel="이야기 마치기"
+            disabled={!onEnd || obscured} accessibilityState={{ disabled: !onEnd || obscured }} onPress={onEnd}
+            style={({ pressed }) => [styles.circle, styles.end, onEnd && styles.enabled, {
+              minHeight: endSize, width: endSize, marginRight: 6 * scale, opacity: pressed ? 0.8 : 1,
+            }]}>
+            <Icon accessible={false} testID="conversation-end-icon" source={finish} tintColor={onEnd ? '#783D09' : undefined}
+              style={{ width: 32 * scale, height: 32 * scale }} />
+            <AppText style={[styles.bold, onEnd ? styles.finish : styles.disabled, { fontSize: 14 * scale, lineHeight: 18 * scale }]}>
+              이야기 마치기
+            </AppText>
+          </Pressable>
         </View>
       </View>
     </View>
@@ -131,5 +139,7 @@ const styles = StyleSheet.create({
   circle: { backgroundColor: '#EDE8DE', borderRadius: 150, alignItems: 'center', justifyContent: 'center',
     gap: 8, paddingVertical: 6, paddingHorizontal: 3 },
   end: { gap: 6 },
+  enabled: { backgroundColor: '#FFF0D2' },
+  finish: { color: '#783D09' },
   disabled: { color: '#72695B' },
 });

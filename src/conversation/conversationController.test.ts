@@ -72,7 +72,11 @@ it('409는 지정한 ID만 복원하고 처리 중인 대화만 후속 결과를
   const receivers = ['recording', 'polling', 'playback'].map(() => jest.fn());
   receivers.forEach(stop => flow.signal.addEventListener('abort', stop));
   jest.advanceTimersByTime(60000);
-  expect(flow.getSnapshot()).toEqual({ phase: 'stopped', status: 'CLOSING' });
+  expect(flow.getSnapshot()).toEqual({ phase: 'checking' });
+  expect(flow.end.getSnapshot().phase).toBe('midnight');
+  expect(options.onHome).not.toHaveBeenCalled();
+  flow.end.getSnapshot().onHome();
+  expect(flow.getSnapshot()).toEqual({ phase: 'stopped', status: undefined });
   expect(flow.accepts(conversationId, turnId)).toBe(false);
   receivers.forEach(stop => expect(stop).toHaveBeenCalledTimes(1));
   expect(options.onHome).toHaveBeenCalledTimes(1);
@@ -100,6 +104,59 @@ it.each(['transport', 'server', 'invalid'])('시작 결과 불명 %s에서 빈 �
   await next.retry();
   expect(calls.mock.calls.map(([, init]) => init.method)).toEqual(['POST', 'GET', 'GET', 'POST']);
   expect(next.getSnapshot()).toMatchObject({ phase: 'active', greeting: undefined, conversationId });
+});
+
+it('유실된 시작을 빈 홈 확인 뒤 재시도해 409 ENDED가 확정되면 다음 사용자 선택에만 새 키를 발급한다', async () => {
+  let starts = 0;
+  const { flow, options, calls } = setup(async url => {
+    if (url.endsWith('/home')) return json({ data: home });
+    starts++;
+    if (starts === 1) throw new TypeError('offline');
+    if (starts === 2) return error(409, 'CONVERSATION_ENDED');
+    return json({ data }, 201);
+  });
+  await flow.begin();
+  const key = options.scope.startKey;
+  expect(key).toEqual(expect.any(String));
+  expect(options.scope.uncertain).toBe(true);
+  await flow.retry();
+  expect(flow.getSnapshot().phase).toBe('retryStart');
+  expect(options.scope.startKey).toBe(key);
+  await flow.retry();
+  expect(calls.mock.calls[2][1].body).toBe(calls.mock.calls[0][1].body);
+  expect(flow.getSnapshot()).toEqual({ phase: 'stopped', status: 'ENDED' });
+  expect(options.onHome).toHaveBeenCalledTimes(1);
+  await jest.advanceTimersByTimeAsync(5000);
+  await flow.retry();
+  expect(starts).toBe(2);
+  expect(options.scope.uncertain).toBe(false);
+  expect(options.scope.startKey).toBeUndefined();
+  const next = createConversationController(options);
+  await next.begin();
+  expect(next.getSnapshot().phase).toBe('active');
+  expect(starts).toBe(3);
+  const nextKey = JSON.parse(String(calls.mock.calls[3][1].body)).clientRequestId;
+  expect(nextKey).toEqual(expect.any(String));
+  expect(nextKey).not.toBe(key);
+  next.stop();
+});
+
+it.each(['key', 'visit', 'auth', 'check'])('409 ENDED가 현재 시작의 응답이 아니면 시작 키를 보존한다 · %s', async reason => {
+  const { promise, resolve } = pendingResponse();
+  const scope: ConversationScope = { serviceDate, startKey: requestId, uncertain: reason === 'check' };
+  const { flow, options, calls } = setup(async () => promise, null, scope);
+  const work = reason === 'check' ? flow.begin().then(() => flow.retry()) : flow.begin();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(calls.mock.calls[0][1].method).toBe(reason === 'check' ? 'GET' : 'POST');
+  if (reason === 'key') scope.startKey = turnId;
+  if (reason === 'visit') flow.stop();
+  if (reason === 'auth') options.client.discardRequestContexts();
+  resolve(error(409, 'CONVERSATION_ENDED'));
+  await work;
+  expect(scope).toMatchObject({ startKey: reason === 'key' ? turnId : requestId, uncertain: true });
+  expect(calls).toHaveBeenCalledTimes(1);
+  if (reason !== 'check') expect(options.onHome).not.toHaveBeenCalled();
+  flow.stop();
 });
 
 it('시작 429는 홈을 경유해도 기한 이후 직접 재시도해야 한다', async () => {
@@ -1188,4 +1245,456 @@ it.each(['일치', '기한', '다른 키', '다른 순번'])('두 번째 복원�
       : { canInput: false, recovery: { dialog: 'unknown' } });
   }
   next.stop();
+});
+
+describe('SCRUM-141 사용자 종료와 대화 보호', () => {
+  const closing = { conversationId, status: 'CLOSING' };
+  const ended = { conversationId, status: 'ENDED', endedAt: startedAt, summaryStatus: 'EMPTY' };
+  type Flow = ReturnType<typeof createConversationController>;
+  function confirm(flow: Flow) {
+    flow.end.getSnapshot().onOpen();
+    const question = flow.end.getSnapshot();
+    expect(question.phase).toBe('confirm');
+    question.onConfirm();
+    question.onConfirm();
+  }
+
+  it('뒤로는 확인과 취소만 처리하고 이전 확인창의 콜백은 새 창에서 동작하지 않는다', async () => {
+    const { flow, options, calls } = setup(async () => json({ data }, 201));
+    expect(flow.end.back()).toBe(false);
+    await flow.begin();
+    const active = flow.getSnapshot();
+    expect(options.scope.back?.()).toBe(true);
+    const old = flow.end.getSnapshot();
+    expect(old.phase).toBe('confirm');
+    expect(options.scope.back?.()).toBe(true);
+    expect(flow.end.getSnapshot().phase).toBe('idle');
+    expect(flow.getSnapshot()).toBe(active);
+    options.scope.back?.();
+    old.onConfirm();
+    old.onCancel();
+    expect(flow.end.getSnapshot().phase).toBe('confirm');
+    flow.stop();
+    flow.end.getSnapshot().onConfirm();
+    expect(options.scope.back).toBeUndefined();
+    expect(options.scope.ending).toBeUndefined();
+    expect(calls).toHaveBeenCalledTimes(1);
+  });
+
+  it('확정 순간에 발화와 조회를 폐기한다. 202 재확인은 같은 ID에 한 번씩만 전송한다', async () => {
+    let count = 0;
+    const { options, calls } = setup(async url => {
+      if (url.endsWith('/resume')) return json({ data: resumed });
+      if (++count === 1) return json({ data: closing }, 202, { 'Retry-After': '2' });
+      return json({ data: ended });
+    }, conversationId);
+    const flow = createConversationController({ ...options, devMock: true });
+    await flow.begin();
+    flow.panelReady();
+    expect(options.scope.presented).toBeDefined();
+    confirm(flow);
+    expect(flow.signal.aborted).toBe(true);
+    expect(flow.getSnapshot()).toEqual({ phase: 'checking' });
+    expect(flow.accepts(conversationId)).toBe(false);
+    expect(options.scope.presented).toBeUndefined();
+    expect(options.scope.voice).toBeUndefined();
+    expect(options.scope.back?.()).toBe(true);
+    await jest.advanceTimersByTimeAsync(1999);
+    expect(flow.end.getSnapshot()).toMatchObject({ phase: 'closing', retryAt: 2000 });
+    expect(calls).toHaveBeenCalledTimes(2);
+    flow.setInactive(true);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(calls).toHaveBeenCalledTimes(2);
+    flow.setInactive(false);
+    flow.setInactive(false);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(calls.mock.calls.slice(1).map(([url, init]) => [url.endsWith('/' + conversationId + '/end'), init.method, init.body]))
+      .toEqual([[true, 'POST', undefined], [true, 'POST', undefined]]);
+    expect(options.onHome).toHaveBeenCalledTimes(1);
+    expect(options.scope.ending).toBeUndefined();
+    expect(flow.getSnapshot()).toEqual({ phase: 'stopped', status: 'ENDED' });
+  });
+
+  it.each(['lost', 'invalid', 'limited', 'missing'])('%s에는 자동 반복하지 않고 수동 1회만 허용한다', async reason => {
+    let count = 0;
+    const { flow, options, calls } = setup(async url => {
+      if (!url.endsWith('/end')) return json({ data }, 201);
+      if (++count > 1) return json({ data: ended });
+      if (reason === 'lost') throw Error('offline');
+      if (reason === 'invalid') return json({ data: closing }, 202);
+      return error(429, 'RATE_LIMITED', {}, reason === 'limited' ? { 'Retry-After': '2' } : {});
+    });
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(0);
+    const retry = flow.end.getSnapshot();
+    expect(retry.phase).toBe(['lost', 'invalid'].includes(reason) ? 'unavailable' : 'limited');
+    if (reason === 'limited') {
+      await jest.advanceTimersByTimeAsync(1999);
+      retry.onCheck();
+      expect(calls).toHaveBeenCalledTimes(2);
+    } else expect(retry.retryAt).toBeUndefined();
+    await jest.advanceTimersByTimeAsync(10000);
+    expect(calls).toHaveBeenCalledTimes(2);
+    retry.onCheck();
+    retry.onCheck();
+    expect(flow.end.getSnapshot().phase).toBe('lost');
+    await jest.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveBeenCalledTimes(3);
+    expect(options.onHome).toHaveBeenCalledTimes(1);
+  });
+
+  it('종료 응답 전 이탈하면 이전 결과를 버리고 같은 대화에서 직접 확인할 때까지 재전송하지 않는다', async () => {
+    const { promise, resolve } = pendingResponse();
+    const { flow, options, calls } = setup(async url => url.endsWith('/end') ? promise : json({ data }, 201));
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(0);
+    flow.stop();
+    expect(calls.mock.calls[1][1].signal?.aborted).toBe(true);
+    const next = createConversationController({ ...options, home: { ...home, activeConversationId: conversationId } });
+    await next.begin();
+    resolve(json({ data: ended }));
+    await jest.advanceTimersByTimeAsync(3000);
+    expect(next.end.getSnapshot().phase).toBe('unavailable');
+    expect(next.getSnapshot()).toEqual({ phase: 'checking' });
+    expect(options.onHome).not.toHaveBeenCalled();
+    expect(calls).toHaveBeenCalledTimes(2);
+    next.end.getSnapshot().onCheck();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(options.onHome).toHaveBeenCalledTimes(1);
+    expect(calls.mock.calls[2][0]).toBe(calls.mock.calls[1][0]);
+  });
+
+  it.each(['same', 'newId', 'anotherDay', 'expired'])('종료 예약 복귀 %s에서 이전 대화 복원과 다른 대상 종료를 막는다', async reason => {
+    const { flow, options, calls } = setup(async url => url.endsWith('/end')
+      ? json({ data: closing }, 202, { 'Retry-After': '3' }) : json({ data }, 201));
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(500);
+    flow.stop();
+    if (reason === 'anotherDay') options.scope.serviceDate = '2026-12-22';
+    const next = createConversationController({ ...options, deadline: reason === 'expired' ? 500 : 60000,
+      home: { ...home, activeConversationId: reason === 'newId' ? requestId : null } });
+    await next.begin();
+    await jest.advanceTimersByTimeAsync(2499);
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect(next.getSnapshot().phase).not.toBe('active');
+    await jest.advanceTimersByTimeAsync(1);
+    expect(calls).toHaveBeenCalledTimes(reason === 'same' ? 3 : 2);
+    if (reason === 'same') expect(calls.mock.calls[2][0]).toBe(calls.mock.calls[1][0]);
+    if (reason === 'expired') expect(next.end.getSnapshot().phase).toBe('midnight');
+    next.stop();
+  });
+
+  it.each(['본문 유실', '다른 ID', '판독 중 이탈', '정상 본문'])('202 헤더 수신 뒤 %s에도 최초 기한을 지킨다', async reason => {
+    const response = json({ data: reason === '다른 ID' ? { ...closing, conversationId: turnId } : closing },
+      202, { 'Retry-After': '3' });
+    const read = response.text.bind(response);
+    jest.spyOn(response, 'text').mockImplementation(async () => {
+      await new Promise<void>(resolve => setTimeout(resolve, 500));
+      if (reason === '본문 유실') throw Error('offline');
+      return read();
+    });
+    let posts = 0;
+    const { flow, options, calls } = setup(async url => !url.endsWith('/end') ? json({ data }, 201)
+      : ++posts === 1 ? response : json({ data: ended }));
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(100);
+    expect(response.text).toHaveBeenCalledTimes(1);
+    let visible = flow;
+    if (reason === '판독 중 이탈') {
+      flow.stop();
+      visible = createConversationController(options);
+      await visible.begin();
+    }
+    await jest.advanceTimersByTimeAsync(400);
+    const view = visible.end.getSnapshot();
+    expect(view).toMatchObject({ phase: reason === '정상 본문' ? 'closing' : 'unavailable', retryAt: 3000 });
+    await jest.advanceTimersByTimeAsync(2499);
+    view.onCheck();
+    expect(posts).toBe(1);
+    await jest.advanceTimersByTimeAsync(1);
+    if (reason !== '정상 본문') {
+      expect(posts).toBe(1);
+      view.onCheck();
+      view.onCheck();
+      await jest.advanceTimersByTimeAsync(0);
+    }
+    expect(posts).toBe(2);
+    expect(calls.mock.calls[2][0]).toBe(calls.mock.calls[1][0]);
+    expect(options.onHome).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[number, string, string]>([
+    [404, 'RESOURCE_NOT_FOUND', 'notFound'], [404, 'OTHER', 'unconfirmed'], [403, 'OTHER', 'unconfirmed'],
+  ])('종료 %i %s 안내는 재요청 없이 복귀하고 현재 화면의 홈 버튼만 허용한다', async (status, code, phase) => {
+    let count = 0;
+    const { options, calls, flow } = setup(async url => {
+      if (!url.endsWith('/end')) return json({ data }, 201);
+      if (++count === 1) return json({ data: closing }, 202, { 'Retry-After': '1' });
+      return error(status, code, {}, { 'Retry-After': '1' });
+    });
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(options.onHome).not.toHaveBeenCalled();
+    expect(flow.getSnapshot()).toEqual({ phase: 'checking' });
+    const old = flow.end.getSnapshot();
+    expect(old).toMatchObject({ phase, retryAt: undefined });
+    flow.stop();
+    const next = createConversationController(options);
+    await next.begin();
+    old.onHome();
+    const view = next.end.getSnapshot();
+    expect(view.phase).toBe(phase);
+    expect(next.getSnapshot()).toEqual({ phase: 'checking' });
+    expect(next.end.back()).toBe(true);
+    next.setInactive(true);
+    view.onHome();
+    next.setInactive(false);
+    view.onCancel();
+    view.onCheck();
+    view.onConfirm();
+    view.onLogin();
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(options.onHome).not.toHaveBeenCalled();
+    expect(calls).toHaveBeenCalledTimes(3);
+    view.onHome();
+    view.onHome();
+    expect(options.onHome).toHaveBeenCalledTimes(1);
+    expect(options.scope.ending).toBeUndefined();
+    expect(next.getSnapshot()).toEqual({ phase: 'stopped' });
+    expect(calls).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([403, 404])('종료 %i 본문 대기 중 이탈해도 복귀 뒤 수동 재전송과 늦은 결과를 막는다', async status => {
+    const response = error(status, status === 403 ? 'CHILD_SESSION_REQUIRED' : 'RESOURCE_NOT_FOUND');
+    const read = response.text.bind(response);
+    jest.spyOn(response, 'text').mockImplementation(async () => {
+      await new Promise<void>(resolve => setTimeout(resolve, 1000));
+      return read();
+    });
+    const { options, calls, flow } = setup(async url => url.endsWith('/end') ? response : json({ data }, 201));
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(100);
+    expect(response.text).toHaveBeenCalledTimes(1);
+    flow.stop();
+    const next = createConversationController(options);
+    await next.begin();
+    const view = next.end.getSnapshot();
+    expect(view.phase).toBe('unconfirmed');
+    view.onCheck();
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(next.end.getSnapshot()).toBe(view);
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect(options.onHome).not.toHaveBeenCalled();
+    view.onHome();
+    expect(options.onHome).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['CHILD_SESSION_REQUIRED', 'SERVICE_HOURS_CLOSED'])('종료 거절 %s에서는 재확인 대신 보호 경로만 연다', async code => {
+    const { flow, options, calls } = setup(async url => url.endsWith('/end') ? error(403, code) : json({ data }, 201));
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(0);
+    if (code === 'SERVICE_HOURS_CLOSED') {
+      expect(flow.end.getSnapshot().phase).toBe('midnight');
+      expect(options.onHome).not.toHaveBeenCalled();
+      flow.end.getSnapshot().onHome();
+    }
+    flow.end.getSnapshot().onCheck();
+    expect(options.onHome).toHaveBeenCalledTimes(1);
+    expect(options.scope.ending).toBeUndefined();
+    expect(calls).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['만료', '다른 계정', '다른 아이', '같은 계정'])('종료 중 %s 확인 뒤에 기존 인증과 대화에만 종료 의사를 귀속한다', async mode => {
+    let accountId = requestId;
+    let childId = home.child.childId;
+    const { options, calls } = setup(async url => {
+      if (url.endsWith('/me')) return json({ data: { accountId, childId, email: 'fixture@example.com',
+        guardianUnlockedUntil: null, hasPin: false } });
+      if (url.endsWith('/end')) return mode === '만료' ? error(401, 'AUTHENTICATION_REQUIRED')
+        : error(429, 'RATE_LIMITED', {}, { 'Retry-After': '4' });
+      return json({ data }, 201);
+    });
+    const entry = createEntryController(options.client, () => 0);
+    await entry.start();
+    const state = entry.getSnapshot();
+    if (state.kind !== 'route') throw Error('home');
+    const scope = entry.getConversationScope(state.visit, childId, serviceDate);
+    if (!scope) throw Error('scope');
+    const flow = createConversationController({ ...options, scope, current: () => entry.isHomeVisitCurrent(state.visit) });
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(0);
+    const old = flow.end.getSnapshot();
+    if (mode === '만료') {
+      expect(old.phase).toBe('expired');
+      old.onLogin();
+      expect(entry.getSnapshot()).toMatchObject({ route: '/login' });
+    } else {
+      expect(old.phase).toBe('limited');
+      entry.suspend();
+      if (mode === '다른 계정') accountId = turnId;
+      if (mode === '다른 아이') childId = turnId;
+      await entry.resume();
+      const back = entry.getSnapshot();
+      if (back.kind !== 'route') throw Error('home');
+      const returning = entry.takeConversationReturn(back.visit);
+      if (mode === '같은 계정') {
+        expect(returning?.scope).toBe(scope);
+        expect(returning?.returnIntent).toBeUndefined();
+        expect(returning?.scope.ending).toMatchObject({ phase: 'limited', retryAt: 4000, conversationId });
+      } else expect(returning).toBeUndefined();
+      await jest.advanceTimersByTimeAsync(4000);
+      old.onCheck();
+    }
+    expect(calls.mock.calls.filter(([url]) => url.endsWith('/end'))).toHaveLength(1);
+    expect(options.onHome).not.toHaveBeenCalled();
+    entry.stop();
+  });
+
+  it('종료 재확인을 기다리던 대화는 자정이 지나면 자동·수동 요청을 모두 막는다', async () => {
+    const { flow, calls } = setup(async url => url.endsWith('/end')
+      ? json({ data: closing }, 202, { 'Retry-After': '60' }) : json({ data }, 201));
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(60000);
+    expect(flow.end.getSnapshot().phase).toBe('midnight');
+    flow.end.getSnapshot().onCheck();
+    expect(calls).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['HTML', '다른 코드'])('종료 401 %s은 세션만 다시 확인하고 동일 계정으로 돌아와도 자동 전송하지 않는다', async reason => {
+    const { options, calls } = setup(async url => {
+      if (url.endsWith('/me')) return accountResponse(requestId);
+      if (url.endsWith('/end')) return reason === 'HTML' ? new Response('<html/>', { status: 401 })
+        : error(401, 'OTHER_ERROR');
+      return json({ data }, 201);
+    });
+    const entry = createEntryController(options.client, () => 0);
+    await entry.start();
+    const first = entry.getSnapshot();
+    if (first.kind !== 'route') throw Error('home');
+    const scope = entry.getConversationScope(first.visit, home.child.childId, serviceDate);
+    if (!scope) throw Error('scope');
+    const flow = createConversationController({ ...options, scope, refreshEntry: entry.refresh,
+      current: () => entry.isHomeVisitCurrent(first.visit) });
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(flow.getSnapshot().phase).toBe('stopped');
+    expect(calls.mock.calls.filter(([url]) => url.endsWith('/me'))).toHaveLength(2);
+    const back = entry.getSnapshot();
+    if (back.kind !== 'route') throw Error('home');
+    expect(back.route).toBe('/home');
+    const returning = entry.takeConversationReturn(back.visit);
+    expect(returning?.scope).toBe(scope);
+    const next = createConversationController({ ...options, scope, current: () => entry.isHomeVisitCurrent(back.visit) });
+    await next.begin();
+    await jest.advanceTimersByTimeAsync(30000);
+    expect(next.end.getSnapshot().phase).toBe('unavailable');
+    expect(next.getSnapshot()).toEqual({ phase: 'checking' });
+    expect(calls.mock.calls.filter(([url]) => url.endsWith('/end'))).toHaveLength(1);
+    entry.stop();
+  });
+
+  it('발화 복구 안내에서 마치기를 취소하면 원래 기한과 직접 확인 동작을 유지한다', async () => {
+    const { options, calls } = setup(async url => url.endsWith('/resume') ? json({ data: resumed })
+      : error(429, 'RATE_LIMITED', {}, { 'Retry-After': '4' }), conversationId);
+    const flow = createConversationController({ ...options, devMock: true });
+    await flow.begin();
+    await jest.advanceTimersByTimeAsync(1000);
+    const active = flow.getSnapshot();
+    if (active.phase !== 'active') throw Error('active');
+    expect(active.recovery).toMatchObject({ dialog: 'limited', retryAt: 5000 });
+    flow.end.getSnapshot().onOpen();
+    await jest.advanceTimersByTimeAsync(4000);
+    active.recovery?.onCheck();
+    expect(calls).toHaveBeenCalledTimes(2);
+    flow.end.getSnapshot().onCancel();
+    const restored = flow.getSnapshot();
+    if (restored.phase !== 'active') throw Error('active');
+    expect(restored.recovery).toMatchObject({ dialog: 'limited', retryAt: 5000 });
+    restored.recovery?.onCheck();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(calls.mock.calls.map(([, init]) => init.method)).toEqual(['POST', 'GET', 'GET']);
+    flow.stop();
+  });
+
+  it('확정 종료 뒤 본문 대기 중 자정이 오면 늦은 종료 응답과 이전 확인 버튼을 무시한다', async () => {
+    const { promise, resolve } = pendingResponse();
+    const { flow, options, calls } = setup(async url => url.endsWith('/end') ? promise : json({ data }, 201));
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(60000);
+    expect(calls.mock.calls[1][1].signal?.aborted).toBe(true);
+    resolve(json({ data: ended }));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(options.onHome).not.toHaveBeenCalled();
+    expect(flow.end.getSnapshot().phase).toBe('midnight');
+    flow.end.getSnapshot().onHome();
+    expect(options.onHome).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['같은 계정', '자정', '다른 계정'])('401 안내 후 %s 복귀 시 이전 로그인 버튼이 새 문맥을 폐기하지 않는다', async mode => {
+    let accountId = requestId;
+    const { options, calls } = setup(async url => {
+      if (url.endsWith('/me')) return accountResponse(accountId);
+      if (url.endsWith('/end')) return error(401, 'AUTHENTICATION_REQUIRED');
+      return json({ data }, 201);
+    });
+    const entry = createEntryController(options.client, () => 0);
+    await entry.start();
+    const first = entry.getSnapshot();
+    if (first.kind !== 'route') throw Error('home');
+    const scope = entry.getConversationScope(first.visit, home.child.childId, serviceDate);
+    if (!scope) throw Error('scope');
+    const flow = createConversationController({ ...options, scope, current: () => entry.isHomeVisitCurrent(first.visit) });
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(0);
+    const previous = flow.end.getSnapshot();
+    expect(previous.phase).toBe('expired');
+    entry.suspend();
+    if (mode === '다른 계정') accountId = turnId;
+    if (mode === '자정') await jest.advanceTimersByTimeAsync(60000);
+    await entry.resume();
+    const back = entry.getSnapshot();
+    if (back.kind !== 'route') throw Error('home');
+    const returning = entry.takeConversationReturn(back.visit);
+    const context = options.client.captureCurrentContext();
+    if (mode === '다른 계정') expect(returning).toBeUndefined();
+    else {
+      expect(returning?.scope).toBe(scope);
+      const next = createConversationController({ ...options, scope, current: () => entry.isHomeVisitCurrent(back.visit) });
+      await next.begin();
+      expect(next.getSnapshot()).toEqual({ phase: 'checking' });
+      expect(next.end.getSnapshot().phase).toBe(mode === '자정' ? 'midnight' : 'unavailable');
+      next.end.getSnapshot().onLogin();
+    }
+    previous.onLogin();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(options.client.isCurrentContext(context)).toBe(true);
+    expect(entry.getSnapshot()).toMatchObject({ route: '/home', visit: back.visit });
+    expect(calls.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(2);
+    entry.stop();
+  });
+
+  it('확인창에서 자정이 되면 대화와 확인 권한을 모두 제거한다', async () => {
+    const { flow, calls } = setup(async () => json({ data }, 201));
+    await flow.begin();
+    flow.end.getSnapshot().onOpen();
+    const old = flow.end.getSnapshot();
+    jest.advanceTimersByTime(60000);
+    old.onConfirm();
+    old.onCancel();
+    expect(flow.end.getSnapshot().phase).toBe('midnight');
+    expect(flow.getSnapshot()).toEqual({ phase: 'checking' });
+    expect(calls).toHaveBeenCalledTimes(1);
+  });
 });

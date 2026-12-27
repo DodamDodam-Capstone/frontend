@@ -531,7 +531,7 @@ export function createEntryController(
     const owner = homeIdentity;
     if (conversation) conversation.returnIntent = undefined;
     if (!logoutPending && owner && conversation?.accountId === owner.accountId && conversation.childId === owner.childId) {
-      if (conversation.stop && !homeRetry && conversation.limit === undefined) {
+      if (!conversation.ending && conversation.stop && !homeRetry && conversation.limit === undefined) {
         const { presented, voice } = conversation;
         if (voice?.prompt) {
           conversation.returnIntent = { kind: 'permission', conversationId: voice.conversationId,
@@ -864,8 +864,9 @@ export function createEntryController(
     if (!isHomeVisitCurrent(visit) || !conversation || !homeIdentity) return;
     const { returnIntent } = conversation;
     conversation.returnIntent = undefined;
-    if (!returnIntent || homeRetry || conversation.limit !== undefined || performance.now() >= returnIntent.deadline
-      || homeIdentity.accountId !== conversation.accountId || homeIdentity.childId !== conversation.childId
+    if (homeRetry || homeIdentity.accountId !== conversation.accountId || homeIdentity.childId !== conversation.childId) return;
+    if (conversation.ending) return { scope: conversation };
+    if (!returnIntent || conversation.limit !== undefined || performance.now() >= returnIntent.deadline
       || conversation.voice?.conversationId !== returnIntent.conversationId) return;
     return { scope: conversation, returnIntent };
   }
@@ -876,7 +877,7 @@ export function createEntryController(
     if (!conversation || conversation.serviceDate !== serviceDate) {
       conversation?.stop?.();
       clearVoice(conversation?.voice);
-      conversation = { ...homeIdentity, serviceDate };
+      conversation = { ...homeIdentity, serviceDate, expire: receiveExpiry };
     }
     return conversation;
   }

@@ -54,16 +54,17 @@ function Bubble({ role, text, scale, reduceMotion = false }: {
 }
 
 type Props = {
-  messages: readonly Message[]; greeting?: string; scale: number; transcribing?: boolean; reduceMotion?: boolean;
+  messages: readonly Message[]; greeting?: string; scale: number; transcribing?: boolean; reduceMotion?: boolean; obscured?: boolean;
 };
 
-export function ConversationHistory({ messages, greeting, scale, transcribing, reduceMotion = false }: Props) {
+export function ConversationHistory({ messages, greeting, scale, transcribing, reduceMotion = false, obscured }: Props) {
   const scroll = useHistoryScroll(reduceMotion);
   // 복원된 본문을 복사해 두지 않는다. 진입 효과는 새로 마운트되는 행에서만 시작한다.
   const [restored] = useState(() => new Set(messages.map(message => message.id)));
   const rows = transcribing ? [...messages, undefined] : messages;
   return (
     <ScrollView {...scroll} testID="conversation-history" style={styles.list}
+      pointerEvents={obscured ? 'none' : 'auto'} aria-hidden={!!obscured} scrollEnabled={!obscured}
       contentContainerStyle={{ gap: 15 * scale, paddingHorizontal: 28 * scale, paddingTop: 21 * scale }}>
       {!!greeting && <Bubble text={greeting} role="dodam" scale={scale} />}
       {rows.map((message, index) => {

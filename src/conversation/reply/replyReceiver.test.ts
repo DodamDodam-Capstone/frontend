@@ -323,6 +323,12 @@ it.each(['홈', '계정 교체', '제어 센터', '기한 종료'])('아이 문�
     expect(flow.getSnapshot()).toMatchObject({ canInput: true, reply: { phase: 'done' },
       turns: [{ messages: [{ role: 'child' }, { role: 'dodam' }] }] });
     expect(flow.beginReply(owner)).toBeUndefined();
+  } else if (reason === '기한 종료') {
+    // 자정에는 대화 내용과 후속 수신을 폐기하고 홈 이동 전까지 종료 안내만 유지한다.
+    expect(flow.getSnapshot()).toEqual({ phase: 'checking' });
+    expect(flow.end.getSnapshot().phase).toBe('midnight');
+    expect(flow.signal.aborted).toBe(true);
+    expect(flow.beginReply(owner)).toBeUndefined();
   } else expect(flow.getSnapshot().phase).toBe('stopped');
   expect(audioCalls()).toHaveLength(0);
   expect(play).not.toHaveBeenCalled();
