@@ -58,6 +58,35 @@ test('잘 듣지 못한 경우에는 활성화되지 않은 마이크 사용을 
   expect(AccessibilityInfo.announceForAccessibilityWithOptions).toHaveBeenCalledWith('잘 못 들었어.', { queue: true });
 });
 
+test.each(['failed', 'timeout'] as const)('%s 안내 확인 후 새로 누를 때만 다시 녹음한다', async failure => {
+  const voice = { phase: 'idle', onPress: jest.fn(), onConfirm: jest.fn(), onDismiss: jest.fn() } as const;
+  const user = userEvent.setup();
+  await render(<ConversationScreen {...props} voice={voice} reply={{ phase: 'done', failure }} />);
+  expect(screen.getByRole('alert')).toHaveTextContent(failure === 'timeout' ? '답변 시간이 지났어요' : '답을 만들지 못했어요');
+  expect(screen.getByText('마이크를 눌러 다시 말해 주세요.')).toBeVisible();
+  expect(screen.getAllByRole('button')).toHaveLength(1);
+  await user.press(screen.getByRole('button', { name: '확인' }));
+  expect(props.onDismissReply).toHaveBeenCalledTimes(1);
+  await screen.rerender(<ConversationScreen {...props} voice={{ ...voice, rerecord: true }} />);
+  expect(screen.getByText('다시 한번 말해 줄래?')).toBeVisible();
+  expect(screen.getByText('마이크를 눌러 다시 말해 줘.')).toBeVisible();
+  expect(voice.onPress).not.toHaveBeenCalled();
+  await user.press(screen.getByRole('button', { name: '다시 말하기' }));
+  expect(voice.onPress).toHaveBeenCalledTimes(1);
+});
+
+test('무음이 확정되면 팝업 없이 다시 말하기를 제공하고 이전 답변은 반복하지 않는다', async () => {
+  const voice = { phase: 'idle', rerecord: true, onPress: jest.fn(), onConfirm: jest.fn(), onDismiss: jest.fn() } as const;
+  await render(<ConversationScreen {...props} voice={voice} latestReply="이전 답변" reply={{ phase: 'done', failure: 'noSpeech' }} />);
+  expect(screen.getByText('잘 못 들었어. 다시 말해 줄래?')).toBeVisible();
+  expect(screen.queryByText('이전 답변', { includeHiddenElements: true })).not.toBeOnTheScreen();
+  expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+  expect(screen.getByRole('button', { name: '다시 말하기' })).toBeEnabled();
+  expect(screen.getByText('마이크를 눌러 다시 말해 줘.')).toBeVisible();
+  expect(AccessibilityInfo.announceForAccessibilityWithOptions).toHaveBeenCalledTimes(1);
+  expect(voice.onPress).not.toHaveBeenCalled();
+});
+
 test.each([1, 1.5])('글자 배율 %s에서 재생 중 표시만 스피커와 한 개의 접근성 이름으로 바뀐다', async fontScale => {
   await resize(1280, 800, fontScale);
   const name = '도담이가 말해요';

@@ -1,22 +1,36 @@
 import type { ApiClient } from '../../api/client';
 import type { Conversation } from '../conversationData';
-import type { VoiceControls } from '../voiceTypes';
+import type { TurnRecoveryView, VoiceControls } from '../voiceTypes';
 import { ownsReply, parseReply, unavailable, type ReplyOwner, type ReplyResult, type ReplyState } from './replyData';
 import { playGreeting, playReply } from './replyPlayer';
 import { requestReplyAudio, type AudioControls } from './replyRequest';
 
 export type ActiveConversation = Conversation & {
+  recovery?: TurnRecoveryView;
+  transcribing?: boolean;
+  awaitingReply?: boolean;
   phase: 'active'; status: 'ACTIVE'; canInput: boolean; greeting?: string; voice?: VoiceControls; reply?: ReplyState;
 };
 
 type Options = Pick<AudioControls, 'current' | 'receiveProtectedAuthResult'> & {
   client: ApiClient;
   childId: string;
+  panelReady: () => boolean;
   read: () => ActiveConversation | undefined;
   publish: (value: ActiveConversation) => void;
   hide: () => void;
   leave: (status: 'CLOSING' | 'ENDED') => void;
 };
+
+// 먼저 표시한 아이 문장이 있으면 그때부터 센다. 복원한 최종 행의 공개 범위 갱신은 지연하지 않는다.
+const replyGapMs = 700;
+
+function replyDelay(state: ActiveConversation, result: ReplyResult, visibleMs: number) {
+  const last = result.turns[result.turns.length - 1];
+  if (!last || result.state.failure || last.messages.length !== 2) return 0;
+  if (!state.processingTurnId && result.turns.length <= state.turns.length) return 0;
+  return Math.max(0, Math.ceil(replyGapMs - visibleMs));
+}
 
 // iOS 오디오 세션은 화면을 넘어 공유된다. 이전 계정·발화·플레이어 대신 정리 완료 신호만 인계한다.
 let releasing: Promise<void> | undefined;
@@ -33,11 +47,33 @@ export function createReplyReceiver(options: Options) {
   let playing: AbortController | undefined;
   let playback: ReturnType<typeof playReply> | undefined;
   let waiting: ActiveConversation | undefined;
+  let reveal: { start: () => void; cancel: () => void; final: ActiveConversation } | undefined;
+  let childSince: number | undefined;
+  let childVisibleMs = 0;
   let checkingAccess = false;
   const received = new Set<string>();
 
+  function pauseChild() {
+    if (childSince === undefined) return;
+    childVisibleMs += performance.now() - childSince;
+    childSince = undefined;
+  }
+
+  // 수신 시점 대신 진입을 마친 패널에서 실제로 공개된 시간만 합산한다.
+  function panelVisible(state: ActiveConversation) {
+    const last = state.turns[state.turns.length - 1];
+    if (last?.status !== 'PROCESSING' || !last.messages.some(message => message.role === 'child')) {
+      childSince = undefined;
+      childVisibleMs = 0;
+    } else if (state.recovery?.dialog) pauseChild();
+    else childSince ??= performance.now();
+    if (!state.recovery?.dialog) reveal?.start();
+  }
+
   function interrupt() {
     pending = undefined;
+    reveal?.cancel();
+    reveal = undefined;
     checkingAccess = false;
     // GET만 진행 중이면 해제할 재생기가 없으므로 본문 수신을 기다리지 않는다.
     if (playback) trackRelease(playback);
@@ -59,15 +95,18 @@ export function createReplyReceiver(options: Options) {
   }
 
   function stopAudio(reply: ReplyState) {
+    // 제어 센터 등 잠깐의 비활성화에는 받은 글만 남기고 지연 재생을 취소한다.
+    const final = reveal?.final;
     interrupt();
     const state = options.read();
     if (state?.reply && state !== waiting && state.reply.phase !== 'done' && options.current()) {
-      enableInput({ ...state, canInput: true, reply });
+      enableInput(final ?? { ...state, canInput: true, reply });
     }
   }
 
   function setForeground(active: boolean) {
     foreground = active;
+    if (!active) pauseChild();
     if (!active && !checkingAccess) stopAudio({ phase: 'done' });
   }
 
@@ -117,32 +156,63 @@ export function createReplyReceiver(options: Options) {
   }
 
   // 전송 요청이 소유한 키·응답 ID와 마지막 순서를 대조한다. 원본 파일과 응답 본문은 넘기지 않는다.
-  function prepareUpload(owner: ReplyOwner, data: unknown) {
+  function prepareUpload(owner: ReplyOwner, data: unknown, recovery = false) {
     const state = options.read();
     const key = owner.clientRequestId?.toLowerCase();
-    if (!foreground || !options.current() || playing || state?.voice?.phase !== 'sending'
-      || !key || received.has(key) || !ownsReply(owner, options.childId, state)) return;
+    if (!foreground || !options.current() || playing || !state || !ownsReply(owner, options.childId, state)
+      || (key && received.has(key))) return;
+    if (recovery ? !state.recovery || state.voice?.phase !== 'pending' : !key || state.voice?.phase !== 'sending') return;
     const result = parseReply(data, owner, state);
     if (result) {
       pending = undefined;
-      received.add(key);
+      if (key) received.add(key);
     }
     return result;
   }
 
   async function present(state: ActiveConversation, result: ReplyResult) {
     const { turns, audio } = result;
+    const deadline = audio ? performance.now() + (audio.expiresAt - Date.now()) : 0;
+    const base = { ...state, turns, processingTurnId: null, recovery: undefined, greeting: undefined,
+      transcribing: false };
     const attempt = audio && new AbortController();
     playing = attempt;
     const current = () => (foreground || checkingAccess) && playing === attempt && options.current();
     const show = (reply: ReplyState) => {
-      if (current()) options.publish({ ...state, turns, processingTurnId: null, greeting: undefined, reply,
-        canInput: reply.phase === 'done' && (!reply.failure || reply.failure === 'noSpeech') });
+      if (!current()) return;
+      const voice = reply.failure === 'noSpeech' && state.voice ? { ...state.voice, rerecord: true } : state.voice;
+      const next = { ...base, reply, voice,
+        canInput: reply.phase === 'done' && (!reply.failure || reply.failure === 'noSpeech') };
+      if (next.canInput) enableInput(next);
+      else options.publish(next);
     };
+    pauseChild();
+    const delay = replyDelay(state, result, childVisibleMs);
+    childVisibleMs = 0;
+    if ((delay > 0 || (audio && !options.panelReady())) && current()) {
+      const last = turns[turns.length - 1];
+      const child = { ...last, messages: last.messages.filter(message => message.role === 'child') };
+      const first: ActiveConversation = { ...base, turns: [...turns.slice(0, -1), child],
+        awaitingReply: true, canInput: false, reply: { phase: 'loading' } };
+      const ready = await new Promise<boolean>(resolve => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        reveal = {
+          final: { ...base, canInput: true, reply: audio ? { phase: 'done' } : result.state },
+          start() {
+            if (!delay) resolve(true);
+            else timer ??= setTimeout(() => resolve(true), delay);
+          },
+          cancel() { clearTimeout(timer); resolve(false); },
+        };
+        options.publish(first);
+        if (options.panelReady()) reveal?.start();
+      });
+      if (!ready || !current() || options.read() !== first) return;
+      reveal = undefined;
+    }
     show(result.state);
     if (!audio || !attempt || !current()) return;
 
-    const deadline = performance.now() + (audio.expiresAt - Date.now());
     const valid = () => current() && !checkingAccess && !attempt.signal.aborted && performance.now() < deadline && Date.now() < audio.expiresAt;
     const fallback = unavailable(turns[turns.length - 1]);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -201,9 +271,10 @@ export function createReplyReceiver(options: Options) {
   function dismiss() {
     const state = options.read();
     if (state?.reply?.failure && options.current()) {
-      options.publish({ ...state, canInput: true, reply: { phase: 'done' } });
+      const voice = state.voice && { ...state.voice, rerecord: true };
+      enableInput({ ...state, canInput: true, voice, reply: { phase: 'done' } });
     }
   }
 
-  return { begin, greet, enableInput, prepareUpload, present, dismiss, interrupt, setForeground };
+  return { begin, greet, enableInput, prepareUpload, present, dismiss, interrupt, setForeground, panelVisible, pauseChild };
 }

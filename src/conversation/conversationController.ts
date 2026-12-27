@@ -5,6 +5,8 @@ import type { HomeData } from '../home/homeData';
 import { createReplyReceiver, type ActiveConversation } from './reply/replyReceiver';
 import { firstGreeting } from './conversationData';
 import { requestConversation, type RequestIntent } from './conversationRequest';
+import { createTurnRecovery } from './turnRecoveryController';
+import { recoveryFor, replaceResolved, withProcessing } from './turnRecoveryState';
 import { clearVoice, createVoiceController, reconcileVoice, type PermissionPrompt, type VoiceHandoff, type VoiceScope } from './voiceController';
 
 type PresentedConversation = { conversationId: string; deadline: number };
@@ -50,6 +52,8 @@ type Snapshot =
 type Options = ConversationVisit & {
   client: ApiClient;
   preview?: boolean;
+  devMock?: boolean;
+  refreshEntry?: () => Promise<void>;
   greetingAudio?: boolean;
   home: HomeData;
   deadline: number;
@@ -69,7 +73,10 @@ export function createConversationController(options: Options) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let inactive = false;
   let panelReady = false;
+  // 안내 말풍선은 이번 화면에서 보낸 녹음에만 속한다. 복원이나 수동 재확인에서는 만들지 않는다.
+  let transcribing = false;
   let greetingPending = !!options.greetingAudio && !options.preview && !returnIntent;
+  let recovery: ReturnType<typeof createTurnRecovery> | undefined;
   let voice: ReturnType<typeof createVoiceController> | undefined;
   let snapshot: Snapshot = { phase: 'checking' };
   let intent: RequestIntent;
@@ -90,7 +97,7 @@ export function createConversationController(options: Options) {
   }
 
   const reply = createReplyReceiver({
-    client, current, leave, publish, childId: day.childId,
+    client, current, leave, publish, childId: day.childId, panelReady: () => panelReady,
     hide() {
       // 접근 거절을 받은 뒤 본문 판독 중 앱을 떠나면 자동 복원할 수 없다.
       scope.presented = undefined;
@@ -103,6 +110,7 @@ export function createConversationController(options: Options) {
   function stop(status?: 'CLOSING' | 'ENDED') {
     if (aborter.signal.aborted) return;
     clearTimeout(timer);
+    recovery?.stop();
     voice?.stop();
     if (scope.stop === stop) {
       if (status || performance.now() >= deadline) clearVoice(scope.voice);
@@ -131,6 +139,59 @@ export function createConversationController(options: Options) {
     if (intent.kind === 'start') return 'startFailed';
     if (intent.kind === 'resume') return 'restoreFailed';
     return 'uncertain';
+  }
+
+  function startRecovery(owner: VoiceScope, initial: ActiveConversation) {
+    const pending = owner.pending;
+    const state = recoveryFor(owner, day.childId, initial);
+    owner.recovery = state;
+    let visible = initial;
+    recovery = createTurnRecovery({
+      client, state, devMock: options.devMock === true, restored: !!initial.processingTurnId,
+      current: () => current() && scope.voice === owner && owner.pending === pending && owner.recovery === state,
+      receiveProtectedAuthResult: options.receiveProtectedAuthResult,
+      close: leave,
+      protect() {
+        reply.pauseChild();
+        scope.presented = undefined;
+        publish({ phase: 'checking' });
+      },
+      recheck() {
+        if (!options.refreshEntry) return leave();
+        stop();
+        void options.refreshEntry();
+      },
+      publish(view) {
+        if (view.dialog || view.phase !== 'thinking') transcribing = false;
+        visible = { ...visible, recovery: view, canInput: false, transcribing };
+        publish(visible);
+        rememberPresentation();
+      },
+      progress({ target, turn }) {
+        const next = withProcessing(visible, target, turn);
+        if (!next) return false;
+        if (turn?.messages.some(message => message.role === 'child')) transcribing = false;
+        visible = next;
+        return true;
+      },
+      complete({ data, turn, target }) {
+        if (!voice || snapshot !== visible || inactive) return false;
+        const last = visible.turns[visible.turns.length - 1];
+        if (visible.processingTurnId && last?.clientRequestId
+          && last.clientRequestId.toLowerCase() !== target.clientRequestId?.toLowerCase()) return false;
+        // resume이 이미 보여 준 최종 발화는 문구만 갱신한다. 음성을 다시 요청하지 않는다.
+        const turns = replaceResolved(visible, target.clientRequestId, turn);
+        const result = turns
+          ? { turns, state: { phase: 'done' } as const }
+          : reply.prepareUpload(target, data, true);
+        if (!result) return false;
+        recovery = undefined;
+        voice.complete(result, turn);
+        return true;
+      },
+    });
+    if (inactive) publish(initial);
+    else recovery.setInactive(false);
   }
 
   async function run(): Promise<void> {
@@ -196,16 +257,23 @@ export function createConversationController(options: Options) {
         greetingPending = greetingPending && intent.kind === 'start' && !processingTurnId
           && !scope.voice.pending && scope.greetedId !== conversationId;
         if (greetingPending) scope.greetedId = conversationId;
-        if (processingTurnId || options.preview) return publish(active);
+        if (options.preview) return publish(active);
+        const owner = scope.voice;
+        if (!processingTurnId && !owner.pending) owner.recovery = undefined;
         voice = createVoiceController({
           client, childId: day.childId, deadline, scope: scope.voice,
           current: () => current() && snapshot.phase === 'active' && snapshot.conversationId === conversationId
-            && !snapshot.processingTurnId && (!snapshot.reply || snapshot.canInput),
+            && !snapshot.recovery && !snapshot.processingTurnId && (!snapshot.reply || snapshot.canInput),
           prepareReply: reply.prepareUpload,
-          publish(controls, result) {
+          publish(controls, result, failure) {
             // 첫 진입 이후에는 새로 누적된 발화와 인사 상태를 유지한다.
             const previous = snapshot.phase === 'active' ? snapshot : active;
-            const next = { ...previous, voice: controls, reply: undefined, canInput: controls.phase === 'idle' && !controls.dialog };
+            if (controls.phase !== 'pending') transcribing = !inactive && controls.phase === 'sending';
+            const next = { ...previous, transcribing, voice: controls, reply: undefined, canInput: controls.phase === 'idle' && !controls.dialog };
+            if (controls.phase === 'pending') {
+              return startRecovery(owner, { ...next, voice: { ...controls, dialog: undefined } });
+            }
+            if (failure) return void reply.present(next, { turns: previous.turns, state: { phase: 'done', failure } });
             if (greetingPending) return publish({ ...next, canInput: false, reply: { phase: 'loading' } });
             if (result) void reply.present(next, result);
             else if (next.canInput) reply.enableInput(next);
@@ -214,7 +282,7 @@ export function createConversationController(options: Options) {
           close: () => leave('CLOSING'), receiveProtectedAuthResult: options.receiveProtectedAuthResult,
           receiveTurn: options.receiveTurn,
         });
-        voice.begin(returnIntent?.kind === 'permission' ? returnIntent.prompt : undefined);
+        voice.begin(returnIntent?.kind === 'permission' ? returnIntent.prompt : undefined, !!processingTurnId);
         if (inactive) voice.setInactive(true);
         return;
       }
@@ -279,8 +347,9 @@ export function createConversationController(options: Options) {
 
   // 보호막 뒤에서 응답이나 전환이 끝날 수 있다. 두 조건이 함께 충족된 최초 표시만 기억한다.
   function rememberPresentation() {
-    if (panelReady && !inactive && current() && snapshot.phase === 'active' && !scope.presented) {
-      scope.presented = { conversationId: snapshot.conversationId, deadline };
+    if (panelReady && !inactive && current() && snapshot.phase === 'active') {
+      scope.presented ??= { conversationId: snapshot.conversationId, deadline };
+      reply.panelVisible(snapshot);
     }
   }
 
@@ -298,10 +367,15 @@ export function createConversationController(options: Options) {
     setInactive(value: boolean) {
       inactive = value;
       // 보호막 뒤에 준비된 인사는 복귀해도 뒤늦게 시작하지 않는다.
-      if (inactive) greetingPending = false;
+      if (inactive) {
+        greetingPending = false;
+        if (transcribing && snapshot.phase === 'active') publish({ ...snapshot, transcribing: false });
+        transcribing = false;
+      }
       reply.setForeground(!value);
       if (!inactive) rememberPresentation();
       voice?.setInactive(value);
+      recovery?.setInactive(value);
     },
     signal: aborter.signal,
     getSnapshot: () => snapshot,

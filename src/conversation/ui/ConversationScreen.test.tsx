@@ -13,6 +13,58 @@ const props: ConversationScreenProps = {
   onHome: jest.fn(), onRetry: jest.fn(), reduceMotion: true,
 };
 
+test('아이 문장 공개 후 답변이 준비될 때까지 생각하는 중으로 유지하고 음성과 입력을 막는다', async () => {
+  const voice = { onPress: jest.fn(), onConfirm: jest.fn(), onDismiss: jest.fn() };
+  const child = { id: '1', role: 'child', text: '같이 놀자' } as const;
+  const reply = { id: '2', role: 'dodam', text: '뭐 하고 놀까?' } as const;
+  await render(<ConversationScreen {...props} transcribing voice={{ ...voice, phase: 'sending' }} />);
+  const progress = screen.getByRole('progressbar', { name: '내 말을 글로 옮기는 중' });
+  await screen.rerender(<ConversationScreen {...props} messages={[child]} awaitingReply
+    latestReply={reply.text} voice={{ ...voice, phase: 'idle' }} reply={{ phase: 'loading' }} />);
+  expect(screen.getByLabelText('아이, ' + child.text)).toBe(progress);
+  expect(screen.queryByText(reply.text, { includeHiddenElements: true })).toBeNull();
+  expect(screen.getByText('잠깐만, 네 이야기를 생각하고 있어.')).toBeVisible();
+  expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
+  expect(screen.queryByText('도담이가 말해요')).toBeNull();
+  await screen.rerender(<ConversationScreen {...props} greeting={undefined} messages={[child, reply]} reply={{ phase: 'playing' }} />);
+  expect(screen.getByLabelText('아이, ' + child.text)).toBe(progress);
+  expect(screen.getByLabelText('도담이, ' + reply.text)).toBeVisible();
+  expect(screen.queryByText('생각하는 중')).toBeNull();
+});
+
+test('150%로 글자를 키워도 전사 상태를 한 번만 표시하고 줄 수나 높이를 고정하지 않는다', async () => {
+  const original = Dimensions.get('window');
+  const label = '내 말을 글로 옮기는 중';
+  try {
+    await render(<ConversationScreen {...props} transcribing recovery={{ phase: 'thinking', onCheck: jest.fn() }} />);
+    const before = screen.getByRole('progressbar', { name: label });
+    await act(() => Dimensions.set({ window: { ...original, width: 1180, height: 771, fontScale: 1.5 } }));
+    expect(screen.getByRole('progressbar', { name: label })).toBe(before);
+    const status = screen.getByText(label);
+    expect(status.props.numberOfLines).toBeUndefined();
+    expect(status.props.allowFontScaling).not.toBe(false);
+    expect(StyleSheet.flatten(before.props.style).height).toBeUndefined();
+  } finally { await act(() => Dimensions.set({ window: original })); }
+});
+
+test('오류·생략·무음·복원·계정 확인 중에는 전사 중인 말풍선을 남기지 않는다', async () => {
+  const onCheck = jest.fn();
+  const states: Partial<ConversationScreenProps>[] = [
+    { recovery: { phase: 'thinking', onCheck, dialog: 'network' } },
+    { messages: [{ role: 'dodam', id: '2', text: '답변만 표시' }], reply: { phase: 'done' } },
+    { reply: { phase: 'done', failure: 'noSpeech' } },
+    { recovery: { phase: 'resuming', onCheck } },
+    { phase: 'restoring' }, { phase: 'checking' },
+  ];
+  await render(<ConversationScreen {...props} transcribing recovery={{ phase: 'thinking', onCheck }} />);
+  expect(screen.getByRole('progressbar', { name: '내 말을 글로 옮기는 중' })).toBeBusy();
+  for (const state of states) {
+    await screen.rerender(<ConversationScreen {...props} transcribing {...state} />);
+    expect(screen.queryByText('내 말을 글로 옮기는 중', { includeHiddenElements: true })).toBeNull();
+    expect(screen.queryByLabelText(/^아이, /, { includeHiddenElements: true })).toBeNull();
+  }
+});
+
 test('새 대화의 인사는 두 곳에 표시하고 한 번만 읽는다. 검토용 마이크와 종료는 비활성이다', async () => {
   const onHome = jest.fn();
   await render(<ConversationScreen {...props} onHome={onHome} />);

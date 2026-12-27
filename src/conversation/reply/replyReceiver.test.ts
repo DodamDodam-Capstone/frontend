@@ -22,6 +22,7 @@ const turnId = '44444444-4444-4444-8444-444444444444';
 const clientRequestId = '55555555-5555-4555-8555-555555555555';
 const owner = { childId, conversationId, turnId, clientRequestId };
 const turn = { turnId, sequence: 1, status: 'SUCCEEDED', childTextVisibility: 'OMITTED', replyTextVisibility: 'VISIBLE', replyText: '답변' };
+const pair = { ...turn, childTextVisibility: 'VISIBLE', childText: '내 이야기' };
 const audio = { url: '/api/v1' + audioPath(owner, turnId), contentType: 'audio/wav',
   expiresAt: new Date(Date.parse(startedAt) + 1000).toISOString() };
 
@@ -62,6 +63,7 @@ async function setup(response: Response | Promise<Response>, processing = false,
     receiveProtectedAuthResult: entry.receiveProtectedAuthResult,
   });
   await flow.begin();
+  if (!greetingAudio) flow.panelReady();
   const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
   const audioCalls = () => fetchImpl.mock.calls.filter(([url]) => url.endsWith('/audio'));
   const replace = async () => { entry.suspend(); accountId = turnId; await entry.resume(); };
@@ -260,6 +262,72 @@ async function uploadThroughController(status: number, extra: Record<string, unk
   await jest.advanceTimersByTimeAsync(0);
   return { ...api, file, recorder, read, events, post, finish: () => complete() };
 }
+
+it.each([200, 201])('전송 %i의 두 문장을 700ms 간격으로 표시하고 답변을 공개한 뒤에만 음성을 한 번 요청한다', async status => {
+  const api = await uploadThroughController(status, { turn: pair });
+  expect(api.file.size).toBe(0);
+  expect(api.read()).toMatchObject({ awaitingReply: true, transcribing: false, canInput: false,
+    turns: [{ messages: [{ role: 'child', text: '내 이야기' }] }] });
+  const mic = api.read().voice!;
+  mic.onPress();
+  await jest.advanceTimersByTimeAsync(699);
+  expect(api.read().turns[0].messages).toHaveLength(1);
+  expect(api.recorder.start).toHaveBeenCalledTimes(1);
+  expect(api.audioCalls()).toHaveLength(0);
+  expect(api.play).not.toHaveBeenCalled();
+  await jest.advanceTimersByTimeAsync(1);
+  expect(api.read().awaitingReply).toBeFalsy();
+  expect(api.read()).toMatchObject({ canInput: false, turns: [{ messages: [
+    { role: 'child', text: '내 이야기' }, { role: 'dodam', text: '답변' },
+  ] }] });
+  expect(api.audioCalls()).toHaveLength(1);
+  expect(api.play).toHaveBeenCalledTimes(1);
+  api.finish();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(api.read().canInput).toBe(true);
+  expect(api.post).toHaveBeenCalledTimes(1);
+  api.entry.stop();
+});
+
+it.each(['음성 없음', '대기 중 음성 만료'])('%s에도 문장은 순서대로 남고 음성 조회 없이 입력을 허용한다', async reason => {
+  const api = await uploadThroughController(201, {
+    turn: { ...pair, childTextVisibility: 'REDACTED', childText: '대체문' },
+    audio: reason === '음성 없음' ? null : { ...audio, expiresAt: new Date(Date.now() + 500).toISOString() },
+  });
+  await jest.advanceTimersByTimeAsync(699);
+  expect(api.read()).toMatchObject({ canInput: false, turns: [{ messages: [{ role: 'child', text: '대체문' }] }] });
+  await jest.advanceTimersByTimeAsync(1);
+  expect(api.read()).toMatchObject({ canInput: true, reply: { phase: 'done' },
+    turns: [{ messages: [{ role: 'child', text: '대체문' }, { role: 'dodam', text: '답변' }] }] });
+  expect(api.read().reply?.notice).toBe(reason === '음성 없음' ? undefined : '지금은 소리를 들을 수 없어. 글로 읽어 줘.');
+  expect(api.audioCalls()).toHaveLength(0);
+  expect(api.play).not.toHaveBeenCalled();
+  api.entry.stop();
+});
+
+it.each(['홈', '계정 교체', '제어 센터', '기한 종료'])('아이 문장 표시 후 %s에서는 늦은 음성과 중복 표시를 취소한다', async reason => {
+  const { flow, entry, audioCalls, play, replace } = await setup(bytes());
+  if (reason === '기한 종료') await jest.advanceTimersByTimeAsync(59500);
+  const receive = flow.beginReply(owner)!;
+  const data = { turn: pair, audio: { ...audio, expiresAt: new Date(Date.now() + 5000).toISOString() } };
+  const operation = receive(data);
+  await receive(data);
+  await jest.advanceTimersByTimeAsync(300);
+  expect(flow.getSnapshot()).toMatchObject({ awaitingReply: true, canInput: false });
+  if (reason === '홈') flow.exit();
+  if (reason === '계정 교체') await replace();
+  if (reason === '제어 센터') { flow.setInactive(true); flow.setInactive(false); }
+  await jest.advanceTimersByTimeAsync(1000);
+  await operation;
+  if (reason === '제어 센터') {
+    expect(flow.getSnapshot()).toMatchObject({ canInput: true, reply: { phase: 'done' },
+      turns: [{ messages: [{ role: 'child' }, { role: 'dodam' }] }] });
+    expect(flow.beginReply(owner)).toBeUndefined();
+  } else expect(flow.getSnapshot().phase).toBe('stopped');
+  expect(audioCalls()).toHaveLength(0);
+  expect(play).not.toHaveBeenCalled();
+  entry.stop();
+});
 
 it.each([200, 201])('실제 전송 경로 %i는 녹음 정리 직후 입력을 열지 않고 인증 GET 한 번과 재생으로 연결한다', async status => {
   const api = await uploadThroughController(status);

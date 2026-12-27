@@ -8,7 +8,19 @@ import type { ExampleTransport } from './exampleTransport';
 
 export type ExampleScenario = 'signedIn' | 'signedOut' | 'childRegistered';
 export const MOCK_NEW_CHILD_ID = '44444444-4444-4444-8444-444444444444';
-type MockTurn = { clientRequestId: string; turnId: string; sequence: number; expiresAt: number };
+type TurnPreview = 'delayed' | 'lost' | 'network' | 'noSpeech' | 'limited';
+type MockTurn = {
+  clientRequestId: string; turnId: string; sequence: number; expiresAt: number;
+  preview?: TurnPreview; processing: boolean; checks: number;
+};
+
+function turnPreview(index: number): TurnPreview | undefined {
+  if (previewMode() !== 'voice') return;
+  const mode = process.env.EXPO_PUBLIC_TURN_PREVIEW;
+  if (mode === 'delayed') return 'delayed';
+  if (mode === 'walkthrough') return (['delayed', 'lost', 'network', 'noSpeech', 'limited'] as const)[index];
+}
+
 type MockChild = ChildRegistrationInput & { childId: string; createdAt: string };
 
 function readProfile(body: BodyInit | undefined) {
@@ -76,15 +88,40 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
       }
       const start = root + '/conversations';
       const uploadData = (conversationId: string, item: MockTurn) => {
-        const sample = previewReply(home.child.childId, conversationId, item);
         const { turnId, sequence, clientRequestId } = item;
-        return sample?.data ?? { turn: { turnId, sequence, clientRequestId, status: 'SUCCEEDED',
-          childText: null, childTextVisibility: 'OMITTED', replyText: null, replyTextVisibility: 'OMITTED' }, audio: null };
+        const blank = { turnId, sequence, clientRequestId, childText: null, childTextVisibility: 'OMITTED',
+          replyText: null, replyTextVisibility: 'OMITTED' };
+        if (item.processing) return { turn: { ...blank, status: 'PROCESSING' }, audio: null };
+        if (item.preview === 'noSpeech') return { turn: { ...blank, status: 'FAILED', errorCode: 'STT_NO_SPEECH' }, audio: null };
+        const sample = previewReply(home.child.childId, conversationId, item);
+        return sample?.data ?? { turn: { ...blank, status: 'SUCCEEDED' }, audio: null };
       };
-      if (method === 'GET' && active && previewMode()) {
+      if (method === 'GET' && active && path.startsWith(start + '/')) {
         if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');
         const { conversationId } = active.data;
-        const turn = active.turns.find(item => path === start + '/' + conversationId + '/turns/' + item.turnId + '/audio');
+        const base = start + '/' + conversationId;
+        // 응답을 받기 전에 이탈한 요청은 미리보기 설정과 무관하게 같은 인증 세션에서만 찾는다.
+        if (path.startsWith(base + '/turn-requests/') || (path.startsWith(base + '/turns/') && !path.endsWith('/audio'))) {
+          const found = active.turns.find(item => path === base + '/turns/' + item.turnId
+            || path === base + '/turn-requests/' + item.clientRequestId);
+          if (!found) return error(404, 'RESOURCE_NOT_FOUND');
+          if (found.processing) {
+            const first = ++found.checks === 1;
+            if (first && found.preview === 'lost') return error(404, 'RESOURCE_NOT_FOUND');
+            if (first && found.preview === 'network') throw new TypeError('Mock lookup unavailable');
+            if (first && found.preview === 'limited') {
+              return json(429, { error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED', requestId, fields: [] } }, { 'Retry-After': '3' });
+            }
+            if (!first || found.preview !== 'delayed') {
+              found.processing = false;
+              found.expiresAt = Date.now() + 60000;
+            }
+          }
+          return json(200, { data: uploadData(conversationId, found) });
+        }
+        if (!previewMode()) return error(404, 'RESOURCE_NOT_FOUND');
+        const turn = active.turns.find(item => path === base + '/turns/' + item.turnId + '/audio');
+        if (turn?.processing || turn?.preview === 'noSpeech') return error(404, 'RESOURCE_NOT_FOUND');
         const sample = previewReply(registered.childId, conversationId, turn);
         if (sample?.data.audio?.url === '/api/v1' + path) {
           if ((turn && turn.expiresAt <= Date.now()) || previewMode() === 'expired') return error(410, 'AUDIO_EXPIRED');
@@ -132,8 +169,14 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
         if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
         if (owner !== active) return error(409, 'CONVERSATION_ENDED');
         const saved = active.turns.find(item => item.clientRequestId === key);
-        const turn = saved ?? { clientRequestId: key, turnId: uuid.v4(), sequence: active.turns.length + 1, expiresAt: Date.now() + 60000 };
+        if (!saved && active.turns.some(item => item.processing)) return error(409, 'TURN_IN_PROGRESS');
+        const preview = turnPreview(active.turns.length);
+        const turn = saved ?? { clientRequestId: key, turnId: uuid.v4(), sequence: active.turns.length + 1,
+          expiresAt: Date.now() + 60000, preview, processing: !!preview, checks: 0 };
         if (!saved) active.turns.push(turn);
+        if (!saved && turn.preview === 'lost') throw new TypeError('Mock response unavailable');
+        if (turn.processing) return json(202, { data: { clientRequestId: key, turnId: turn.turnId,
+          status: 'PROCESSING', statusUrl: '/api/v1' + path + '/' + turn.turnId } });
         return json(saved ? 200 : 201, { data: uploadData(active.data.conversationId, turn) });
       }
       if (method === 'POST' && path.startsWith(start + '/') && path.endsWith('/resume')) {
@@ -141,7 +184,8 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
         if (body !== undefined) return error(400, 'VALIDATION_FAILED');
         if (!active || path !== start + '/' + active.data.conversationId + '/resume') return error(404, 'RESOURCE_NOT_FOUND');
         const { data, turns } = active;
-        return json(200, { data: { ...data, turns: turns.map(item => uploadData(data.conversationId, item).turn), processingTurnId: null } });
+        return json(200, { data: { ...data, turns: turns.map(item => uploadData(data.conversationId, item).turn),
+          processingTurnId: turns.find(item => item.processing)?.turnId ?? null } });
       }
     }
     if (method !== 'GET' || path !== '/auth/me') throw new Error('Unsupported example request');

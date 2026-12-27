@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, jest, test } from '@jest/globals';
-import { act, fireEvent, render, screen, userEvent } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, userEvent, within } from '@testing-library/react-native';
 import { PermissionStatus } from 'expo';
 import {
   createAudioPlayer, getRecordingPermissionsAsync, requestRecordingPermissionsAsync, setAudioModeAsync, setIsAudioActiveAsync, type AudioStatus,
@@ -7,12 +7,16 @@ import {
 import { AccessibilityInfo, AppState, BackHandler, Linking, Platform, type AppStateStatus } from 'react-native';
 
 import App from '../../App';
-import { createApiClient } from '../api/client';
+import { createApiClient, type ApiFetch } from '../api/client';
 import type { ExampleRequest, ExampleTransport } from '../api/exampleTransport';
 import * as mockApi from '../api/mockAuthMe';
 import { createHomeFixture, MOCK_CHILD_ID } from '../home/homeFixture';
+import { createEntryController } from '../navigation/entryController';
+import { EntrySessionContext } from '../navigation/entrySession';
+import { ConversationEntry } from './ConversationEntry';
 import * as player from './reply/replyPlayer';
 import * as preview from './reply/replyPreview';
+import { conversationLayout } from './ui/useConversationEntrance';
 import * as voiceController from './voiceController';
 import { createVoiceFile, type VoiceFile } from './voiceFile';
 import { voiceFileFixture } from './voiceFileFixture';
@@ -60,7 +64,7 @@ const talk = '눌러서 말하기';
 const send = '멈추고 보내기';
 const checkPermission = jest.mocked(getRecordingPermissionsAsync);
 const requestPermission = jest.mocked(requestRecordingPermissionsAsync);
-const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL', 'EXPO_PUBLIC_REPLY_PREVIEW'] as const;
+const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL', 'EXPO_PUBLIC_REPLY_PREVIEW', 'EXPO_PUBLIC_TURN_PREVIEW'] as const;
 const saved = keys.map(key => process.env[key]);
 const savedAppState = AppState.currentState;
 
@@ -77,6 +81,7 @@ beforeEach(() => {
   requestPermission.mockReset();
   jest.spyOn(player, 'playGreeting').mockResolvedValue('finished');
   delete process.env.EXPO_PUBLIC_REPLY_PREVIEW;
+  delete process.env.EXPO_PUBLIC_TURN_PREVIEW;
   process.env.EXPO_PUBLIC_APP_ENV = 'development';
   process.env.EXPO_PUBLIC_API_MODE = 'mock';
   process.env.EXPO_PUBLIC_API_BASE_URL = 'https://api.example.invalid/api/v1';
@@ -151,7 +156,7 @@ async function openConversation(onUpload?: HandleRequest, onOther?: HandleReques
   let conversationId: string | undefined;
   jest.spyOn(mockApi, 'registerExampleHandlers').mockReturnValue(async request => {
     requests.push(request);
-    if (request.path.endsWith('/turns') && onUpload) return onUpload(request, standard);
+    if (request.method === 'POST' && request.path.endsWith('/turns') && onUpload) return onUpload(request, standard);
     const response = await (onOther ? onOther(request, standard) : standard(request));
     if (request.path === start) conversationId = (await response.clone().json()).data.conversationId;
     return response;
@@ -165,8 +170,9 @@ async function openConversation(onUpload?: HandleRequest, onOther?: HandleReques
   return {
     conversationId,
     path: `${start}/${conversationId}/turns`,
-    uploads: () => requests.filter(r => r.path.endsWith('/turns')),
-    turnRequests: () => requests.filter(r => r.path.includes('/turns')),
+    uploads: () => requests.filter(r => r.method === 'POST' && r.path.endsWith('/turns')),
+    statusGets: () => requests.filter(r => r.method === 'GET' && /\/turn(s|-requests)\//.test(r.path) && !r.path.endsWith('/audio')),
+    turnRequests: () => requests.filter(r => r.path.includes('/turns') || r.path.includes('/turn-requests/')),
     posts: () => requests.filter(r => r.method === 'POST').map(r => r.path),
     startKey: JSON.parse(String(requests.find(r => r.path === start)?.body)).clientRequestId,
   };
@@ -724,6 +730,775 @@ async function processing(request: ExampleRequest) {
   });
 }
 
+function turnResponse(turn: Record<string, unknown>, audio: unknown = null) {
+  return new Response(JSON.stringify({ data: { turn: { turnId, sequence: 1, ...turn }, audio } }), {
+    status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+      'X-Request-ID': '55555555-5555-4555-8555-555555555555' },
+  });
+}
+
+const answered = {
+  status: 'SUCCEEDED', childText: null, childTextVisibility: 'OMITTED',
+  replyText: '늦게 도착한 답변', replyTextVisibility: 'VISIBLE',
+};
+
+async function advance(ms: number) {
+  await act(async () => { await jest.advanceTimersByTimeAsync(ms); });
+}
+
+test('202 후 1초와 다음 2초에만 조회하고 같은 발화의 답변을 한 번 전달한다', async () => {
+  const device = recorder();
+  const second = deferred<Response>();
+  let calls = 0;
+  const api = await openConversation(processing, async (request, standard) => {
+    if (request.path.endsWith('/' + turnId)) {
+      return ++calls === 1 ? turnResponse({ status: 'PROCESSING' }) : second.promise;
+    }
+    return standard(request);
+  });
+  await tap(talk);
+  await fireEvent.press(screen.getByRole('button', { name: send }));
+  const key = await checkUpload(api, device.bytes);
+  expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
+  await advance(999);
+  expect(api.statusGets()).toHaveLength(0);
+  await advance(1);
+  expect(api.statusGets()).toHaveLength(1);
+  await advance(1999);
+  expect(api.statusGets()).toHaveLength(1);
+  await advance(1);
+  expect(api.statusGets()).toHaveLength(2);
+  await doubleTap('생각하는 중');
+  await advance(4500);
+  expect(api.statusGets().map(r => r.path)).toEqual([api.path + '/' + turnId, api.path + '/' + turnId]);
+  expect(await device.file.bytes()).toEqual(device.bytes);
+  await act(() => second.resolve(turnResponse({ ...answered, clientRequestId: key })));
+  expect(screen.getAllByLabelText('도담이, 늦게 도착한 답변')).toHaveLength(1);
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  expect(device.file.size).toBe(0);
+  await advance(31000);
+  expect(api.turnRequests().map(r => r.method)).toEqual(['POST', 'GET', 'GET']);
+  expect(device.start).toHaveBeenCalledTimes(1);
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
+
+test.each(['통신 실패', '429', '응답 지연'])('%s 이후 직접 다시 확인할 때만 GET 한 건을 보내고 원본과 키를 유지한다', async reason => {
+  const device = recorder();
+  const blocked = deferred<Response>();
+  const manual = deferred<Response>();
+  let calls = 0;
+  const api = await openConversation(processing, async (request, standard) => {
+    if (!request.path.endsWith('/' + turnId)) return standard(request);
+    if (++calls > 1) return manual.promise;
+    if (reason === '응답 지연') return blocked.promise;
+    if (reason === '통신 실패') throw new TypeError('offline');
+    return voiceError(429, 'RATE_LIMITED', { 'Retry-After': '5' });
+  });
+  await tap(talk);
+  await fireEvent.press(screen.getByRole('button', { name: send }));
+  const key = await checkUpload(api, device.bytes);
+  await advance(1000);
+  expect(api.statusGets()).toHaveLength(1);
+  if (reason === '429') {
+    expect(screen.getByRole('button', { name: /다시 확인/ })).toBeDisabled();
+    await advance(4999);
+    expect(screen.getByRole('button', { name: /다시 확인/ })).toBeDisabled();
+    await advance(1);
+  } else if (reason === '응답 지연') {
+    await advance(28999);
+    expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
+    await advance(1);
+  }
+  expect(screen.getByRole('button', { name: '다시 확인' })).toBeEnabled();
+  expectNoTranscription();
+  await advance(31000);
+  expect(api.statusGets()).toHaveLength(1);
+  expect(await device.file.bytes()).toEqual(device.bytes);
+  await doubleTap('다시 확인');
+  await advance(1000);
+  expect(api.statusGets().map(r => r.path)).toEqual([api.path + '/' + turnId, api.path + '/' + turnId]);
+  if (reason === '응답 지연') {
+    await act(() => blocked.resolve(turnResponse({ ...answered, clientRequestId: key, replyText: '이전 시도' })));
+    expect(screen.queryByText('이전 시도', { includeHiddenElements: true })).not.toBeOnTheScreen();
+    expect(device.file.size).toBeGreaterThan(0);
+  }
+  await act(() => manual.resolve(turnResponse({ ...answered, clientRequestId: key })));
+  expect(screen.getByLabelText('도담이, 늦게 도착한 답변')).toBeVisible();
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  expect(device.file.size).toBe(0);
+  expect(api.posts()).toEqual([start, api.path]);
+  expect(device.start).toHaveBeenCalledTimes(1);
+});
+
+test.each(['홈 복귀', '계정 변경'])('상태 GET 중 %s 이후 도착한 답변은 표시·재생하거나 다시 조회하지 않는다', async reason => {
+  const change = observeAppState();
+  const device = recorder();
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  const late = deferred<Response>();
+  let switched = false;
+  const api = await openConversation(processing, async (request, standard) => {
+    if (request.path.endsWith('/' + turnId)) return late.promise;
+    const response = await standard(request);
+    if (!switched || request.path !== '/auth/me') return response;
+    const { data } = await response.json();
+    return new Response(JSON.stringify({ data: { ...data, accountId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' } }),
+      { headers: response.headers });
+  });
+  await tap(talk);
+  await tap(send);
+  const key = await checkUpload(api, device.bytes);
+  await advance(1000);
+  expect(api.statusGets()).toHaveLength(1);
+  if (reason === '홈 복귀') await tap('홈으로');
+  else {
+    await change('background');
+    switched = true;
+    await change('active');
+  }
+  expect(await screen.findByRole('button', { name: '이어하기' })).toBeEnabled();
+  await act(() => late.resolve(turnResponse({ ...answered, clientRequestId: key }, {
+    url: '/api/v1' + api.path + '/' + turnId + '/audio', contentType: 'audio/mp4',
+    expiresAt: new Date(Date.now() + 60000).toISOString(),
+  })));
+  await advance(32000);
+  expect(screen.queryByText(answered.replyText, { includeHiddenElements: true })).not.toBeOnTheScreen();
+  expect(play).not.toHaveBeenCalled();
+  expect(api.turnRequests().map(r => r.method)).toEqual(['POST', 'GET']);
+  expect(api.posts()).toEqual([start, api.path]);
+  if (reason === '계정 변경') expect(device.file.size).toBe(0);
+  else expect(await device.file.bytes()).toEqual(device.bytes);
+});
+
+test('복원 GET의 404가 보류된 POST보다 먼저 와도 같은 키와 파일로 조회만 하고 최종 발화를 한 번 반영한다', async () => {
+  const device = recorder();
+  const post = deferred<Response>();
+  let lookups = 0;
+  const api = await openConversation(async () => post.promise, async (request, standard) => {
+    if (request.path.includes('/turn-requests/')) {
+      if (++lookups === 1) return voiceError(404, 'RESOURCE_NOT_FOUND');
+      return turnResponse({ status: 'PROCESSING', clientRequestId: request.path.split('/').pop() });
+    }
+    if (request.path.endsWith('/' + turnId)) return turnResponse(answered);
+    return standard(request);
+  });
+  await tap(talk);
+  await tap(send);
+  const key = await checkUpload(api, device.bytes);
+  const lookup = start + '/' + api.conversationId + '/turn-requests/' + key;
+  await tap('홈으로');
+  await tap('이어하기');
+  await advance(1000);
+  expect(api.statusGets().map(r => r.path)).toEqual([lookup]);
+  expect(screen.getByRole('button', { name: '확인하는 중' })).toBeDisabled();
+  expect(await device.file.bytes()).toEqual(device.bytes);
+  await act(() => post.resolve(new Response(JSON.stringify({ data: {
+    turn: { ...answered, turnId, clientRequestId: key, sequence: 1, replyText: '이전 방문의 응답' }, audio: null,
+  } }), { status: 201, headers: { 'Content-Type': 'application/json' } })));
+  expect(screen.queryByText('이전 방문의 응답', { includeHiddenElements: true })).not.toBeOnTheScreen();
+  await advance(2000);
+  expect(api.statusGets().map(r => r.path)).toEqual([lookup, lookup]);
+  expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
+  expect(await device.file.bytes()).toEqual(device.bytes);
+  await advance(2000);
+  expect(screen.getAllByLabelText('도담이, 늦게 도착한 답변')).toHaveLength(1);
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  expect(device.file.size).toBe(0);
+  await advance(31000);
+  expect(api.statusGets().map(r => r.path)).toEqual([lookup, lookup, api.path + '/' + turnId]);
+  expect(api.posts()).toEqual([start, api.path, start + '/' + api.conversationId + '/resume']);
+  expect(device.start).toHaveBeenCalledTimes(1);
+});
+
+test.each(['STT_NO_SPEECH', 'AI_TIMEOUT'])('조회로 %s 확정 뒤 다시 녹음해 보낼 때만 새 키를 쓴다', async errorCode => {
+  const first = recorder();
+  const play = jest.spyOn(player, 'playReply');
+  const api = await openConversation(processing, async (request, standard) => {
+    if (request.path.endsWith('/' + turnId)) return turnResponse({ status: 'FAILED', errorCode,
+      childTextVisibility: 'OMITTED', childText: null, replyTextVisibility: 'OMITTED', replyText: null });
+    return standard(request);
+  });
+  await tap(talk);
+  await tap(send);
+  const key = await checkUpload(api, first.bytes);
+  await advance(1000);
+  expect(first.file.size).toBe(0);
+  expectNoTranscription();
+  if (errorCode === 'AI_TIMEOUT') {
+    expect(screen.getByRole('alert', { name: '답변 시간이 지났어요' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: '다시 말하기' })).not.toBeOnTheScreen();
+    await tap('확인');
+  } else expect(screen.getByText(/잘 못 들었어/)).toBeVisible();
+  expect(screen.getByRole('button', { name: '다시 말하기' })).toBeEnabled();
+  expect(play).not.toHaveBeenCalled();
+  const second = recorder(recording(2100));
+  // 같은 위치가 녹음 시작 후 ‘멈추고 보내기’로 바뀐다. 준비 중 연타와 녹음 후 전송을 분리한다.
+  const prepared = deferred<void>();
+  second.start.mockReturnValueOnce(prepared.promise);
+  await doubleTap('다시 말하기');
+  expect(screen.getByRole('button', { name: '준비 중' })).toBeDisabled();
+  expect(second.start).toHaveBeenCalledTimes(1);
+  expect(second.stop).not.toHaveBeenCalled();
+  await act(() => prepared.resolve());
+  expect(screen.getByRole('button', { name: send })).toBeEnabled();
+  expect(api.turnRequests().map(r => r.method)).toEqual(['POST', 'GET']);
+  await doubleTap(send);
+  expect(await checkUpload(api, second.bytes, 2)).not.toBe(key);
+  expect(second.stop).toHaveBeenCalledTimes(1);
+});
+
+test('상태 조회 중 401이면 계정 화면으로 이동하고 원본·이전 대화·남은 조회를 정리한다', async () => {
+  const device = recorder();
+  const api = await openConversation(processing, async (request, standard) => request.path.endsWith('/' + turnId)
+    ? voiceError(401, 'AUTHENTICATION_REQUIRED') : standard(request));
+  await tap(talk);
+  await tap(send);
+  await advance(1000);
+  expect(await screen.findByRole('header', { name: '보호자 로그인' })).toBeVisible();
+  await advance(31000);
+  expect(screen.queryByText(/별이야/, { includeHiddenElements: true })).not.toBeOnTheScreen();
+  expect(device.file.size).toBe(0);
+  expect(api.turnRequests().map(r => r.method)).toEqual(['POST', 'GET']);
+  expect(api.posts()).toEqual([start, api.path]);
+});
+
+const exampleChild = '토끼가 사는 집이야. 창문도 있어!';
+const exampleReply = '토끼가 창밖으로 뭘 볼 수 있을까?';
+
+// 왼쪽 말풍선과 구분해 오른쪽 목록의 모든 행을 순서대로 검증한다. 팝업 뒤의 목록도 포함한다.
+function expectExampleHistory(pairs: number) {
+  const options = { includeHiddenElements: true };
+  const history = within(screen.getByTestId('conversation-history', options));
+  const rows = history.getAllByLabelText(/^(아이|도담이), /, options);
+  expect(rows).toHaveLength(1 + pairs * 2);
+  expect(rows[0]).toHaveAccessibleName('도담이, 별이야, 오늘 만나서 반가워!');
+  for (let i = 1; i < rows.length; i += 2) {
+    expect(rows[i]).toHaveAccessibleName('아이, ' + exampleChild);
+    expect(rows[i]).toHaveTextContent(exampleChild);
+    expect(rows[i + 1]).toHaveAccessibleName('도담이, ' + exampleReply);
+    expect(rows[i + 1]).toHaveTextContent(exampleReply);
+  }
+}
+
+const transcribing = '내 말을 글로 옮기는 중';
+const hidden = { includeHiddenElements: true };
+
+function expectTranscribing() {
+  const history = within(screen.getByTestId('conversation-history'));
+  expect(history.getByRole('progressbar', { name: transcribing, busy: true })).toBeVisible();
+  expect(screen.getAllByText(transcribing, hidden)).toHaveLength(1);
+}
+
+function expectNoTranscription() {
+  expect(screen.queryByText(transcribing, hidden)).not.toBeOnTheScreen();
+  expect(screen.queryByLabelText(transcribing, hidden)).not.toBeOnTheScreen();
+}
+
+function expectChildFirst(child: string, reply: string) {
+  expectNoTranscription();
+  expect(screen.getByLabelText('아이, ' + child)).toBeVisible();
+  expect(screen.queryByText(reply, hidden)).not.toBeOnTheScreen();
+  expect(screen.queryByLabelText('도담이, ' + reply, hidden)).not.toBeOnTheScreen();
+  expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: talk })).not.toBeOnTheScreen();
+}
+
+// 실서버 모드의 홈 진입 제한은 유지한다. 대화 화면부터 실제 API client를 사용하고 네트워크만 대체한다.
+test.each([
+  { status: 201, processingBehindDialog: false },
+  { status: 202, processingBehindDialog: false },
+  { status: 202, processingBehindDialog: true },
+])('실제 API 호출 코드의 $status 응답에서 아이를 표시한 700ms 뒤에만 답변과 음성 GET을 허용한다 · 팝업 뒤 처리 중 $processingBehindDialog', async ({
+  status, processingBehindDialog,
+}) => {
+  process.env.EXPO_PUBLIC_API_MODE = 'real';
+  const handlers = jest.spyOn(mockApi, 'registerExampleHandlers');
+  const device = recorder();
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  const home = createHomeFixture();
+  const { serviceDate, serverTime: startedAt, closesAt: scheduledEndAt } = home.availability;
+  const conversationId = '66666666-6666-4666-8666-666666666666';
+  const base = 'https://api.example.invalid/api/v1';
+  const upload = base + start + '/' + conversationId + '/turns';
+  const statusUrl = upload + '/' + turnId;
+  const childText = '오늘 구름을 봤어.';
+  const replyText = '어떤 모양이었어?';
+  const post = deferred<Response>();
+  let checks = 0;
+  const json = (body: unknown, code = 200) => new Response(JSON.stringify(body), {
+    status: code, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+  });
+  const fetchImpl = jest.fn<ApiFetch>(async url => {
+    if (url === base + '/auth/csrf') return json({ headerName: 'X-XSRF-TOKEN', parameterName: '_csrf', token: 'fixture' });
+    if (url === base + start) return json({ data: { conversationId, serviceDate, startedAt, scheduledEndAt, status: 'ACTIVE' } }, 201);
+    if (url === upload) return post.promise;
+    if (url === statusUrl) {
+      if (processingBehindDialog && ++checks === 1) return json({ data: {
+        turn: { ...data.turn, status: 'PROCESSING', replyText: null, replyTextVisibility: 'OMITTED' }, audio: null,
+      } });
+      return json({ data });
+    }
+    if (url === statusUrl + '/audio') return new Response(new Uint8Array([1, 2]).buffer, { headers: { 'Content-Type': 'audio/mp4' } });
+    throw Error('Unexpected request');
+  });
+  const result = createApiClient(undefined, { fetchImpl });
+  if (!result.ok) throw Error('configuration');
+  const client = result.value;
+  const entry = createEntryController(client, () => 0);
+  await render(<EntrySessionContext.Provider value={{ ...entry, client, childCharacters: [], refreshEntry: entry.refresh,
+    isHomeVisitCurrent: () => true }}>
+    <ConversationEntry visit={1} scope={{ serviceDate }} home={home} deadline={performance.now() + 60000}
+      layout={conversationLayout(1280, 800, 1)} reduceMotion onHome={jest.fn()} onRequestHome={jest.fn()} />
+  </EntrySessionContext.Provider>);
+  await tap(talk);
+  await tap(send);
+  const calls = () => fetchImpl.mock.calls.map(([url, init]) => [init.method, url]);
+  const expected = [['GET', base + '/auth/csrf'], ['POST', base + start], ['POST', upload]];
+  expect(calls()).toEqual(expected);
+  const request = fetchImpl.mock.calls[2][1];
+  expect(request).toMatchObject({ credentials: 'include', cache: 'no-store' });
+  expect(new Headers(request.headers).get('X-XSRF-TOKEN')).toBe('fixture');
+  const form = request.body as FormData;
+  expect(Array.from(form.keys())).toEqual(['audio', 'clientRequestId']);
+  const clientRequestId = form.get('clientRequestId');
+  expect(clientRequestId).toEqual(expect.stringMatching(/^[0-9a-f-]{36}$/i));
+  const data = {
+    turn: { ...answered, clientRequestId, turnId, sequence: 1, childTextVisibility: 'VISIBLE', childText, replyText },
+    audio: { url: statusUrl + '/audio', contentType: 'audio/mp4', expiresAt: new Date(Date.now() + 60000).toISOString() },
+  };
+  expectTranscribing();
+  if (status === 202) {
+    await act(() => post.resolve(json({ data: { status: 'PROCESSING', turnId, clientRequestId,
+      statusUrl: '/api/v1' + start + '/' + conversationId + '/turns/' + turnId } }, 202)));
+    await advance(3000);
+    expect(calls()).toEqual(expected);
+    expectNoTranscription();
+    if (processingBehindDialog) {
+      await fireEvent.press(screen.getByRole('button', { name: '다시 확인' }));
+      expected.push(['GET', statusUrl]);
+      expect(screen.getByRole('header', { name: '답변을 확인하지 못했어요' })).toBeVisible();
+      expect(screen.queryByLabelText('아이, ' + childText)).not.toBeOnTheScreen();
+      await advance(1500);
+      expect(calls()).toEqual(expected);
+      expect(screen.getByRole('button', { name: '다시 확인' })).toBeEnabled();
+      expect(screen.queryByLabelText('아이, ' + childText)).not.toBeOnTheScreen();
+      expect(play).not.toHaveBeenCalled();
+    }
+    await fireEvent.press(screen.getByRole('button', { name: '다시 확인' }));
+    expected.push(['GET', statusUrl]);
+  } else await act(() => post.resolve(json({ data }, 201)));
+  expectChildFirst(childText, replyText);
+  expect(device.file.size).toBe(0);
+  await doubleTap('생각하는 중');
+  await advance(699);
+  expectChildFirst(childText, replyText);
+  expect(calls()).toEqual(expected);
+  expect(play).not.toHaveBeenCalled();
+  await advance(1);
+  expect(screen.getAllByText(replyText, hidden)).toHaveLength(2);
+  expect(screen.getByLabelText('도담이, ' + replyText)).toBeVisible();
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  expect(calls()).toEqual([...expected, ['GET', statusUrl + '/audio']]);
+  for (const [, init] of fetchImpl.mock.calls.slice(3)) {
+    expect(init.credentials).toBe('include');
+    expect(init.body).toBeUndefined();
+  }
+  expect(play).toHaveBeenCalledTimes(1);
+  expect(device.start).toHaveBeenCalledTimes(1);
+  expect(handlers).not.toHaveBeenCalled();
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
+
+test.each(['홈', '백그라운드', '비활성'])('아이만 표시된 시점에 %s 이탈하면 확정 기록만 남고 지연된 답변 음성을 요청하지 않는다', async exit => {
+  process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
+  const change = observeAppState();
+  recorder();
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  const api = await openConversation();
+  await tap(talk);
+  await fireEvent.press(screen.getByRole('button', { name: send }));
+  await advance(700);
+  expectChildFirst(exampleChild, exampleReply);
+  if (exit === '홈') await tap('홈으로');
+  else await change(exit === '비활성' ? 'inactive' : 'background');
+  if (exit !== '비활성') {
+    expect(screen.queryByText(exampleChild, hidden)).not.toBeOnTheScreen();
+    expect(screen.queryByText(exampleReply, hidden)).not.toBeOnTheScreen();
+  }
+  if (exit === '홈') await tap('이어하기');
+  else await change('active');
+  expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
+  expectExampleHistory(1);
+  await advance(5000);
+  expectNoTranscription();
+  expectExampleHistory(1);
+  expect(api.turnRequests().map(r => r.method)).toEqual(['POST']);
+  expect(play).not.toHaveBeenCalled();
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
+});
+
+test.each(['OMITTED', 'REDACTED'])('처리 중 공개된 아이 문장이 최종 %s로 바뀌면 이전 글을 접근성 트리에서도 지운다', async visibility => {
+  recorder();
+  const before = '먼저 보인 문장';
+  const after = '허용된 대체문';
+  let checks = 0;
+  const api = await openConversation(processing, async (request, standard) => {
+    if (!request.path.endsWith('/' + turnId)) return standard(request);
+    if (++checks === 1) return turnResponse({ ...answered, status: 'PROCESSING', childTextVisibility: 'VISIBLE', childText: before });
+    return turnResponse({ ...answered, childTextVisibility: visibility, childText: visibility === 'REDACTED' ? after : before });
+  });
+  await tap(talk);
+  await fireEvent.press(screen.getByRole('button', { name: send }));
+  await advance(1000);
+  expectChildFirst(before, answered.replyText);
+  await advance(2000);
+  expectNoTranscription();
+  expect(screen.queryByText(before, hidden)).not.toBeOnTheScreen();
+  expect(screen.queryByLabelText('아이, ' + before, hidden)).not.toBeOnTheScreen();
+  if (visibility === 'REDACTED') expect(screen.getByLabelText('아이, ' + after)).toBeVisible();
+  else expect(screen.queryByLabelText(/^아이, /, hidden)).not.toBeOnTheScreen();
+  expect(screen.getAllByText(answered.replyText, hidden)).toHaveLength(2);
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  expect(api.turnRequests().map(r => r.method)).toEqual(['POST', 'GET', 'GET']);
+});
+
+test('처리 중 공개된 아이 문장은 답변보다 먼저 한 번만 표시하고 최종 응답에도 중복하지 않는다', async () => {
+  process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
+  recorder();
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  const child = { childText: '별을 보러 갔어.', childTextVisibility: 'VISIBLE' };
+  let checks = 0;
+  const api = await openConversation(processing, async (request, standard) => {
+    if (!request.path.endsWith('/' + turnId)) return standard(request);
+    return ++checks === 1
+      ? turnResponse({ ...child, status: 'PROCESSING', replyText: null, replyTextVisibility: 'OMITTED' })
+      : turnResponse({ ...answered, ...child });
+  });
+  await tap(talk);
+  await tap(send);
+  expectExampleHistory(0);
+  expectTranscribing();
+  await advance(1000);
+  expectNoTranscription();
+  const rows = () => within(screen.getByTestId('conversation-history')).getAllByLabelText(/^(아이|도담이), /);
+  expect(rows()).toHaveLength(2);
+  expect(rows()[1]).toHaveAccessibleName('아이, 별을 보러 갔어.');
+  expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
+  expect(screen.queryByText(answered.replyText)).not.toBeOnTheScreen();
+  expect(play).not.toHaveBeenCalled();
+  await advance(2000);
+  expect(rows()).toHaveLength(3);
+  expect(rows()[1]).toHaveAccessibleName('아이, 별을 보러 갔어.');
+  expect(rows()[2]).toHaveAccessibleName('도담이, ' + answered.replyText);
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  expect(api.turnRequests().map(r => r.method)).toEqual(['POST', 'GET', 'GET']);
+  expect(play).not.toHaveBeenCalled();
+});
+
+test('DEV 지연 미리보기에서만 202를 조회해 새 답변을 한 번 읽고, 이어하기에서는 중복 재생하지 않는다', async () => {
+  process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
+  process.env.EXPO_PUBLIC_TURN_PREVIEW = 'delayed';
+  const device = recorder();
+  const playing = deferred<'finished'>();
+  const play = jest.spyOn(player, 'playReply').mockReturnValue(playing.promise);
+  jest.spyOn(preview, 'previewAudio').mockImplementation(async () =>
+    new Response(new Uint8Array([1, 2]).buffer, { headers: { 'Content-Type': 'audio/mp4' } }));
+  const api = await openConversation();
+  await tap(talk);
+  await tap(send);
+  await checkUpload(api, device.bytes);
+  await advance(700);
+  expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
+  expect(play).not.toHaveBeenCalled();
+  expectExampleHistory(0);
+  expectTranscribing();
+  await advance(10000);
+  const reads = api.statusGets();
+  expect(reads.length).toBeGreaterThan(0);
+  expect(reads.every(r => r.path === reads[0].path && r.body === undefined)).toBe(true);
+  const audio = api.turnRequests().filter(r => r.path.endsWith('/audio'));
+  expect(audio.map(r => [r.method, r.path])).toEqual([['GET', reads[0].path + '/audio']]);
+  expect(device.file.size).toBe(0);
+  expect(play).toHaveBeenCalledTimes(1);
+  await act(() => play.mock.calls[0][1].playing(true));
+  await doubleTap('도담이가 말해요');
+  expect(device.start).toHaveBeenCalledTimes(1);
+  await act(() => playing.resolve('finished'));
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  expectExampleHistory(1);
+  const before = api.turnRequests();
+  await tap('홈으로');
+  await tap('이어하기');
+  await advance(31000);
+  expectExampleHistory(1);
+  expect(api.turnRequests()).toEqual(before);
+  expect(api.uploads()).toHaveLength(1);
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
+  expect(play).toHaveBeenCalledTimes(1);
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
+
+test.each(['진행 중', '키 404'])('자동 조회 종료 후 다시 확인 결과가 %s이면 한 번만 조회하고 다음 선택을 기다린다', async kind => {
+  const device = recorder();
+  const missing = kind === '키 404';
+  let checks = 0;
+  const api = await openConversation(missing ? lostResponse : processing, async (request, standard) => {
+    if (!request.path.includes('/turn-requests/') && !request.path.endsWith('/' + turnId)) return standard(request);
+    checks++;
+    if (missing) return voiceError(404, 'RESOURCE_NOT_FOUND');
+    if (checks === 1) return voiceError(429, 'RATE_LIMITED', { 'Retry-After': '3' });
+    return turnResponse({ status: 'PROCESSING' });
+  });
+  await tap(talk);
+  await fireEvent.press(screen.getByRole('button', { name: send }));
+  const key = await checkUpload(api, device.bytes);
+  const lookup = missing ? start + '/' + api.conversationId + '/turn-requests/' + key : api.path + '/' + turnId;
+  const automatic = missing ? 15 : 1;
+  await advance(30000);
+  expect(api.statusGets().map(r => r.path)).toEqual(Array(automatic).fill(lookup));
+  expect(screen.getByRole('button', { name: '다시 확인' })).toBeEnabled();
+  await tap('다시 확인');
+  await advance(31000);
+  expect(api.statusGets().map(r => r.path)).toEqual(Array(automatic + 1).fill(lookup));
+  expect(screen.getByRole('button', { name: '다시 확인' })).toBeEnabled();
+  expect(screen.queryByRole('button', { name: '다시 말하기' })).not.toBeOnTheScreen();
+  expect(await device.file.bytes()).toEqual(device.bytes);
+  await tap('홈으로');
+  await advance(31000);
+  expect(api.statusGets()).toHaveLength(automatic + 1);
+  expect(api.posts()).toEqual([start, api.path]);
+  expect(device.start).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['키 포함', 'VISIBLE', 'VISIBLE'], ['키 생략', 'VISIBLE', 'VISIBLE'],
+  ['키 포함', 'OMITTED', 'REDACTED'], ['키 생략', 'REDACTED', 'OMITTED'],
+  ['키 포함', 'OMITTED', 'OMITTED'], ['키 생략', 'REDACTED', 'REDACTED'],
+])('유실 뒤 복원한 발화에 키 조회 결과를 한 번만 적용한다 (%s, 아이 %s, 답변 %s)', async (mode, child, reply) => {
+  const device = recorder();
+  const childText = child === 'VISIBLE' ? '아이 원문' : child === 'REDACTED' ? '아이 대체문' : null;
+  const replyText = reply === 'VISIBLE' ? '답변 원문' : reply === 'REDACTED' ? '답변 대체문' : null;
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  let key: Awaited<ReturnType<typeof checkUpload>>;
+  const api = await openConversation(lostResponse, async (request, standard) => {
+    if (request.path.includes('/turn-requests/')) {
+      return turnResponse({ status: 'SUCCEEDED', clientRequestId: key,
+        childTextVisibility: child, childText, replyTextVisibility: reply, replyText }, {
+        url: '/api/v1' + request.path.split('/turn-requests/')[0] + '/turns/' + turnId + '/audio',
+        contentType: 'audio/mp4', expiresAt: new Date(Date.now() + 60000).toISOString(),
+      });
+    }
+    const response = await standard(request);
+    if (!request.path.endsWith('/resume')) return response;
+    const { data } = await response.json();
+    const turn = { turnId, sequence: 1, status: 'SUCCEEDED', ...(mode === '키 포함' ? { clientRequestId: key } : {}),
+      childTextVisibility: 'VISIBLE', childText: '아이 원문', replyTextVisibility: 'VISIBLE', replyText: '답변 원문' };
+    return new Response(JSON.stringify({ data: { ...data, turns: [turn] } }), { headers: response.headers });
+  });
+  await tap(talk);
+  await tap(send);
+  key = await checkUpload(api, device.bytes);
+  await tap('홈으로');
+  await tap('이어하기');
+  // 유실 건은 복원 목록에 요청 키가 있어도 해당 키로 먼저 확인한다.
+  expect(screen.getByRole('button', { name: '확인하는 중' })).toBeDisabled();
+  expect(await device.file.bytes()).toEqual(device.bytes);
+  expect(screen.getByLabelText('아이, 아이 원문')).toBeVisible();
+  expect(screen.getByLabelText('도담이, 답변 원문')).toBeVisible();
+  await advance(1000);
+  // 첫 인사 외에는 최신 허용 행만 남긴다. 왼쪽 말풍선과 숨겨진 접근성 트리까지 확인한다.
+  expect(screen.queryByText(exampleChild, { includeHiddenElements: true })).not.toBeOnTheScreen();
+  if (child !== 'VISIBLE') expect(screen.queryByText('아이 원문', { includeHiddenElements: true })).not.toBeOnTheScreen();
+  if (reply !== 'VISIBLE') expect(screen.queryByText('답변 원문', { includeHiddenElements: true })).not.toBeOnTheScreen();
+  if (childText) expect(screen.getAllByLabelText('아이, ' + childText)).toHaveLength(1);
+  if (replyText) expect(screen.getAllByLabelText('도담이, ' + replyText)).toHaveLength(1);
+  expect(screen.getAllByLabelText(/^(아이|도담이), /)).toHaveLength(1 + Number(!!childText) + Number(!!replyText));
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  expect(device.file.size).toBe(0);
+  await advance(31000);
+  const lookup = start + '/' + api.conversationId + '/turn-requests/' + key;
+  expect(api.turnRequests().map(r => r.path)).toEqual([api.path, lookup]);
+  expect(api.statusGets().map(r => r.path)).toEqual([lookup]);
+  expect(api.uploads()).toHaveLength(1);
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
+  expect(play).not.toHaveBeenCalled();
+});
+
+test('조회 중 대화가 종료 처리되면 홈을 다시 읽고 녹음·조회·대화 시작을 차단한다', async () => {
+  const device = recorder();
+  let closing = false;
+  const api = await openConversation(processing, async (request, standard) => {
+    if (request.path.endsWith('/' + turnId)) {
+      closing = true;
+      return voiceError(409, 'CONVERSATION_CLOSING');
+    }
+    if (closing && request.path.endsWith('/home')) {
+      return new Response(JSON.stringify({ data: createHomeFixture({ closing }) }), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      });
+    }
+    return standard(request);
+  });
+  await tap(talk);
+  await tap(send);
+  await advance(1000);
+  expect(await screen.findByText('대화를 마무리하고 있어요.')).toBeVisible();
+  await advance(31000);
+  expect(screen.queryByRole('button', { name: /^(눌러서 말하기|이어하기|대화하기)$/ })).not.toBeOnTheScreen();
+  expect(api.turnRequests().map(r => r.method)).toEqual(['POST', 'GET']);
+  expect(api.posts()).toEqual([start, api.path]);
+  expect(device.file.size).toBe(0);
+});
+
+test('DEV walkthrough 6회에서 조회·수동 확인·재녹음이 섞여도 보낸 횟수만큼만 새 키를 쓴다', async () => {
+  process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
+  process.env.EXPO_PUBLIC_TURN_PREVIEW = 'walkthrough';
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  jest.spyOn(preview, 'previewAudio').mockImplementation(async () =>
+    new Response(new Uint8Array([1, 2]).buffer, { headers: { 'Content-Type': 'audio/mp4' } }));
+  const api = await openConversation();
+  const sent = new Set();
+  let pairs = 0;
+  const scenarios = ['처리 중', '유실', '통신 실패', '무음', '제한', '일반'];
+  for (const [index, scenario] of scenarios.entries()) {
+    const device = recorder();
+    const before = api.statusGets().length;
+    await tap(scenario === '제한' ? '다시 말하기' : talk);
+    await tap(send);
+    const key = await checkUpload(api, device.bytes, index + 1);
+    sent.add(key);
+    expectExampleHistory(pairs);
+    expectTranscribing();
+    await advance(1700);
+    if (scenario === '처리 중' || scenario === '유실') {
+      const name = scenario === '유실' ? '확인하는 중' : '생각하는 중';
+      expect(screen.getByRole('button', { name })).toBeDisabled();
+      expect(await device.file.bytes()).toEqual(device.bytes);
+      expectExampleHistory(pairs);
+      if (scenario === '유실') expectNoTranscription();
+      else expectTranscribing();
+      await advance(2000);
+    } else if (scenario === '통신 실패' || scenario === '제한') {
+      const title = scenario === '통신 실패' ? '답변을 확인하지 못했어요' : '요청이 많아요';
+      expect(screen.getByRole('header')).toHaveTextContent(title);
+      if (scenario === '통신 실패') expect(screen.getByText('인터넷 연결을 확인해 주세요.')).toBeVisible();
+      await advance(5000);
+      expect(api.statusGets()).toHaveLength(before + 1);
+      expect(await device.file.bytes()).toEqual(device.bytes);
+      expectExampleHistory(pairs);
+      expectNoTranscription();
+      await fireEvent.press(screen.getByRole('button', { name: '다시 확인' }));
+    }
+    const reads = api.statusGets().slice(before);
+    expect(reads).toHaveLength(scenario === '일반' ? 0 : scenario === '무음' ? 1 : 2);
+    if (scenario === '유실') {
+      const path = start + '/' + api.conversationId + '/turn-requests/' + key;
+      expect(reads.map(r => r.path)).toEqual([path, path]);
+    }
+    expect(device.file.size).toBe(0);
+    expectNoTranscription();
+    if (scenario !== '일반' && scenario !== '무음') {
+      expect(screen.getAllByLabelText('아이, ' + exampleChild)).toHaveLength(pairs + 1);
+      expect(screen.queryAllByLabelText('도담이, ' + exampleReply, hidden)).toHaveLength(pairs);
+      expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
+      expect(play).toHaveBeenCalledTimes(pairs);
+      await advance(700);
+    }
+    expect(screen.getByRole('button', { name: scenario === '무음' ? '다시 말하기' : talk })).toBeEnabled();
+    expect(api.uploads()).toHaveLength(index + 1);
+    expect(sent.size).toBe(index + 1);
+    if (scenario !== '무음') pairs++;
+    expectExampleHistory(pairs);
+    expect(play).toHaveBeenCalledTimes(pairs);
+  }
+  const beforeResume = api.turnRequests();
+  expect(api.statusGets()).toHaveLength(9);
+  await tap('홈으로');
+  await tap('이어하기');
+  expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
+  await advance(31000);
+  expectExampleHistory(5);
+  expectNoTranscription();
+  expect(api.turnRequests()).toEqual(beforeResume);
+  expect(play).toHaveBeenCalledTimes(5);
+  expect(api.turnRequests().filter(r => r.path.endsWith('/audio'))).toHaveLength(5);
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
+
+test('수동 확인 GET 도중 홈 이탈 후 같은 발화를 이어도 직접 다시 확인하기 전까지 조회하지 않는다', async () => {
+  const device = recorder();
+  const stale = deferred<Response>();
+  let calls = 0;
+  const api = await openConversation(processing, async (request, standard) => {
+    if (request.path.endsWith('/' + turnId)) {
+      calls++;
+      if (calls === 1) throw new TypeError('offline');
+      if (calls === 2) return stale.promise;
+      return turnResponse(answered);
+    }
+    const response = await standard(request);
+    if (!request.path.endsWith('/resume')) return response;
+    const { data } = await response.json();
+    const turn = { turnId, sequence: 1, status: 'PROCESSING' };
+    return new Response(JSON.stringify({ data: { ...data, processingTurnId: turnId, turns: [turn] } }),
+      { headers: response.headers });
+  });
+  await tap(talk);
+  await tap(send);
+  await advance(1000);
+  await tap('다시 확인');
+  expect(api.statusGets()).toHaveLength(2);
+  expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
+  await tap('홈으로');
+  await tap('이어하기');
+  await advance(5000);
+  expect(api.statusGets()).toHaveLength(2);
+  await act(() => stale.resolve(turnResponse({ ...answered, replyText: '이전 방문의 답변' })));
+  expect(screen.queryByText('이전 방문의 답변', { includeHiddenElements: true })).not.toBeOnTheScreen();
+  expect(await device.file.bytes()).toEqual(device.bytes);
+  expect(screen.getByRole('button', { name: '다시 확인' })).toBeEnabled();
+  await tap('다시 확인');
+  expect(api.statusGets().map(r => r.path)).toEqual(Array(3).fill(api.path + '/' + turnId));
+  expect(screen.getByLabelText('도담이, 늦게 도착한 답변')).toBeVisible();
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  expect(device.file.size).toBe(0);
+  expect(api.posts()).toEqual([start, api.path, start + '/' + api.conversationId + '/resume']);
+});
+
+test.each(['기본', 'voice'])('%s DEV에서 전송 중 홈 이탈 후 기존 키로 접수를 확인하고 다시 녹음할 수 있다', async mode => {
+  if (mode === 'voice') process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
+  const first = recorder();
+  const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
+  jest.spyOn(preview, 'previewAudio').mockImplementation(async () =>
+    new Response(new Uint8Array([1, 2]).buffer, { headers: { 'Content-Type': 'audio/mp4' } }));
+  const api = await openConversation();
+  await tap(talk);
+  await tap(send);
+  const key = await checkUpload(api, first.bytes);
+  expect(screen.getByRole('button', { name: '보내는 중' })).toBeDisabled();
+  await tap('홈으로');
+  expectNoTranscription();
+  await advance(1000);
+  expect(api.statusGets()).toHaveLength(0);
+  expect(await first.file.bytes()).toEqual(first.bytes);
+  await tap('이어하기');
+  await advance(5000);
+  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  const lookup = start + '/' + api.conversationId + '/turn-requests/' + key;
+  expect(api.turnRequests().map(r => r.path)).toEqual([api.path, lookup]);
+  expect(play).not.toHaveBeenCalled();
+  expect(player.playGreeting).toHaveBeenCalledTimes(1);
+  expectExampleHistory(mode === 'voice' ? 1 : 0);
+  expectNoTranscription();
+  expect(first.file.size).toBe(0);
+  const next = recorder(recording(1600));
+  await tap(talk);
+  expect(next.start).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('button', { name: send })).toBeEnabled();
+  await tap('홈으로');
+  expect(api.posts()).toEqual([start, api.path, start + '/' + api.conversationId + '/resume']);
+});
+
 test.each(['이탈', '유지'])('CSRF 명시 거절 뒤 토큰 갱신 대기 중 화면 %s 시 중복 전송하지 않는다', async action => {
   const device = recorder();
   const refresh = deferred<void>();
@@ -752,7 +1527,7 @@ test.each(['이탈', '유지'])('CSRF 명시 거절 뒤 토큰 갱신 대기 중
   expect(api.uploads()).toHaveLength(1);
   if (action === '이탈') {
     await tap('이어하기');
-    expect(screen.queryByRole('button', { name: '확인 안 됨' })).not.toBeOnTheScreen();
+    expect(screen.queryByRole('button', { name: '확인하는 중' })).not.toBeOnTheScreen();
     expect(device.file.size).toBe(0);
     expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
     expect(api.turnRequests()).toHaveLength(1);
@@ -814,12 +1589,11 @@ test.each(['202', '유실'])('%s 후 inactive → active에서 권한이 철회�
   await tap(talk);
   await tap(send);
   const key = await checkUpload(api, device.bytes);
-  if (kind === '유실') await tap('확인');
   await change('inactive');
   expect(await device.file.bytes()).toEqual(device.bytes);
   checkPermission.mockClear().mockResolvedValue(permission(PermissionStatus.DENIED, false));
   await change('active');
-  const name = kind === '202' ? '생각하는 중' : '확인 안 됨';
+  const name = kind === '202' ? '생각하는 중' : '확인하는 중';
   expect(screen.getByRole('button', { name })).toBeDisabled();
   expect(checkPermission).toHaveBeenCalledTimes(1);
   expect(device.file.size).toBe(0);
@@ -850,7 +1624,6 @@ test.each([
   await tap(talk);
   await tap(send);
   const key = await checkUpload(api, device.bytes);
-  if (kind === '유실') await tap('확인');
   await change('background');
   expect(await device.file.bytes()).toEqual(device.bytes);
   recovering = true;
@@ -885,7 +1658,7 @@ test.each([
   expect(device.file.size).toBe(0);
   expect(controllers.mock.lastCall?.[0].scope.pending?.upload.clientRequestId).toBe(key);
   expect(api.posts()).toEqual([start, api.path, start + '/' + api.conversationId + '/resume']);
-  const name = kind === '202' ? '생각하는 중' : '확인 안 됨';
+  const name = kind === '202' ? '생각하는 중' : '확인하는 중';
   expect(await screen.findByRole('button', { name })).toBeDisabled();
   expect(device.file.size).toBe(0);
   await expect(device.file.bytes()).rejects.toThrow();
@@ -894,25 +1667,29 @@ test.each([
   expect(api.turnRequests()).toHaveLength(1);
 });
 
-test.each(['202', '응답 유실'])('%s이면 자동 재요청 없이 같은 대화에서 같은 파일과 요청 키만 보존한다', async kind => {
+test.each(['202', '응답 유실'])('%s이면 홈에서 조회를 멈추고 이어하기에서 동일한 발화만 조회하며 원본·키를 보존한다', async kind => {
   const device = recorder();
   const controllers = jest.spyOn(voiceController, 'createVoiceController');
-  const api = await openConversation(kind === '202' ? processing : lostResponse);
+  const api = await openConversation(kind === '202' ? processing : lostResponse, async (request, standard) => {
+    if (request.path.endsWith('/' + turnId)) return turnResponse({ status: 'PROCESSING' });
+    if (request.path.includes('/turn-requests/')) return voiceError(404, 'RESOURCE_NOT_FOUND');
+    return standard(request);
+  });
   await tap(talk);
   await tap(send);
   const key = await checkUpload(api, device.bytes);
-  if (kind === '응답 유실') {
-    expect(await screen.findByRole('header', { name: '도착했는지 확인하지 못했어요' })).toBeVisible();
-    await tap('확인');
-  }
-  const name = kind === '202' ? '생각하는 중' : '확인 안 됨';
+  const name = kind === '202' ? '생각하는 중' : '확인하는 중';
   expect(await screen.findByRole('button', { name })).toBeDisabled();
   await tap('홈으로');
+  await advance(5000);
+  expect(api.statusGets()).toHaveLength(0);
   expect(await device.file.bytes()).toEqual(device.bytes);
   await tap('이어하기');
   expect(await screen.findByRole('button', { name })).toBeDisabled();
-  await act(async () => { await jest.advanceTimersByTimeAsync(10000); });
-  expect(api.turnRequests()).toHaveLength(1);
+  await advance(9500);
+  const lookup = kind === '202' ? api.path + '/' + turnId : start + '/' + api.conversationId + '/turn-requests/' + key;
+  expect(api.statusGets().map(r => r.path)).toEqual(Array(5).fill(lookup));
+  expect(api.posts()).toEqual([start, api.path, start + '/' + api.conversationId + '/resume']);
   const retained = controllers.mock.lastCall?.[0].scope.pending;
   expect(retained?.upload.file).toBe(device.file);
   expect(retained?.upload.clientRequestId).toBe(key);
@@ -925,6 +1702,8 @@ test.each(['202', '응답 유실'])('%s이면 자동 재요청 없이 같은 대
   await tap('로그아웃');
   expect(await screen.findByRole('header', { name: '보호자 로그인' })).toBeVisible();
   expect(device.file.size).toBe(0);
+  await advance(31000);
+  expect(api.statusGets()).toHaveLength(5);
   expect(api.uploads()).toHaveLength(1);
 });
 
@@ -989,14 +1768,23 @@ test('녹음 시험은 직접 보낸 뒤에만 재생하고 두 발화의 순서
   const play = jest.spyOn(player, 'playReply').mockReturnValueOnce(playing.promise).mockResolvedValue('finished');
   const api = await openConversation();
   expect(player.playGreeting).toHaveBeenCalledTimes(1);
-  const label = '도담이, 토끼가 창밖으로 뭘 볼 수 있을까?';
+  const label = '도담이, ' + exampleReply;
   await act(async () => { await jest.advanceTimersByTimeAsync(3000); });
   expect(api.turnRequests()).toHaveLength(0);
-  expect(screen.queryByLabelText(label)).not.toBeOnTheScreen();
+  expectExampleHistory(0);
   await tap(talk);
-  await tap(send);
-  await act(async () => { await jest.advanceTimersByTimeAsync(700); });
+  await fireEvent.press(screen.getByRole('button', { name: send }));
+  expectTranscribing();
+  await advance(700);
   expect(first.file.size).toBe(0);
+  expectChildFirst(exampleChild, exampleReply);
+  await advance(699);
+  expectChildFirst(exampleChild, exampleReply);
+  expect(api.turnRequests().map(r => r.method)).toEqual(['POST']);
+  expect(audio).not.toHaveBeenCalled();
+  expect(play).not.toHaveBeenCalled();
+  await advance(1);
+  expect(screen.getAllByText(exampleReply, hidden)).toHaveLength(2);
   expect(play).toHaveBeenCalledTimes(1);
   expect(screen.getByLabelText(label)).toBeVisible();
   expect(screen.getByRole('button', { name: '준비 중', busy: true })).toBeDisabled();
@@ -1008,22 +1796,28 @@ test('녹음 시험은 직접 보낸 뒤에만 재생하고 두 발화의 순서
   expect(first.start).toHaveBeenCalledTimes(1);
   await act(() => playing.resolve('finished'));
   expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  expectExampleHistory(1);
   const second = recorder(recording(2200));
   await tap(talk);
   expect(screen.getByLabelText(label)).toBeVisible();
-  await tap(send);
-  await act(async () => { await jest.advanceTimersByTimeAsync(700); });
+  await fireEvent.press(screen.getByRole('button', { name: send }));
+  expectTranscribing();
+  await advance(700);
   expect(second.file.size).toBe(0);
-  expect(screen.getAllByLabelText(label)).toHaveLength(2);
+  expectNoTranscription();
+  expect(screen.getAllByLabelText('아이, ' + exampleChild)).toHaveLength(2);
+  expect(screen.getAllByText(exampleReply, hidden)).toHaveLength(1);
+  expect(play).toHaveBeenCalledTimes(1);
+  await advance(700);
+  expectExampleHistory(2);
   expect(screen.getAllByText('별이야, 오늘 만나서 반가워!', { includeHiddenElements: true })).toHaveLength(1);
-  expect(screen.queryByText(/토끼가 사는 집이야/, { includeHiddenElements: true })).not.toBeOnTheScreen();
   await tap('홈으로');
   await tap('이어하기');
-  expect(screen.getAllByLabelText(label)).toHaveLength(2);
+  expectExampleHistory(2);
   await change('background');
   await change('active');
   expect(await screen.findByRole('button', { name: talk })).toBeEnabled();
-  expect(screen.getAllByLabelText(label)).toHaveLength(2);
+  expectExampleHistory(2);
   expect(api.turnRequests().map(r => r.method)).toEqual(['POST', 'GET', 'POST', 'GET']);
   expect(api.turnRequests()[1].path).not.toBe(api.turnRequests()[3].path);
   expect(player.playGreeting).toHaveBeenCalledTimes(1);
@@ -1040,19 +1834,26 @@ test.each(['AI_TIMEOUT', 'STT_NO_SPEECH', 'AI_UPSTREAM_FAILED'])('200 FAILED %s�
     replyText: '허용된 글', replyTextVisibility: errorCode === 'AI_UPSTREAM_FAILED' ? 'REDACTED' : 'OMITTED',
   }, audio: null } }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   await tap(talk);
-  await tap(send);
+  await fireEvent.press(screen.getByRole('button', { name: send }));
+  expectNoTranscription();
   if (errorCode === 'AI_TIMEOUT') {
     expect(await screen.findByRole('alert', { name: '답변 시간이 지났어요' })).toBeVisible();
     expect(screen.queryByRole('button', { name: talk })).not.toBeOnTheScreen();
     await tap('확인');
   } else if (errorCode === 'STT_NO_SPEECH') {
-    expect(screen.getByText('잘 못 들었어.')).toBeVisible();
+    expect(screen.getByText(/잘 못 들었어\.\s*다시 말해 줄래\?/)).toBeVisible();
   } else {
+    expectChildFirst('아이 문장', '허용된 글');
+    await advance(699);
+    expect(screen.queryByText('목소리 대신 글로 읽어 줘.', hidden)).not.toBeOnTheScreen();
+    expect(play).not.toHaveBeenCalled();
+    await advance(1);
     expect(screen.getByText('목소리 대신 글로 읽어 줘.')).toBeVisible();
     expect(screen.getByLabelText('도담이, 허용된 글')).toBeVisible();
   }
   expect(screen.getByLabelText('아이, 아이 문장')).toBeVisible();
-  expect(screen.getByRole('button', { name: talk })).toBeEnabled();
+  const next = errorCode === 'AI_UPSTREAM_FAILED' ? talk : '다시 말하기';
+  expect(screen.getByRole('button', { name: next })).toBeEnabled();
   expect(play).not.toHaveBeenCalled();
   expect(device.file.size).toBe(0);
   expect(api.turnRequests()).toHaveLength(1);
@@ -1092,6 +1893,9 @@ test.each(['인사 비활성', '답변 비활성', '답변 만료', '홈 재진�
       await tap(talk);
       await tap(send);
       await act(async () => { await jest.advanceTimersByTimeAsync(700); });
+      expectChildFirst(exampleChild, exampleReply);
+      expect(native.play).not.toHaveBeenCalled();
+      await advance(700);
     }
     expect(native.play).toHaveBeenCalledTimes(1);
     await act(() => notify({ isLoaded: true, playing: true }));

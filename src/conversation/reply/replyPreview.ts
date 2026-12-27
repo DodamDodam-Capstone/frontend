@@ -27,7 +27,7 @@ export function previewReply(childId: string, conversationId: string, upload?: {
   return { owner, data: {
     turn: {
       turnId, clientRequestId, sequence: upload?.sequence ?? 1, status: failed ? 'FAILED' : 'SUCCEEDED', errorCode: failed ? 'AI_UPSTREAM_FAILED' : null,
-      childText: upload ? null : '토끼가 사는 집이야. 창문도 있어!', childTextVisibility: upload ? 'OMITTED' : 'VISIBLE',
+      childText: '토끼가 사는 집이야. 창문도 있어!', childTextVisibility: 'VISIBLE',
       replyText: hidden ? null : '토끼가 창밖으로 뭘 볼 수 있을까?', replyTextVisibility: hidden ? 'OMITTED' : 'VISIBLE',
     },
     audio: failed || mode === 'silent' || mode === 'omitted' ? null : {
