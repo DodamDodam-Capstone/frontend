@@ -1,8 +1,10 @@
 import { expect, it } from '@jest/globals';
-import { createVoiceFile, MAX_VOICE_BYTES } from './voiceFile';
+import { createVoiceFile } from './voiceFile';
 import { voiceFileFixture as sample } from './voiceFileFixture';
 
-it.each([[1, 149, 0], [29999, MAX_VOICE_BYTES - 1, 1], [30000, MAX_VOICE_BYTES, 0]])(
+const tenMiB = 10 * 1024 * 1024;
+
+it.each([[1, 149, 0], [29999, tenMiB - 1, 1], [30000, tenMiB, 0]])(
   '녹음 %dms %d바이트 mvhd v%d 원본 보존과 폐기', async (ms, size, version) => {
     const bytes = sample(ms, size, version);
     const file = createVoiceFile(bytes);
@@ -22,7 +24,7 @@ it('빈 파일·헤더만 있는 파일·잘못된 길이·잘린 파일·한도
   expect(() => createVoiceFile(sample(0, 149))).toThrow('recordingError');
   expect(() => createVoiceFile(sample(1, 180).slice(0, 150))).toThrow('format');
   expect(() => createVoiceFile(sample(30001, 149))).toThrow('tooLong');
-  expect(() => createVoiceFile(sample(1, MAX_VOICE_BYTES + 1))).toThrow('tooLarge');
+  expect(() => createVoiceFile(sample(1, tenMiB + 1))).toThrow('tooLarge');
 });
 
 it.each([['vide', 'avc1'], ['vide', 'mp4a'], ['soun', 'alac']])('%s/%s 잘못된 트랙을 차단한다', (handler, codec) => {

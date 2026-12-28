@@ -33,7 +33,7 @@ export function recoveryFor(scope: VoiceScope, childId: string, conversation: Co
     }
     return recovery;
   }
-  return { target };
+  return { target, ...(pending && scope.statusWindow) };
 }
 
 // 처리 중 본문은 이 방문에만 둔다. 같은 순번·ID의 최종 응답으로 교체하며 이전 문구를 보충하지 않는다.

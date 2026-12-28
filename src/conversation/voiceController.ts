@@ -21,6 +21,7 @@ export type VoiceScope = {
   prompt?: PermissionPrompt;
   conversationId: string;
   pending?: VoiceHandoff;
+  statusWindow?: { receivedAt: number; retryAt?: number };
   recovery?: RecoveryState;
   expiry?: ReturnType<typeof setTimeout>;
   retryAt?: number;
@@ -33,6 +34,7 @@ function takeBack(scope: VoiceScope, item: VoiceUpload) {
   clearTimeout(scope.expiry);
   scope.expiry = undefined;
   scope.pending = undefined;
+  scope.statusWindow = undefined;
   scope.checkedOnReturn = false;
 }
 
@@ -151,7 +153,10 @@ export function createVoiceController(options: Options) {
     attempt.abort();
     recorder?.discard();
     recorder = undefined;
-    if (upload && scope.pending?.upload !== upload) upload.file.dispose();
+    if (upload && scope.pending?.upload === upload) {
+      // 전송 후 응답을 받기 전에 이탈하면 이때부터 같은 키의 결과가 불명확하다.
+      scope.statusWindow ??= { receivedAt: performance.now() };
+    } else upload?.file.dispose();
     upload = undefined;
   }
 
@@ -279,6 +284,9 @@ export function createVoiceController(options: Options) {
           return !!reply;
         },
         onRejected: () => takeBack(scope, item),
+        onStatusHeaders(retryAt) {
+          if (scope.pending?.upload === item) scope.statusWindow = { receivedAt: performance.now(), retryAt };
+        },
         onLimited(retryAt) { scope.retryAt = retryAt; },
       });
     } catch {

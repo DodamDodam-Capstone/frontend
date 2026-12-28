@@ -8,7 +8,7 @@ const sampleKey = '88888888-8888-4888-8888-888888888888';
 export function previewMode() {
   const env = readEnvironment();
   if (env.appEnv !== 'development' || env.apiMode !== 'mock') return;
-  const mode = process.env.EXPO_PUBLIC_REPLY_PREVIEW;
+  const mode = env.replyPreview;
   if (mode === 'voice' || mode === 'audio' || mode === 'failed' || mode === 'silent' || mode === 'expired' || mode === 'unavailable'
     || mode === 'omitted' || mode === 'failedEmpty') return mode;
 }

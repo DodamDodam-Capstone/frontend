@@ -569,11 +569,20 @@ test('같은 날 종료 후 새 대화를 시작하면 대화 ID와 요청 키�
   expect(globalThis.fetch).not.toHaveBeenCalled();
 });
 
-test.each(['development', 'test', 'production'])('%s real에서는 대화 화면 대신 기존 목적지만 열고 대화 API를 호출하지 않는다', async env => {
+test.each([
+  { env: 'development', action: '대화하기', continuing: false },
+  { env: 'test', action: '도담이 캐릭터로 대화하기', continuing: false },
+  { env: 'test', action: '이어하기', continuing: true },
+  { env: 'production', action: '도담이 캐릭터로 이어하기', continuing: true },
+])('$env real에서 $action 선택은 인증한 아이로 한 번만 진입하고 시험 음원을 사용하지 않는다', async ({
+  env, action, continuing,
+}) => {
   process.env.EXPO_PUBLIC_APP_ENV = env;
   process.env.EXPO_PUBLIC_API_MODE = 'real';
-  process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
-  process.env.EXPO_PUBLIC_TURN_PREVIEW = 'walkthrough';
+  if (env === 'development') {
+    process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'audio';
+    process.env.EXPO_PUBLIC_TURN_PREVIEW = 'walkthrough';
+  }
   const handlers = jest.spyOn(mockApi, 'registerExampleHandlers');
   const fetch = jest.mocked(globalThis.fetch).mockImplementation(async input => {
     const path = new URL(String(input)).pathname;
@@ -582,28 +591,55 @@ test.each(['development', 'test', 'production'])('%s real에서는 대화 화면
       accountId: '11111111-1111-4111-8111-111111111111', childId: MOCK_CHILD_ID,
       email: 'fixture@example.com', guardianUnlockedUntil: null, hasPin: false,
     } });
-    if (path === '/api/v1' + home) return json(200, { data: createHomeFixture({ serverTime: now }) });
+    if (path === '/api/v1' + home) return json(200, { data: createHomeFixture({
+      serverTime: now, nickname: '미연', activeConversationId: continuing ? conversationId : null,
+    }) });
+    if (path === '/api/v1' + (continuing ? resume : start)) return continuing ? restored() : started(201);
     throw new Error('Unexpected request');
   });
   await enter();
-  await tap('대화하기');
-  expect(screen.getByText('대화 화면을 준비하고 있어요.')).toBeVisible();
+  const target = screen.getByRole('button', { name: action });
+  await fireEvent.press(target);
+  await fireEvent.press(target);
+  await act(async () => { await jest.advanceTimersByTimeAsync(3000); });
+  const history = within(screen.getByTestId('conversation-history'));
+  expect(history.getByLabelText('도담이, 미연아, 오늘 만나서 반가워!')).toBeVisible();
+  if (continuing) expect(history.getByLabelText('도담이, 둘째 답변')).toBeVisible();
+  expect(screen.getByRole('button', { name: '눌러서 말하기' })).toBeEnabled();
+  expect(screen.queryByText('대화 화면을 준비하고 있어요.')).toBeNull();
+  expect(player.playGreeting).not.toHaveBeenCalled();
   expect(handlers).not.toHaveBeenCalled();
   expect(fetch.mock.calls.map(([url, init]) => [init?.method, new URL(String(url)).pathname]))
-    .toEqual([['GET', '/api/v1/auth/csrf'], ['GET', '/api/v1/auth/me'], ['GET', '/api/v1' + home]]);
+    .toEqual([['GET', '/api/v1/auth/csrf'], ['GET', '/api/v1/auth/me'], ['GET', '/api/v1' + home],
+      ['POST', '/api/v1' + (continuing ? resume : start)]]);
+  const post = fetch.mock.calls[3][1];
+  expect(post?.credentials).toBe('include');
+  expect(new Headers(post?.headers).get('X-XSRF-TOKEN')).toBe('fixture');
+  if (continuing) expect(post?.body).toBeUndefined();
+  else expect(JSON.parse(String(post?.body))).toEqual({ clientRequestId: expect.stringMatching(/^[0-9a-f-]{36}$/i) });
 });
 
-test('test mock에서도 이어하기는 기존 임시 목적지를 유지한다', async () => {
-  process.env.EXPO_PUBLIC_APP_ENV = 'test';
-  process.env.EXPO_PUBLIC_REPLY_PREVIEW = 'voice';
-  process.env.EXPO_PUBLIC_TURN_PREVIEW = 'delayed';
-  const api = server(({ path }) => path === home
-    ? json(200, { data: createHomeFixture({ activeConversationId: conversationId }) }) : undefined);
-  await enter();
-  await tap('이어하기');
-  expect(screen.getByText('대화 화면을 준비하고 있어요.')).toBeVisible();
-  expect(api.posts()).toEqual([]);
-  expect(globalThis.fetch).not.toHaveBeenCalled();
+test.each(['test', 'production'])('%s 빌드는 Mock과 누락된 설정, DEV 미리보기를 요청 전에 차단한다', async env => {
+  process.env.EXPO_PUBLIC_APP_ENV = env;
+  const handlers = jest.spyOn(mockApi, 'registerExampleHandlers');
+  for (const config of [
+    { EXPO_PUBLIC_API_MODE: 'mock' },
+    { EXPO_PUBLIC_API_MODE: '' },
+    { EXPO_PUBLIC_API_BASE_URL: '' },
+    { EXPO_PUBLIC_REPLY_PREVIEW: 'voice' },
+    { EXPO_PUBLIC_TURN_PREVIEW: 'walkthrough' },
+  ]) {
+    process.env.EXPO_PUBLIC_API_MODE = 'real';
+    process.env.EXPO_PUBLIC_API_BASE_URL = 'https://api.example.invalid/api/v1';
+    delete process.env.EXPO_PUBLIC_REPLY_PREVIEW;
+    delete process.env.EXPO_PUBLIC_TURN_PREVIEW;
+    Object.assign(process.env, config);
+    await enter();
+    expect(screen.getByText('앱 설정을 확인할 수 없어요.')).toBeVisible();
+    expect(handlers).not.toHaveBeenCalled();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    await screen.unmount();
+  }
 });
 
 test('DEV Mock에서 대화하기 연타는 한 번만 시작하고 앱 복귀 후 같은 대화를 본문 없이 이어간다', async () => {

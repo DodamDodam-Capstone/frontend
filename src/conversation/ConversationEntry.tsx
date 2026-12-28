@@ -1,7 +1,6 @@
 import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { AppState, type Animated } from 'react-native';
 
-import { readEnvironment } from '../config/env';
 import type { HomeData } from '../home/homeData';
 import { useEntrySession } from '../navigation/entrySession';
 import { createConversationController, type ConversationVisit } from './conversationController';
@@ -24,12 +23,11 @@ type Props = ConversationVisit & {
 export function ConversationEntry({ layout, opening, visit, scope, returnIntent, home, deadline, reduceMotion, onHome, onRequestHome }: Props) {
   const session = useEntrySession();
   const [foreground, setForeground] = useState(AppState.currentState === 'active');
-  const { appEnv, apiMode } = readEnvironment();
   const mode = previewMode();
   const preview = !!mode && mode !== 'voice';
   const [controller] = useState(() => createConversationController({
     client: session.client, scope, returnIntent, home, deadline, onHome, preview, greetingAudio: greetingEnabled(),
-    devMock: appEnv === 'development' && apiMode === 'mock', refreshEntry: session.refreshEntry,
+    refreshEntry: session.refreshEntry,
     current: () => session.isHomeVisitCurrent(visit),
     receiveProtectedAuthResult: session.receiveProtectedAuthResult,
     rememberHomeRetry: retryAt => session.rememberHomeRetry(visit, retryAt),

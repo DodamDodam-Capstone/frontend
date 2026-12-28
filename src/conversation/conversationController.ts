@@ -56,7 +56,6 @@ type Snapshot =
 type Options = ConversationVisit & {
   client: ApiClient;
   preview?: boolean;
-  devMock?: boolean;
   refreshEntry?: () => Promise<void>;
   greetingAudio?: boolean;
   home: HomeData;
@@ -200,7 +199,7 @@ export function createConversationController(options: Options) {
     owner.recovery = state;
     let visible = initial;
     recovery = createTurnRecovery({
-      client, state, devMock: options.devMock === true, restored: !!initial.processingTurnId,
+      client, state, restored: !!initial.processingTurnId,
       current: () => current() && scope.voice === owner && owner.pending === pending && owner.recovery === state,
       receiveProtectedAuthResult: options.receiveProtectedAuthResult,
       close: leave,

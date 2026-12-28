@@ -33,6 +33,20 @@ function setup(handler: ApiFetch, token: ApiFetch = async () => json(csrf)) {
 }
 afterEach(() => { jest.useRealTimers(); });
 
+it('10 MiB M4A를 전송하고 1바이트라도 초과하면 CSRF 준비 전 차단한다', async () => {
+  const { send, api, controls } = setup(async () => error(413, 'AUDIO_TOO_LARGE'));
+  const size = 10 * 1024 * 1024;
+  const file = createVoiceFile(voiceFileFixture(30000, size));
+  const oversized = { ...file, size: size + 1 };
+  expect(await requestVoice(api, { ...request, file: oversized }, controls)).toEqual({ kind: 'validation_failed' });
+  expect(send).not.toHaveBeenCalled();
+  expect(await requestVoice(api, { ...request, file }, controls)).toEqual({ kind: 'audio_too_large' });
+  const form = send.mock.calls[1][1].body as FormData;
+  expect(form.get('audio')).toMatchObject({ size, type: 'audio/mp4', name: 'voice.m4a' });
+  expect(send.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'POST']);
+  file.dispose();
+});
+
 it.each([201, 200])('HTTP %d에서 Expo 발화 경로와 쿠키·CSRF·정확히 두 파트 및 원본 바이트를 확인한다', async status => {
   const { send, api, controls } = setup(async () => json({ data: succeeded }, status));
   expect(await requestVoice(api, request, controls)).toEqual({ kind: 'succeeded', turnId });
@@ -121,7 +135,7 @@ it('CSRF 대기 중 권한 상실 시 POST를 막고 전송 뒤 응답 유실과
 it('DEV Mock은 등록한 아이의 같은 대화에서 원본 파일을 받고 확정 성공을 반환한다', async () => {
   const startedAt = '2026-12-24T12:00:00+09:00';
   jest.useFakeTimers({ now: Date.parse(startedAt) });
-  const result = createApiClient({ ...config, apiMode: 'mock' }, { scenario: 'childRegistered' });
+  const result = createApiClient({ ...config, appEnv: 'development', apiMode: 'mock' }, { scenario: 'childRegistered' });
   if (!result.ok) throw Error('config');
   const { controls } = setup(async () => json({}));
   const active = await requestConversation(result.value, { childId, serviceDate: '2026-12-24',
