@@ -1,3 +1,4 @@
+import durations from '../../assets/images/conversation-motion/durations-ms.json';
 import type { ApiClient } from '../api/client';
 import { requestEnd } from './endRequest';
 import type { EndControls } from './ui/EndFeedback';
@@ -19,7 +20,7 @@ type Options = {
   deadline: () => number;
   prompt: (open: boolean) => void;
   protect: () => void;
-  home: (status?: 'ENDED') => void;
+  home: (status: 'ENDED' | undefined, animate: boolean) => void;
   login: () => void;
   recheck: () => void;
 };
@@ -32,6 +33,38 @@ export function createEndController(options: Options) {
   let request: AbortController | undefined;
   let inactive = false;
   let stopped = false;
+  let motionEnabled = false;
+  let farewell: EndControls['onFarewellEnd'];
+  let farewellCompleted = false;
+  let motionGuard: ReturnType<typeof setTimeout> | undefined;
+  let ended = false;
+
+  function cancelFarewell() {
+    clearTimeout(motionGuard);
+    farewell = undefined;
+    farewellCompleted = false;
+  }
+
+  function startFarewell() {
+    if (!motionEnabled) return;
+    const complete = (completed = true) => {
+      if (farewell !== complete || !current()) return;
+      cancelFarewell();
+      if (performance.now() >= options.deadline()) return midnight();
+      farewellCompleted = completed && motionEnabled && !inactive;
+      if (ended) finish('ENDED');
+      else publish(controls.phase, controls.retryAt);
+    };
+    farewell = complete;
+    // 표시 신호를 잃었을 때만 쓰는 상한. 정상 전환은 플레이어의 실제 완료 시점에 맞춘다.
+    motionGuard = setTimeout(() => complete(false), 5000 + durations.farewell);
+  }
+
+  function interruptFarewell() {
+    // 작별이 먼저 끝난 뒤 응답 대기 중 이탈해도 복귀 연출을 나중에 시작하지 않는다.
+    farewellCompleted = false;
+    farewell?.(false);
+  }
 
   function current() {
     return !stopped && options.current();
@@ -40,7 +73,7 @@ export function createEndController(options: Options) {
   function publish(phase: EndControls['phase'], retryAt?: number) {
     const enabled = () => controls === next && current() && !inactive;
     const next: EndControls = {
-      phase, retryAt,
+      phase, retryAt, onFarewellEnd: farewell,
       onOpen() {
         if (!enabled() || phase !== 'idle' || !options.activeId()) return;
         if (performance.now() >= options.deadline()) return midnight();
@@ -61,6 +94,7 @@ export function createEndController(options: Options) {
         const intent: EndIntent = { conversationId, deadline, phase: 'unavailable' };
         scope.ending = intent;
         options.protect();
+        startFarewell();
         void send(intent);
       },
       onCheck() {
@@ -80,12 +114,15 @@ export function createEndController(options: Options) {
   }
 
   function finish(status?: 'ENDED') {
+    const animate = status === 'ENDED' && farewellCompleted;
+    cancelFarewell();
     stopped = true;
     scope.ending = undefined;
-    options.home(status);
+    options.home(status, animate);
   }
 
   function cancel() {
+    cancelFarewell();
     clearTimeout(timer);
     request?.abort();
     request = undefined;
@@ -131,6 +168,7 @@ export function createEndController(options: Options) {
     });
     if (!owns()) return;
     request = undefined;
+    if (result.kind !== 'closing' && result.kind !== 'ended') cancelFarewell();
     // 만료 안내는 401을 받은 방문에서만 유효하다. 인증을 다시 확인한 방문에는 수동 확인만 남긴다.
     if (result.kind === 'expired') return publish('expired');
     if (result.kind === 'recheck') {
@@ -139,7 +177,13 @@ export function createEndController(options: Options) {
       return options.recheck();
     }
     if (result.kind === 'outside' || performance.now() >= intent.deadline) return midnight();
-    if (result.kind === 'ended') return finish('ENDED');
+    if (result.kind === 'ended') {
+      // 복귀 시에는 이미 끝난 대화를 다시 확인하거나 작별을 재생하지 않는다.
+      scope.ending = undefined;
+      ended = true;
+      if (!farewell) finish('ENDED');
+      return;
+    }
     if (result.kind === 'denied') return finish();
     intent.phase = result.kind === 'lost' || result.kind === 'ignored' ? 'unavailable' : result.kind;
     if ('retryAt' in result) intent.retryAt = result.retryAt;
@@ -155,7 +199,7 @@ export function createEndController(options: Options) {
       return () => { listeners.delete(listener); };
     },
     back() {
-      if (stopped || scope.ending) return true;
+      if (stopped || ended || scope.ending) return true;
       if (controls.phase === 'idle' && !options.activeId()) return false;
       if (controls.phase === 'confirm') controls.onCancel();
       else controls.onOpen();
@@ -170,8 +214,13 @@ export function createEndController(options: Options) {
       publish(intent.phase, intent.retryAt);
       schedule();
     },
+    setMotionEnabled(value: boolean) {
+      motionEnabled = value;
+      if (!value) interruptFarewell();
+    },
     setInactive(value: boolean) {
       inactive = value;
+      if (inactive) interruptFarewell();
       schedule();
     },
     midnight,

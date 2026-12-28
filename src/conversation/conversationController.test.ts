@@ -1259,10 +1259,130 @@ describe('SCRUM-141 사용자 종료와 대화 보호', () => {
     question.onConfirm();
   }
 
+  it.each(['작별', '응답'])('%s 먼저 끝나도 종료 성공과 작별을 모두 확인한 뒤 홈에 한 번만 간다', async first => {
+    const held = pendingResponse();
+    const { flow, options, calls } = setup(async url => url.endsWith('/end') ? held.promise : json({ data }, 201));
+    flow.end.setMotionEnabled(true);
+    await flow.begin();
+    confirm(flow);
+    const complete = flow.end.getSnapshot().onFarewellEnd!;
+    expect(flow.getSnapshot()).toEqual({ phase: 'checking' });
+    expect(flow.signal.aborted).toBe(true);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveBeenCalledTimes(2);
+    if (first === '작별') complete();
+    else held.resolve(json({ data: ended }));
+    await jest.advanceTimersByTimeAsync(100);
+    expect(options.onHome).not.toHaveBeenCalled();
+    expect(flow.end.back()).toBe(true);
+    if (first === '작별') held.resolve(json({ data: ended }));
+    else complete();
+    complete();
+    await jest.advanceTimersByTimeAsync(9000);
+    expect(options.onHome).toHaveBeenCalledTimes(1);
+    expect(options.onHome).toHaveBeenCalledWith(true);
+    expect(flow.getSnapshot()).toEqual({ phase: 'stopped', status: 'ENDED' });
+    expect(calls).toHaveBeenCalledTimes(2);
+  });
+
+  it('작별 중 동작 줄이기를 켜면 최신 복귀 콜백으로 즉시 한 번만 이동한다', async () => {
+    const { flow, options } = setup(async url => url.endsWith('/end') ? json({ data: ended }) : json({ data }, 201));
+    flow.end.setMotionEnabled(true);
+    await flow.begin();
+    confirm(flow);
+    const complete = flow.end.getSnapshot().onFarewellEnd!;
+    await jest.advanceTimersByTimeAsync(0);
+    const latest = jest.fn();
+    flow.setHomeHandler(latest);
+    flow.end.setMotionEnabled(false);
+    expect(latest).toHaveBeenCalledWith(false);
+    complete();
+    expect(latest).toHaveBeenCalledTimes(1);
+    expect(options.onHome).not.toHaveBeenCalled();
+  });
+
+  it.each(['누락', '이미지 오류', '비활성', '동작 줄이기', '방문 교체', '자정'])('성공 후 작별 %s 때 지연된 완료가 보호 화면을 덮지 않는다', async reason => {
+    const { options } = setup(async url => url.endsWith('/end') ? json({ data: ended }) : json({ data }, 201));
+    const flow = createConversationController({ ...options, deadline: reason === '자정' ? 500 : options.deadline });
+    flow.end.setMotionEnabled(true);
+    await flow.begin();
+    confirm(flow);
+    const complete = flow.end.getSnapshot().onFarewellEnd!;
+    await jest.advanceTimersByTimeAsync(100);
+    expect(options.scope.ending).toBeUndefined();
+    expect(options.onHome).not.toHaveBeenCalled();
+    if (reason === '이미지 오류') complete(false);
+    if (reason === '비활성') flow.setInactive(true);
+    if (reason === '동작 줄이기') flow.end.setMotionEnabled(false);
+    if (reason === '방문 교체') { options.current.mockReturnValue(false); flow.stop(); }
+    await jest.advanceTimersByTimeAsync(9000);
+    complete();
+    if (reason === '자정') expect(flow.end.getSnapshot().phase).toBe('midnight');
+    expect(options.onHome).toHaveBeenCalledTimes(reason === '자정' || reason === '방문 교체' ? 0 : 1);
+    expect(options.onHome).not.toHaveBeenCalledWith(true);
+  });
+
+  it.each(['정상', '비활성', '동작 줄이기', '유실'])('작별 후 202 재확인 중 %s이면 정상 경로에서만 복귀 전환을 요청한다', async reason => {
+    let requests = 0;
+    const { flow, options } = setup(async url => {
+      if (!url.endsWith('/end')) return json({ data }, 201);
+      if (++requests === 1) return json({ data: closing }, 202, { 'Retry-After': '1' });
+      if (requests === 2 && reason === '유실') throw Error();
+      return json({ data: ended });
+    });
+    flow.end.setMotionEnabled(true);
+    await flow.begin();
+    confirm(flow);
+    await jest.advanceTimersByTimeAsync(100);
+    flow.end.getSnapshot().onFarewellEnd!();
+    if (reason === '비활성') { flow.setInactive(true); flow.setInactive(false); }
+    if (reason === '동작 줄이기') { flow.end.setMotionEnabled(false); flow.end.setMotionEnabled(true); }
+    expect(options.onHome).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(900);
+    if (reason === '유실') {
+      expect(options.onHome).not.toHaveBeenCalled();
+      flow.end.getSnapshot().onCheck();
+      await jest.advanceTimersByTimeAsync(0);
+    }
+    expect(options.onHome).toHaveBeenCalledTimes(1);
+    expect(options.onHome).toHaveBeenCalledWith(reason === '정상');
+    expect(requests).toBe(reason === '유실' ? 3 : 2);
+  });
+
+  it('작별 대기 중에도 202 기한에 재확인하고 유실 뒤 수동 확인에서는 작별을 반복하지 않는다', async () => {
+    let requests = 0;
+    const { flow, options } = setup(async url => {
+      if (!url.endsWith('/end')) return json({ data }, 201);
+      if (++requests === 1) return json({ data: closing }, 202, { 'Retry-After': '1' });
+      if (requests === 2) throw Error();
+      return json({ data: ended });
+    });
+    flow.end.setMotionEnabled(true);
+    await flow.begin();
+    confirm(flow);
+    const complete = flow.end.getSnapshot().onFarewellEnd!;
+    await jest.advanceTimersByTimeAsync(999);
+    expect(requests).toBe(1);
+    expect(flow.end.getSnapshot().onFarewellEnd).toBe(complete);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(requests).toBe(2);
+    expect(flow.end.getSnapshot().phase).toBe('unavailable');
+    complete();
+    expect(options.onHome).not.toHaveBeenCalled();
+    flow.end.getSnapshot().onCheck();
+    expect(flow.end.getSnapshot().onFarewellEnd).toBeUndefined();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(options.onHome).toHaveBeenCalledTimes(1);
+    expect(options.onHome).not.toHaveBeenCalledWith(true);
+  });
+
   it('뒤로는 확인과 취소만 처리하고 이전 확인창의 콜백은 새 창에서 동작하지 않는다', async () => {
     const { flow, options, calls } = setup(async () => json({ data }, 201));
     expect(flow.end.back()).toBe(false);
     await flow.begin();
+    expect(options.scope.back?.()).toBe(true);
+    expect(flow.end.getSnapshot().phase).toBe('idle');
+    flow.panelReady();
     const active = flow.getSnapshot();
     expect(options.scope.back?.()).toBe(true);
     const old = flow.end.getSnapshot();

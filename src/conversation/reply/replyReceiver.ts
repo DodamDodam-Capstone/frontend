@@ -120,8 +120,8 @@ export function createReplyReceiver(options: Options) {
       if (!current()) return;
       playback = playGreeting({
         current, signal: attempt.signal,
-        playing: audible => {
-          if (current()) options.publish({ ...state, reply: { phase: audible ? 'playing' : 'loading' } });
+        playing: (audible, subscribeLevel) => {
+          if (current()) options.publish({ ...state, reply: { phase: audible ? 'playing' : 'loading', subscribeLevel } });
         },
       });
       await playback;
@@ -250,7 +250,7 @@ export function createReplyReceiver(options: Options) {
       }
       if (response.kind !== 'ready') return show(fallback);
       playback = playReply(response.media, {
-        current: valid, signal: attempt.signal, playing: active => show({ phase: active ? 'playing' : 'loading' }),
+        current: valid, signal: attempt.signal, playing: (active, subscribeLevel) => show({ phase: active ? 'playing' : 'loading', subscribeLevel }),
       });
       const outcome = await playback;
       show(outcome === 'finished' && valid() ? { phase: 'done' } : fallback);

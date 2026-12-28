@@ -187,7 +187,7 @@ it.each(['exit', 'account', 'expiry', 'inactive'])('%s 뒤 도착한 본문은 �
   await pending;
   expect(content[0]).toBe(0);
   expect(play).not.toHaveBeenCalled();
-  if (reason === 'expiry') expect(flow.getSnapshot()).toMatchObject({ canInput: true, reply: { notice: '지금은 소리를 들을 수 없어. 글로 읽어 줘.' } });
+  if (reason === 'expiry') expect(flow.getSnapshot()).toMatchObject({ canInput: true, reply: { notice: '지금은 글로 읽어 줘.' } });
   if (reason === 'account' || reason === 'exit') expect(flow.getSnapshot().phase).toBe('stopped');
   entry.stop();
 });
@@ -299,7 +299,7 @@ it.each(['음성 없음', '대기 중 음성 만료'])('%s에도 문장은 순�
   await jest.advanceTimersByTimeAsync(1);
   expect(api.read()).toMatchObject({ canInput: true, reply: { phase: 'done' },
     turns: [{ messages: [{ role: 'child', text: '대체문' }, { role: 'dodam', text: '답변' }] }] });
-  expect(api.read().reply?.notice).toBe(reason === '음성 없음' ? undefined : '지금은 소리를 들을 수 없어. 글로 읽어 줘.');
+  expect(api.read().reply?.notice).toBe(reason === '음성 없음' ? undefined : '지금은 글로 읽어 줘.');
   expect(api.audioCalls()).toHaveLength(0);
   expect(api.play).not.toHaveBeenCalled();
   api.entry.stop();
@@ -463,7 +463,7 @@ it.each(['인사', '답변', '만료', '계정 교체'])('%s 중단 후 정리 �
   } else {
     expect(enabled).toHaveBeenCalledTimes(1);
     expect(flow.getSnapshot()).toMatchObject({ canInput: true, reply: { phase: 'done' } });
-    if (reason === '만료') expect(flow.getSnapshot()).toMatchObject({ reply: { notice: '지금은 소리를 들을 수 없어. 글로 읽어 줘.' } });
+    if (reason === '만료') expect(flow.getSnapshot()).toMatchObject({ reply: { notice: '지금은 글로 읽어 줘.' } });
     mic.onPress();
     await jest.advanceTimersByTimeAsync(0);
     expect(recorder.start).toHaveBeenCalledTimes(1);

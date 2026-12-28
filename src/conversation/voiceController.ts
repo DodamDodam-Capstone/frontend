@@ -103,6 +103,7 @@ export function createVoiceController(options: Options) {
   const { scope, client } = options;
   let controls: VoiceControls;
   let recorder: ReturnType<typeof createVoiceRecorder> | undefined;
+  let meter: ((db: number | undefined) => void) | undefined;
   let upload: VoiceUpload | undefined;
   let attempt = new AbortController();
   let stopped = false;
@@ -133,11 +134,19 @@ export function createVoiceController(options: Options) {
       },
       onDismiss() { if (controls === next && !endPrompt && current() && dialog) update(phase); },
     };
+    meter = undefined;
+    if (phase === 'recording') {
+      next.subscribeMetering = receive => {
+        if (controls === next) meter = receive;
+        return () => { if (controls === next && meter === receive) meter = undefined; };
+      };
+    }
     controls = next;
     options.publish(next, reply, failed);
   }
 
   function discard() {
+    meter = undefined;
     sendQueued = false;
     attempt.abort();
     recorder?.discard();
@@ -201,7 +210,9 @@ export function createVoiceController(options: Options) {
       const permission = await getMicrophonePermission();
       if (!live()) return;
       if (permission !== 'granted') return update('idle', permission === 'blocked' ? 'settings' : 'permission');
-      const device = createVoiceRecorder();
+      const device = createVoiceRecorder(db => {
+        if (recorder === device && live()) meter?.(db);
+      });
       recorder = device;
       await device.start(live, interrupted => {
         if (recorder !== device || !live()) return;

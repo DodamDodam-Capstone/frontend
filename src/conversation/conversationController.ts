@@ -64,18 +64,20 @@ type Options = ConversationVisit & {
   current: () => boolean;
   receiveProtectedAuthResult: (result: ApiResult, current: () => boolean) => Promise<boolean>;
   rememberHomeRetry: (deadline: number | null | undefined) => void;
-  onHome: () => void;
+  onHome: (animate: boolean) => void;
   receiveTurn?: (handoff: VoiceHandoff) => void;
 };
 
 export function createConversationController(options: Options) {
   const { home, scope, client, returnIntent } = options;
+  let onHome = options.onHome;
   let deadline = Math.min(options.deadline, returnIntent?.deadline ?? Infinity, scope.ending?.deadline ?? Infinity);
   const day = { ...home.availability, childId: home.child.childId };
   const listeners = new Set<() => void>();
   const aborter = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let inactive = false;
+  let homeAvailable = false;
   let panelReady = false;
   // 안내 말풍선은 이번 화면에서 보낸 녹음에만 속한다. 복원이나 수동 재확인에서는 만들지 않는다.
   let transcribing = false;
@@ -165,10 +167,10 @@ export function createConversationController(options: Options) {
     publish({ phase: 'stopped', status });
   }
 
-  function leave(status?: 'CLOSING' | 'ENDED') {
+  function leave(status?: 'CLOSING' | 'ENDED', animate = false) {
     if (scope.stop !== stop) return;
     stop(status);
-    if (options.current()) options.onHome();
+    if (options.current()) onHome(animate);
   }
 
   function recheck() {
@@ -181,7 +183,7 @@ export function createConversationController(options: Options) {
     clearTimeout(timer);
     timer = setTimeout(() => {
       if (end.getSnapshot().phase === 'midnight') return;
-      if (snapshot.phase === 'active' || scope.ending) end.midnight();
+      if (snapshot.phase === 'active' || scope.ending || end.getSnapshot().onFarewellEnd) end.midnight();
       else leave('CLOSING');
     }, Math.max(0, Math.ceil(deadline - performance.now())));
   }
@@ -354,11 +356,18 @@ export function createConversationController(options: Options) {
     }
   }
 
+  // Android의 지연 후 뒤로 가기와 실제 표시된 오류창에서만 수동 복귀를 허용한다.
+  function canRequestHome() {
+    return homeAvailable && !inactive && current() && snapshot.phase !== 'active'
+      && !(snapshot.phase === 'checking' && !snapshot.checkingStart) && end.getSnapshot().phase === 'idle';
+  }
+
   async function begin() {
     if (aborter.signal.aborted || snapshot.phase !== 'checking' || scope.stop === stop || !options.current()) return;
     scope.stop?.();
     scope.stop = stop;
-    scope.back = end.back;
+    scope.back = () => inactive || (snapshot.phase === 'active' && !panelReady)
+      || end.back() || !canRequestHome();
     if (scope.ending) {
       // 복귀가 허용돼도 종료한 대화를 resume하거나 새 대화를 열지 않는다.
       if (day.serviceDate !== scope.serviceDate
@@ -418,6 +427,9 @@ export function createConversationController(options: Options) {
   return {
     beginReply: reply.begin, dismissReply: reply.dismiss,
     begin, retry, stop, end, exit: () => { if (!aborter.signal.aborted) leave(); },
+    setHomeHandler(handler: Options['onHome']) { onHome = handler; },
+    setHomeAvailable(value: boolean) { homeAvailable = value; },
+    canRequestHome,
     panelReady() {
       panelReady = true;
       rememberPresentation();

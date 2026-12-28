@@ -69,6 +69,42 @@ beforeEach(() => {
 });
 afterEach(() => { jest.useRealTimers(); jest.restoreAllMocks(); jest.resetAllMocks(); });
 
+it('녹음 중에만 레벨을 구독하고 해제·이탈·재녹음 뒤 이전 녹음의 이벤트를 버린다', async () => {
+  const flow = setup(async () => json({}));
+  expect(flow.state().subscribeMetering).toBeUndefined();
+  flow.state().onPress();
+  await jest.advanceTimersByTimeAsync(0);
+  const receive = jest.fn();
+  const first = flow.state().subscribeMetering!;
+  const emit = jest.mocked(createVoiceRecorder).mock.calls[0][0]!;
+  const remove = first(receive);
+  emit(-32);
+  remove();
+  emit(-29);
+  first(receive);
+  flow.voice.setInactive(true);
+  emit(-22);
+  expect(flow.state().subscribeMetering).toBeUndefined();
+  flow.voice.setInactive(false);
+  flow.state().onDismiss();
+  flow.state().onPress();
+  await jest.advanceTimersByTimeAsync(0);
+  const next = jest.fn();
+  flow.state().subscribeMetering!(next);
+  first(receive);
+  emit(-28);
+  const emitNext = jest.mocked(createVoiceRecorder).mock.calls[1][0]!;
+  emitNext(-17);
+  flow.voice.openEndPrompt();
+  emitNext(-19);
+  await jest.advanceTimersByTimeAsync(0);
+  expect(flow.state().phase).toBe('ready');
+  expect(flow.state().subscribeMetering).toBeUndefined();
+  expect(receive.mock.calls).toEqual([[-32]]);
+  expect(next.mock.calls).toEqual([[-17]]);
+  flow.voice.stop();
+});
+
 it.each(['녹음 중', '멈추고 보내기 직후', '자동 정지 직후'])('마치기 취소 후 보관한 파일은 직접 보내야 한다 · %s', async timing => {
   const flow = setup(async () => json({ data: { turn: { turnId, status: 'SUCCEEDED' } } }, 201));
   flow.state().onPress();

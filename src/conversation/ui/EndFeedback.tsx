@@ -1,14 +1,14 @@
-import { useEffect, useRef } from 'react';
-import { AccessibilityInfo, BackHandler, Pressable, ScrollView, StyleSheet, type Text, useWindowDimensions, View } from 'react-native';
+import { useEffect } from 'react';
+import { BackHandler, StyleSheet, View } from 'react-native';
 
-import { AppText } from '../../components/AppText';
 import { dialogStyles, FeedbackDialog } from '../../components/FeedbackDialog';
 import { useRetrySeconds } from '../../components/useRetrySeconds';
-import { colors, fonts } from '../../theme/tokens';
+import { colors } from '../../theme/tokens';
 
 export type EndControls = {
   phase: 'idle' | 'confirm' | 'closing' | 'lost' | 'unavailable' | 'limited' | 'midnight' | 'expired' | 'notFound' | 'unconfirmed';
   retryAt?: number;
+  onFarewellEnd?: (completed?: boolean) => void;
   onOpen: () => void;
   onCancel: () => void;
   onConfirm: () => void;
@@ -29,46 +29,6 @@ export function useEndBack(phase?: EndControls['phase'], onCancel?: () => void) 
     });
     return () => back.remove();
   }, [phase, onCancel]);
-}
-
-export function EndConfirmation({ end, scale }: { end: EndControls; scale: number }) {
-  const title = useRef<Text>(null);
-  const { fontScale } = useWindowDimensions();
-  const stacked = fontScale > 1.2;
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      if (title.current) AccessibilityInfo.sendAccessibilityEvent(title.current, 'focus');
-    });
-    return () => cancelAnimationFrame(frame);
-  }, []);
-
-  function action(label: string, onPress: () => void, secondary = false) {
-    return <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress}
-      style={({ pressed }) => [styles.button, !stacked && styles.equal, secondary && styles.secondary, {
-        borderRadius: 23 * scale, minHeight: Math.max(48, 70 * scale), opacity: pressed ? 0.8 : 1,
-      }]}>
-      <AppText style={[styles.label, secondary && styles.secondaryLabel, { fontSize: 20 * scale, lineHeight: 26 * scale }]}>
-        {label}
-      </AppText>
-    </Pressable>;
-  }
-  const cancel = action('계속 이야기하기', end.onCancel, true);
-  const confirm = action('마치고 홈으로', end.onConfirm);
-  return <ScrollView accessibilityViewIsModal importantForAccessibility="yes" onAccessibilityEscape={end.onCancel}
-    bounces={false} style={[styles.card, {
-      borderRadius: 32 * scale, borderWidth: 2 * scale, marginHorizontal: 24 * scale, marginBottom: 30 * scale,
-    }]} contentContainerStyle={{ padding: 22 * scale }}>
-    <AppText ref={title} accessibilityRole="header" style={[styles.label, styles.title, { fontSize: 24 * scale, lineHeight: 27 * scale }]}>
-      이야기를 마칠까?
-    </AppText>
-    <AppText style={[styles.description, { fontSize: 19 * scale, lineHeight: 22 * scale, marginTop: 7 * scale }]}>
-      마치면 홈으로 돌아가요.
-    </AppText>
-    <View style={{ flexDirection: stacked ? 'column' : 'row', marginTop: 17 * scale, gap: (stacked ? 12 : 20) * scale }}>
-      {stacked ? confirm : cancel}
-      {stacked ? cancel : confirm}
-    </View>
-  </ScrollView>;
 }
 
 export function EndFeedback({ end }: { end: EndControls }) {
@@ -96,12 +56,4 @@ export function EndFeedback({ end }: { end: EndControls }) {
 
 const styles = StyleSheet.create({
   cover: { flex: 1, backgroundColor: colors.surface },
-  card: { flexGrow: 0, flexShrink: 1, backgroundColor: '#FFF7E8', borderColor: '#FFC848', maxHeight: '85%' },
-  title: { color: '#367919' },
-  description: { color: colors.textPrimary, fontFamily: fonts.bold, textAlign: 'center', letterSpacing: -0.19 },
-  button: { backgroundColor: colors.primary, justifyContent: 'center', alignItems: 'center', padding: 6 },
-  equal: { flex: 1 },
-  secondary: { backgroundColor: '#F1ECE4' },
-  label: { color: colors.textPrimary, fontFamily: fonts.extraBold, textAlign: 'center', letterSpacing: -0.2 },
-  secondaryLabel: { color: '#4B4034' },
 });
