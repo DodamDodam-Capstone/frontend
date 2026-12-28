@@ -10,6 +10,7 @@ export type VoiceControls = {
   dialog?: 'permission' | 'denied' | 'settings' | 'sendError' | 'recordingError' | 'tooLong' | 'tooLarge' | 'format' | 'network' | 'limited';
   rerecord?: boolean;
   pendingKind?: 'processing' | 'uncertain';
+  subscribeMetering?: (receive: (db: number | undefined) => void) => () => void;
   retryAt?: number;
   onPress: () => void;
   onConfirm: () => void;

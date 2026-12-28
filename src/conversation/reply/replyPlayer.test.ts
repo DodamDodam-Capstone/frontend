@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, expect, it, jest } from '@jest/globals';
+import { act, renderHook } from '@testing-library/react-native';
 import { Asset } from 'expo-asset';
-import { createAudioPlayer, setAudioModeAsync, setIsAudioActiveAsync, type AudioStatus } from 'expo-audio';
+import { createAudioPlayer, getRecordingPermissionsAsync, setAudioModeAsync, setIsAudioActiveAsync, type AudioStatus } from 'expo-audio';
 import { File, Paths } from 'expo-file-system';
 import { Platform } from 'react-native';
 
+import { useMouthFrame, type SubscribeSpeechLevel } from '../../characterMotion/speechMotion';
 import { cleanReplyCache, playGreeting, playReply } from './replyPlayer';
 
 jest.mock('expo-asset', () => ({ Asset: { fromModule: jest.fn() } }));
-jest.mock('expo-audio', () => ({ createAudioPlayer: jest.fn(), setAudioModeAsync: jest.fn(), setIsAudioActiveAsync: jest.fn() }));
+jest.mock('expo-audio', () => ({ createAudioPlayer: jest.fn(), getRecordingPermissionsAsync: jest.fn(), setAudioModeAsync: jest.fn(), setIsAudioActiveAsync: jest.fn() }));
 jest.mock('expo-file-system', () => ({ File: jest.fn(), Paths: { cache: { list: jest.fn() } } }));
 
 beforeEach(() => { jest.useFakeTimers(); });
@@ -316,4 +318,112 @@ it('Android는 기존에 사용하던 네이티브 오디오 포커스 정책을
   send({ didJustFinish: true });
   expect(await result).toBe('finished');
   expect(setIsAudioActiveAsync).not.toHaveBeenCalled();
+});
+
+function sampledPlayer() {
+  const api = greeting();
+  const setSampling = jest.fn();
+  const remove = jest.fn();
+  const samples: ((value: { channels: { frames: number[] }[] }) => void)[] = [];
+  Object.assign(api.player, { isAudioSamplingSupported: true, setAudioSamplingEnabled: setSampling });
+  const attach = api.player.addListener.getMockImplementation()!;
+  api.player.addListener.mockImplementation((event, fn) => {
+    if (event !== 'audioSampleUpdate') return attach(event, fn);
+    samples.push(fn as unknown as typeof samples[number]);
+    return { remove };
+  });
+  const subscribe = () => api.playing.mock.calls.at(-1)![1] as SubscribeSpeechLevel;
+  return { ...api, samples, setSampling, remove, subscribe };
+}
+
+it.each(['인사', '답변'])('%s 실제 재생 구간별 첫 채널 RMS만 전달하고 버퍼링과 이탈 때 즉시 닫는다', async kind => {
+  jest.replaceProperty(Platform, 'OS', 'ios');
+  const api = sampledPlayer();
+  const done = kind === '인사' ? api.greet() : api.start();
+  await jest.advanceTimersByTimeAsync(0);
+  api.send({});
+  expect(api.playing).not.toHaveBeenCalled();
+  api.send({ playing: true });
+  const receive = jest.fn();
+  const first = api.subscribe();
+  const off = first(receive);
+  expect(api.setSampling).toHaveBeenCalledWith(true);
+  const sample = { channels: [{ frames: [0.3, -0.4] }, { frames: [1] }] };
+  api.samples[0](sample);
+  expect(receive).toHaveBeenCalledWith({ rms: Math.sqrt(0.125), receivedAt: performance.now() });
+  api.samples[0]({ channels: [] });
+  api.samples[0]({ channels: [{ frames: [NaN] }] });
+  api.send({ playing: true, isBuffering: true });
+  expect(api.remove).toHaveBeenCalledTimes(1);
+  expect(api.setSampling).toHaveBeenLastCalledWith(false);
+  api.send({ playing: true });
+  api.subscribe()(receive);
+  off();
+  first(receive);
+  api.samples[0](sample);
+  expect(receive).toHaveBeenCalledTimes(1);
+  api.samples[1](sample);
+  api.aborter.abort();
+  api.samples[1](sample);
+  expect(receive).toHaveBeenCalledTimes(2);
+  expect(api.remove).toHaveBeenCalledTimes(2);
+  expect(api.setSampling.mock.calls).toEqual([[true], [false], [true], [false]]);
+  expect(await done).toBe('cancelled');
+});
+
+it.each(['거부', '지연', '실패', '허용'])('Android 샘플 권한 %s 중에도 재생을 막거나 권한을 요청하지 않는다', async kind => {
+  jest.replaceProperty(Platform, 'OS', 'android');
+  const api = sampledPlayer();
+  type Permission = Awaited<ReturnType<typeof getRecordingPermissionsAsync>>;
+  const grant = Promise.withResolvers<Permission>();
+  jest.mocked(getRecordingPermissionsAsync).mockReturnValue(grant.promise);
+  const done = api.start();
+  await jest.advanceTimersByTimeAsync(0);
+  api.send({});
+  api.send({ playing: true });
+  const receive = jest.fn();
+  if (kind === '실패') api.setSampling.mockImplementation(() => { throw Error(); });
+  api.subscribe()(receive);
+  if (kind === '지연') api.send({ didJustFinish: true });
+  grant.resolve({ granted: kind !== '거부' } as Permission);
+  await jest.advanceTimersByTimeAsync(0);
+  expect(api.samples).toHaveLength(kind === '허용' || kind === '실패' ? 1 : 0);
+  api.samples[0]?.({ channels: [{ frames: [1] }] });
+  expect(receive).toHaveBeenCalledTimes(kind === '허용' ? 1 : 0);
+  api.send({ didJustFinish: true });
+  expect(await done).toBe('finished');
+  expect(api.player.play).toHaveBeenCalledTimes(1);
+  expect(api.remove).toHaveBeenCalledTimes(api.samples.length);
+});
+
+it.each(['인사', '답변'])('Android %s의 큰 파형에서도 강약에 따라 입이 좁아지고 짧은 쉼 뒤 실제 무음에서 닫힌다', async kind => {
+  jest.replaceProperty(Platform, 'OS', 'android');
+  const api = sampledPlayer();
+  jest.mocked(getRecordingPermissionsAsync).mockResolvedValue({ granted: true } as Awaited<ReturnType<typeof getRecordingPermissionsAsync>>);
+  const done = kind === '인사' ? api.greet() : api.start();
+  await jest.advanceTimersByTimeAsync(0);
+  api.send({});
+  api.send({ playing: true });
+  const subscribe = api.subscribe();
+  const { result } = await renderHook(() => useMouthFrame(true, subscribe));
+  const feed = async (level: number, count: number) => {
+    for (let i = 0; i < count; i++) {
+      api.samples[0]({ channels: [{ frames: [level, -level] }, { frames: [1] }] });
+      await act(() => jest.advanceTimersByTime(100));
+    }
+  };
+  await feed(0.55, 3);
+  expect(result.current).toBe(3);
+  await feed(0.4, 3);
+  expect(result.current).toBe(2);
+  await feed(0.3, 3);
+  expect(result.current).toBe(1);
+  await feed(0, 1);
+  expect(result.current).toBe(1);
+  await feed(0.5, 2);
+  expect(result.current).toBe(3);
+  await feed(0, 4);
+  expect(result.current).toBe(0);
+  api.send({ didJustFinish: true });
+  expect(await done).toBe('finished');
 });

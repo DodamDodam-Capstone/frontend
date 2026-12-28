@@ -11,15 +11,13 @@ export function conversationLayout(width: number, height: number, fontScale: num
   const feet = height * 482 / 800 + preferred / 2;
   const top = Math.max(32 * scale, Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 24);
   const large = fontScale > 1.2;
-  const homeHeight = Math.max(48, (30 * fontScale + 12) * scale);
-  const safeTop = large ? top + homeHeight + 8 : top;
   const gap = 30 * scale;
   const reserve = Math.ceil((3 * 34 * Math.max(1, fontScale) + 30) * scale);
-  const size = Math.max(0, Math.min(preferred, feet - safeTop - reserve - gap));
+  const size = Math.max(0, Math.min(preferred, feet - top - reserve - gap));
   const centerX = width * 396 / 1280;
   const centerY = feet - size / 2;
   return {
-    width, height, scale, size, centerX, centerY, top, large, feet, gap, safeTop,
+    width, height, scale, size, centerX, centerY, top, large, feet, gap,
     panelLeft: width * 694 / 1280, right: width * 52 / 1280,
     translateX: centerX - width / 2 - 0.5 * scale,
     translateY: centerY - height / 2 - 35.5 * scale,

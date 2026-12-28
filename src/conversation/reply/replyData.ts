@@ -1,4 +1,5 @@
 import { isUuid } from '../../api/accountView';
+import type { SubscribeSpeechLevel } from '../../characterMotion/speechMotion';
 import { readEnvironment } from '../../config/env';
 import { parseTurn, type Conversation, type Turn } from '../conversationData';
 
@@ -9,9 +10,16 @@ export type ReplyOwner = {
   turnId?: string;
 };
 
+export const replyNotices = {
+  book: '목소리 대신 글로 읽어 줘.',
+  read: '지금은 글로 읽어 줘.',
+  unavailable: '지금은 소리를 들을 수 없어.',
+} as const;
+
 export type ReplyState = {
   phase: 'loading' | 'playing' | 'done';
-  notice?: string;
+  subscribeLevel?: SubscribeSpeechLevel;
+  notice?: typeof replyNotices[keyof typeof replyNotices];
   failure?: 'failed' | 'timeout' | 'noSpeech';
 };
 
@@ -76,7 +84,7 @@ function parseAudio(value: unknown, owner: ReplyOwner, turnId: string): ReplyAud
 
 export function unavailable(turn: Turn): ReplyState {
   const text = turn.messages.some(message => message.role === 'dodam');
-  return { phase: 'done', notice: '지금은 소리를 들을 수 없어.' + (text ? ' 글로 읽어 줘.' : '') };
+  return { phase: 'done', notice: text ? replyNotices.read : replyNotices.unavailable };
 }
 
 // 업로드·상태 조회의 최종 data 전용. resume의 기록은 이 경로를 거치지 않는다.
@@ -96,7 +104,7 @@ export function parseReply(data: unknown, owner: ReplyOwner, conversation: Conve
     const readable = turn.messages.some(message => message.role === 'dodam');
     const code = data.turn.errorCode;
     if (readable && code === 'AI_UPSTREAM_FAILED') {
-      return { turns, state: { phase: 'done', notice: '목소리 대신 글로 읽어 줘.' } };
+      return { turns, state: { phase: 'done', notice: replyNotices.book } };
     }
     const failure = code === 'AI_TIMEOUT' ? 'timeout' : code === 'STT_NO_SPEECH' ? 'noSpeech' : 'failed';
     return { turns, state: { phase: 'done', failure } };

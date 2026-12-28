@@ -1,6 +1,6 @@
 import { expect, jest, test } from '@jest/globals';
 import { act, fireEvent, render, screen, userEvent, within } from '@testing-library/react-native';
-import { AccessibilityInfo, BackHandler, Dimensions } from 'react-native';
+import { AccessibilityInfo, BackHandler, Dimensions, Platform } from 'react-native';
 
 import { ConversationScreen, type ConversationScreenProps } from '../ConversationScreen';
 import type { VoiceControls } from '../voiceTypes';
@@ -24,10 +24,10 @@ test.each([1, 1.5])('배율 %s에서 대기·녹음·전송 중 같은 위치를
     await act(() => Dimensions.set({ window: { ...original, width: 1280, height: 800, fontScale } }));
     const user = userEvent.setup();
     const voice = controls();
-    const size = 128 * Math.min(1.35, fontScale);
+    const size = { width: 234, height: 124, borderRadius: 43 };
     await render(<ConversationScreen {...props} voice={voice} />);
     const history = screen.getByTestId('conversation-history');
-    expect(button('눌러서 말하기')).toHaveStyle({ width: size, minHeight: size, backgroundColor: '#75CC3F' });
+    expect(button('눌러서 말하기')).toHaveStyle({ ...size, backgroundColor: '#90C775' });
     await user.press(button('눌러서 말하기'));
     expect(voice.onPress).toHaveBeenCalledTimes(1);
     await screen.rerender(<ConversationScreen {...props} voice={{ ...voice, phase: 'preparing' }} />);
@@ -35,18 +35,21 @@ test.each([1, 1.5])('배율 %s에서 대기·녹음·전송 중 같은 위치를
     expect(screen.queryByText(/듣고 있어/, { includeHiddenElements: true })).toBeNull();
     await screen.rerender(<ConversationScreen {...props} voice={{ ...voice, phase: 'recording' }} />);
     expect(screen.getByText('듣고 있어! 천천히 말해 줘.')).toBeVisible();
-    expect(screen.getByText('말을 마치면 아래 버튼을 한 번 눌러 줘.')).toBeVisible();
-    expect(button('멈추고 보내기')).toHaveStyle({ width: size, minHeight: size });
-    expect(screen.getByTestId('conversation-listening')).toHaveProp('autoplay', false);
+    expect(screen.getByText('다 말했으면 눌러 줘!')).toBeVisible();
+    expect(button('멈추고 보내기')).toHaveStyle(size);
+    expect(screen.getByTestId('conversation-stop', { includeHiddenElements: true })).toHaveStyle({
+      width: 29, height: 29, borderRadius: 6, backgroundColor: '#386526',
+    });
+    expect(screen.getByTestId('character-motion-neutral', { includeHiddenElements: true })).toBeOnTheScreen();
     await user.press(button('멈추고 보내기'));
     expect(voice.onPress).toHaveBeenCalledTimes(2);
     await screen.rerender(<ConversationScreen {...props} voice={{ ...voice, phase: 'sending' }} />);
-    expect(button('보내는 중')).toHaveStyle({ width: size, minHeight: size, backgroundColor: '#DFEBD3' });
+    expect(button('보내는 중')).toHaveStyle({ ...size, backgroundColor: '#CAD7BD' });
     expect(button('보내는 중')).toBeDisabled();
     expect(screen.getByText('네 이야기를 보내고 있어!')).toBeVisible();
-    expect(screen.queryByText(/말을 마치면/)).toBeNull();
+    expect(screen.queryByText(/다 말했으면/)).toBeNull();
     expect(button('이야기 마치기')).toBeDisabled();
-    expect(button('홈으로')).toBeEnabled();
+    expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
     expect(screen.getByTestId('conversation-history')).toBe(history);
     expect(within(history).getByLabelText('도담이, ' + props.greeting)).toBeVisible();
   } finally { await act(() => Dimensions.set({ window: original })); }
@@ -245,4 +248,120 @@ test.each(['processing', 'uncertain', undefined] as const)('pending 구분값 %s
   await fireEvent.press(status);
   expect(onRetry).not.toHaveBeenCalled();
   expect(voice.onPress).not.toHaveBeenCalled();
+});
+
+test('녹음 중에만 듣고 전송과 처리 대기는 같은 생각 자세로 연결한다', async () => {
+  const pose = (clip: string) => screen.getByTestId('character-motion-' + clip, { includeHiddenElements: true });
+  const show = (phase: VoiceControls['phase'], foreground = true) => (
+    <ConversationScreen {...props} reduceMotion={false} voice={controls(phase)} foreground={foreground} />
+  );
+  await render(show('preparing'));
+  expect(pose('neutral')).toBeOnTheScreen();
+  await screen.rerender(show('recording'));
+  expect(pose('listening-enter')).toHaveProp('autoplay', true);
+  await screen.rerender(show('stopping'));
+  expect(pose('neutral')).toBeOnTheScreen();
+  await screen.rerender(show('ready'));
+  expect(pose('neutral')).toBeOnTheScreen();
+  await screen.rerender(show('sending'));
+  const pending = pose('thinking-enter');
+  await screen.rerender(<ConversationScreen {...props} reduceMotion={false} processing />);
+  expect(pose('thinking-enter')).toBe(pending);
+  await screen.rerender(show('sending', false));
+  expect(pose('neutral')).toBeOnTheScreen();
+  await screen.rerender(show('idle'));
+  expect(pose('neutral')).toBeOnTheScreen();
+});
+
+test('버퍼링과 다음 답변에도 같은 스피커를 재사용하고 재생 중에는 이전 마이크 입력을 폐기한다', async () => {
+  const voice = controls();
+  const hidden = { includeHiddenElements: true };
+  const view = (phase: 'playing' | 'loading' | 'done') =>
+    <ConversationScreen {...props} voice={voice} reply={{ phase }} />;
+  await render(view('playing'));
+  const speaker = screen.getByTestId('reply-playing', hidden);
+  for (const phase of ['loading', 'done'] as const) {
+    await screen.rerender(view(phase));
+    expect(speaker).toBeOnTheScreen();
+    expect(speaker).not.toBeVisible();
+    expect(screen.queryByTestId('reply-playing', hidden)).toBeNull();
+    expect(screen.queryByLabelText('도담이가 말해요', hidden)).toBeNull();
+    const previous = button(phase === 'done' ? '눌러서 말하기' : '준비 중');
+    await fireEvent(previous, 'pressIn');
+    await screen.rerender(view('playing'));
+    expect(screen.getByTestId('reply-playing', hidden)).toBe(speaker);
+    expect(speaker).toBeVisible();
+    expect(screen.getAllByLabelText('도담이가 말해요')).toHaveLength(1);
+    expect(button('도담이가 말해요')).toBeDisabled();
+    expect(screen.queryByTestId('conversation-mic-icon', hidden)).toBeNull();
+    expect(previous).not.toBeOnTheScreen();
+    await fireEvent.press(previous);
+    expect(voice.onPress).not.toHaveBeenCalled();
+  }
+  await screen.rerender(view('done'));
+  await fireEvent.press(button('눌러서 말하기'));
+  expect(voice.onPress).toHaveBeenCalledTimes(1);
+});
+
+test('녹음·전송·생각하기를 거친 준비 중에도 미리 그려 둔 마이크를 사용하고 재생 때는 제거한다', async () => {
+  const hidden = { includeHiddenElements: true };
+  const voice = controls();
+  const view = (phase: VoiceControls['phase'], processing = false) =>
+    <ConversationScreen {...props} voice={{ ...voice, phase }} processing={processing} />;
+  await render(view('idle'));
+  const mic = screen.getByTestId('conversation-mic-icon', hidden);
+  for (const state of [view('recording'), view('sending'), view('pending', true)]) {
+    await screen.rerender(state);
+    expect(mic).toBeOnTheScreen();
+    expect(mic).not.toBeVisible();
+    expect(mic).toHaveStyle({ position: 'absolute', opacity: 0 });
+    expect(mic).toHaveProp('accessible', false);
+    expect(mic).toHaveProp('pointerEvents', 'none');
+    expect(screen.queryByTestId('conversation-mic-icon', hidden)).toBeNull();
+  }
+  await screen.rerender(<ConversationScreen {...props} voice={voice} reply={{ phase: 'loading' }} />);
+  expect(screen.getByTestId('conversation-mic-icon', hidden)).toBe(mic);
+  expect(mic).toBeVisible();
+  expect(mic).toHaveProp('tintColor', '#72695B');
+  expect(button('준비 중')).toBeDisabled();
+  await fireEvent.press(button('준비 중'));
+  await screen.rerender(<ConversationScreen {...props} voice={voice} reply={{ phase: 'playing' }} />);
+  expect(mic).not.toBeOnTheScreen();
+  expect(button('도담이가 말해요')).toBeDisabled();
+  expect(voice.onPress).not.toHaveBeenCalled();
+});
+
+test('Android 준비 중에는 원본 마이크를, 입력 가능할 때는 미리 그린 녹색만 표시한다', async () => {
+  jest.replaceProperty(Platform, 'OS', 'android');
+  try {
+    const hidden = { includeHiddenElements: true };
+    const view = (phase: VoiceControls['phase']) => <ConversationScreen {...props} voice={controls(phase)} />;
+    const icon = () => screen.getByTestId('conversation-mic-icon', hidden);
+    await render(view('idle'));
+    const green = icon();
+    expect(green.props.tintColor).toBeUndefined();
+    await screen.rerender(view('preparing'));
+    const original = icon();
+    expect(original).not.toBe(green);
+    expect(original.props.tintColor).toBeUndefined();
+    expect(original).toBeVisible();
+    expect(green).not.toBeVisible();
+    expect(green.props.tintColor).toBeUndefined();
+    expect(button('준비 중')).toBeDisabled();
+    for (const phase of ['recording', 'sending'] as const) {
+      await screen.rerender(view(phase));
+      expect(screen.queryByTestId('conversation-mic-icon', hidden)).toBeNull();
+      for (const image of [green, original]) {
+        expect(image).toHaveStyle({ position: 'absolute', opacity: 0 });
+        expect(image).toHaveProp('accessible', false);
+        expect(image).toHaveProp('pointerEvents', 'none');
+      }
+    }
+    await screen.rerender(view('preparing'));
+    expect(icon()).toBe(original);
+    await screen.rerender(view('idle'));
+    expect(icon()).toBe(green);
+    expect(original).not.toBeVisible();
+    expect(button('눌러서 말하기')).toBeEnabled();
+  } finally { jest.restoreAllMocks(); }
 });

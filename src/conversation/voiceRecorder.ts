@@ -16,7 +16,7 @@ function recordingFile(uri: string | null) {
   return new File(uri);
 }
 
-export function createVoiceRecorder() {
+export function createVoiceRecorder(onMetering?: (db: number | undefined) => void) {
   let recorder: AudioRecorder | undefined;
   let subscription: { remove: () => void } | undefined;
   let preparing: Promise<void> | undefined;
@@ -74,6 +74,7 @@ export function createVoiceRecorder() {
       const { ios, android, web: _web, ...base } = RecordingPresets.HIGH_QUALITY;
       const native = new AudioModule.AudioRecorder({
         ...base, ...(Platform.OS === 'ios' ? ios : android), directory: 'cache', numberOfChannels: 1,
+        isMeteringEnabled: true,
       });
       recorder = native;
       subscription = native.addListener('recordingStatusUpdate', (event: RecordingStatus) => {
@@ -109,6 +110,9 @@ export function createVoiceRecorder() {
           } else if (performance.now() >= deadline) {
             // 네이티브 타이머를 일시정지했다가 다시 켠 경우에도 녹음이 계속되지 않게 한다.
             notify(false);
+          } else if (status.isRecording && !notified) {
+            // 기존 상태 검사에서 dB 값만 전달한다. 표시 오류가 녹음을 중단하지 않게 한다.
+            try { onMetering?.(status.metering); } catch { onMetering = undefined; }
           }
         } catch {
           interrupted = true;

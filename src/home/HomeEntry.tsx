@@ -55,7 +55,7 @@ export function HomeEntry({
   const [state, setState] = useState<HomeState>(loading);
   const [destination, setDestination] = useState<HomeDestination>();
   const [conversation, setConversation] = useState<ConversationVisit>();
-  const [returnPhase, setReturnPhase] = useState<'moving' | 'waiting'>();
+  const [returnPhase, setReturnPhase] = useState<'manual' | 'farewell' | 'waiting'>();
   const finishReturn = useCallback(() => setReturnPhase('waiting'), []);
   if (returnPhase && (reduceMotion || (returnPhase === 'waiting' && state.kind !== 'loading'))) {
     setReturnPhase(undefined);
@@ -211,12 +211,12 @@ export function HomeEntry({
     };
   }, [blocked, destination, load, state]);
 
-  const backToHome = useCallback((manual = false) => {
+  const backToHome = useCallback((transition?: 'manual' | 'farewell') => {
     if (blocked || !opened.current || !isHomeVisitCurrent(visit)) return;
-    // 사용자가 돌아갈 때만 장면을 되감는다. 자동 만료·보호 전환은 기다리지 않는다.
-    if (manual && conversation && !reduceMotion && state.kind === 'ready'
+    // 수동 복귀와 정상 작별만 장면을 되감는다. 자동 만료·보호 전환은 기다리지 않는다.
+    if (transition && conversation && !reduceMotion && state.kind === 'ready'
       && state.talkUntil !== undefined && monotonicNow() < state.talkUntil) {
-      setReturnPhase('moving');
+      setReturnPhase(transition);
     }
     conversation?.scope.stop?.();
     setConversation(undefined);
@@ -224,11 +224,14 @@ export function HomeEntry({
     setDestination(undefined);
     void load();
   }, [blocked, conversation, isHomeVisitCurrent, load, reduceMotion, state, visit]);
+  const finishConversation = useCallback((animate: boolean) => {
+    backToHome(animate ? 'farewell' : undefined);
+  }, [backToHome]);
 
   useEffect(() => {
     if (blocked || (!destination && !returnPhase) || Platform.OS !== 'android') return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (destination && !conversation?.scope.back?.()) backToHome(true);
+      if (destination && !conversation?.scope.back?.()) backToHome('manual');
       return true;
     });
     return () => subscription.remove();
@@ -269,7 +272,7 @@ export function HomeEntry({
     && state.kind === 'ready' && deadline !== undefined
     ? (layout: ConversationLayout, opening?: Animated.Value) => (
       <ConversationEntry home={state.data} {...conversation} visit={visit} deadline={deadline}
-        layout={layout} opening={opening} reduceMotion={reduceMotion} onHome={backToHome} onRequestHome={() => backToHome(true)} />
+        layout={layout} opening={opening} reduceMotion={reduceMotion} onHome={finishConversation} onRequestHome={() => backToHome('manual')} />
     ) : undefined;
 
   const logoutProps = { onLogout: logout, logoutButtonRef, logoutDisabled: logoutSeconds > 0, logoutRetryAt };
@@ -296,7 +299,8 @@ export function HomeEntry({
             label={logoutSeconds ? logoutSeconds + '초 후 로그아웃 가능' : '로그아웃'} />
         </ScrollView>
         : <HomeScreen renderConversation={renderConversation} {...display} {...logoutProps} reduceMotion={reduceMotion} onTalk={openConversation}
-          onReturnComplete={returnPhase === 'moving' ? finishReturn : undefined} waitingForHome={returnPhase === 'waiting'}
+          onReturnComplete={returnPhase === 'manual' || returnPhase === 'farewell' ? finishReturn : undefined}
+          returningFromFarewell={returnPhase === 'farewell'} waitingForHome={returnPhase === 'waiting'}
           onGuardian={() => open({ route: HOME_DESTINATIONS.guardian, childId })}
           onRefresh={() => { if (!blocked && !returnPhase) void load('refresh'); }} />}
     </View>

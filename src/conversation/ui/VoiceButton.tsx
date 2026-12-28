@@ -1,13 +1,14 @@
 import { Image as Icon } from 'expo-image';
 import { useEffect, useLayoutEffect, useRef } from 'react';
-import { AccessibilityInfo, Platform, Pressable, StyleSheet, View } from 'react-native';
+import { AccessibilityInfo, type GestureResponderEvent, Platform, StyleSheet, View } from 'react-native';
 
-import { AppText } from '../../components/AppText';
 import { LoadingDots } from '../../components/AuthMotion';
-import { colors, fonts } from '../../theme/tokens';
 import type { TurnRecoveryView, VoiceControls } from '../voiceTypes';
+import { ActionButton } from './ConversationActions';
 
-const microphone = require('./assets/microphone.svg');
+const microphone = require('./assets/control-mic.svg');
+const mutedMicrophone = require('./assets/microphone.svg');
+const send = require('./assets/control-send.svg');
 
 const labels = {
   idle: '눌러서 말하기', preparing: '준비 중', recording: '멈추고 보내기', stopping: '준비 중',
@@ -15,19 +16,25 @@ const labels = {
 };
 
 type Props = {
-  voice?: VoiceControls; waitPhase?: TurnRecoveryView['phase']; obscured: boolean;
-  loadingReply?: boolean; seconds: number; size: number; scale: number; reduceMotion: boolean;
+  voice?: VoiceControls; waitPhase?: TurnRecoveryView['phase']; obscured: boolean; hidden: boolean;
+  acceptTap: (event: GestureResponderEvent) => boolean;
+  loadingReply?: boolean; seconds: number; scale: number; reduceMotion: boolean;
 };
 
-export function VoiceButton({ voice, waitPhase, obscured, loadingReply, seconds, size, scale, reduceMotion }: Props) {
+export function VoiceButton({ voice, waitPhase, obscured, hidden, acceptTap, loadingReply, seconds, scale, reduceMotion }: Props) {
   const ref = useRef<View>(null);
   const phase = loadingReply ? 'preparing' : voice?.phase;
   const recording = phase === 'recording';
   const ready = phase === 'ready';
   const accepted = voice?.phase === 'pending' && voice.pendingKind === 'processing';
   const waiting = phase === 'sending' || accepted || !!waitPhase;
+  const showMic = !hidden && !recording && !waiting && !ready;
+  const android = Platform.OS === 'android';
+  const iconSize = { width: 52 * scale, height: 52 * scale };
   const limited = seconds > 0 && (phase === 'idle' || ready);
   const enabled = !waiting && !obscured && !limited && (phase === 'idle' || recording || ready);
+  const showMainIcon = showMic && (!android || enabled);
+  const showOriginal = showMic && !enabled;
   const busy = waiting || phase === 'preparing' || phase === 'stopping';
   const label = waitPhase === 'checking' ? '확인하는 중'
     : waitPhase || accepted ? '생각하는 중' : limited ? seconds + '초 후 가능'
@@ -52,6 +59,10 @@ export function VoiceButton({ voice, waitPhase, obscured, loadingReply, seconds,
   }, [spoken]);
 
   useEffect(() => {
+    if (hidden) {
+      restoreFocus.current = false;
+      return;
+    }
     if (voice?.dialog) restoreFocus.current = true;
     if (!restoreFocus.current || voice?.dialog || phase === 'preparing' || !phase) return;
     const frame = requestAnimationFrame(() => {
@@ -59,21 +70,29 @@ export function VoiceButton({ voice, waitPhase, obscured, loadingReply, seconds,
       restoreFocus.current = false;
     });
     return () => cancelAnimationFrame(frame);
-  }, [phase, voice?.dialog]);
+  }, [hidden, phase, voice?.dialog]);
 
-  return (
-    <Pressable key={ready ? 'send' : 'mic'} ref={ref} disabled={!enabled}
-      accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled: !enabled, busy }}
-      accessibilityLiveRegion={spoken && waitPhase !== 'resuming' ? 'polite' : 'none'}
-      onPress={() => { if (enabled && current.current === phase) voice?.onPress(); }}
-      style={({ pressed }) => [
-        styles.button, { width: size, minHeight: size, gap: (recording ? 16 : waiting ? 15 : 9) * scale },
-        enabled && styles.enabled, waiting && styles.waiting, recording && styles.recording, pressed && styles.pressed,
-      ]}>
-      {recording ? <>
-        <View pointerEvents="none" style={[styles.ring, { borderWidth: 8 * scale, inset: -8 * scale }]} />
-        <View style={{ width: 29 * scale, height: 29 * scale, borderRadius: 6 * scale, backgroundColor: colors.surfaceWhite }} />
-      </> : waiting ? (
+  const onPress = enabled ? (event: GestureResponderEvent) => {
+    if (current.current === phase && acceptTap(event)) voice?.onPress();
+  } : undefined;
+  const live = !!spoken && waitPhase !== 'resuming';
+  return <>
+    {/* Android의 보내기 SVG는 미리 그리되 자동 정지 전 터치와는 별도 버튼을 쓴다. */}
+    {(android || ready) && <ActionButton key="send" scale={scale} hidden={!ready || hidden}
+      label={label} buttonRef={ready ? ref : undefined} live={ready && live} onPress={ready ? onPress : undefined}>
+      <Icon accessible={false} testID={ready && !hidden ? 'conversation-send-icon' : undefined} source={send} style={iconSize} />
+    </ActionButton>}
+    {!ready && <ActionButton key="mic" buttonRef={ref} scale={scale} label={label} busy={busy}
+      hidden={hidden} live={live} onPress={onPress}>
+      {/* Android에서 SVG 색이 남지 않도록 활성·비활성 원본을 각각 미리 준비한다. */}
+      <Icon accessible={false} pointerEvents="none" testID={showMainIcon ? 'conversation-mic-icon' : undefined}
+        source={microphone} tintColor={android || enabled ? undefined : '#72695B'}
+        style={[iconSize, !showMainIcon && styles.hiddenMic]} />
+      {android && <Icon accessible={false} pointerEvents="none" testID={showOriginal ? 'conversation-mic-icon' : undefined}
+        source={mutedMicrophone} style={[iconSize, !showOriginal && styles.hiddenMic]} />}
+      {!hidden && (recording ? (
+        <View testID="conversation-stop" style={{ width: 29 * scale, height: 29 * scale, borderRadius: 6 * scale, backgroundColor: '#386526' }} />
+      ) : waiting ? (
         <View aria-hidden style={{ height: 20 * scale, justifyContent: 'center' }}>
           {reduceMotion
             ? <View style={{ flexDirection: 'row', gap: 9 * scale }}>
@@ -83,26 +102,11 @@ export function VoiceButton({ voice, waitPhase, obscured, loadingReply, seconds,
             </View>
             : <View style={{ transform: [{ scale: 0.7 * scale }] }}><LoadingDots /></View>}
         </View>
-      ) : !ready && (
-        <Icon accessible={false} testID="conversation-mic-icon" source={microphone}
-          tintColor={enabled ? colors.surfaceWhite : '#72695B'} style={{ width: 49 * scale, height: 49 * scale }} />
-      )}
-      <AppText style={[styles.label, { color: enabled ? '#173808' : waiting ? '#425332' : '#72695B',
-        fontSize: (ready ? 18 : 15) * scale, lineHeight: (ready ? 24 : 18) * scale }]}>{label}</AppText>
-    </Pressable>
-  );
+      ) : null)}
+    </ActionButton>}
+  </>;
 }
 
 const styles = StyleSheet.create({
-  button: { backgroundColor: '#EDE8DE', borderRadius: 150, alignItems: 'center', justifyContent: 'center',
-    paddingVertical: 6, paddingHorizontal: 3 },
-  label: { fontFamily: fonts.extraBold, textAlign: 'center', letterSpacing: -0.15 },
-  enabled: { backgroundColor: colors.primary },
-  waiting: { backgroundColor: '#DFEBD3' },
-  recording: { backgroundColor: '#81DE2F', experimental_backgroundImage: [{
-    type: 'linear-gradient', direction: 'to bottom',
-    colorStops: [{ color: '#81DE2F', positions: ['36%'] }, { color: '#D7F8AD', positions: ['100%'] }],
-  }] },
-  ring: { position: 'absolute', borderColor: '#E2F8C6', borderRadius: 180 },
-  pressed: { opacity: 0.8 },
+  hiddenMic: { position: 'absolute', opacity: 0 },
 });

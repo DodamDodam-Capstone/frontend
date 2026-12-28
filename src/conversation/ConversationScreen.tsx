@@ -1,6 +1,6 @@
 import { Image as Icon } from 'expo-image';
-import { memo, useEffect, useEffectEvent, useRef } from 'react';
-import { AccessibilityInfo, Animated, Platform, StyleSheet, type Text, useWindowDimensions, View } from 'react-native';
+import { memo, useEffect, useEffectEvent, useLayoutEffect, useRef } from 'react';
+import { AccessibilityInfo, Animated, type GestureResponderEvent, Platform, Pressable, StyleSheet, type Text, useWindowDimensions, View } from 'react-native';
 
 import { AppText } from '../components/AppText';
 import { LoadingDots } from '../components/AuthMotion';
@@ -8,10 +8,11 @@ import { colors, fonts } from '../theme/tokens';
 import type { Message } from './conversationData';
 import type { ReplyState } from './reply/replyData';
 import { ReplyFeedback } from './reply/ReplyFeedback';
+import { ActionButton, ConversationActions, isNonTouchClick } from './ui/ConversationActions';
 import { ConversationFeedback, type Failure } from './ui/ConversationFeedback';
 import { ConversationHistory } from './ui/ConversationHistory';
 import { ConversationScene, ConversationControls } from './ui/ConversationScene';
-import { EndConfirmation, type EndControls, EndFeedback, useEndBack } from './ui/EndFeedback';
+import { type EndControls, EndFeedback, useEndBack } from './ui/EndFeedback';
 import { TurnRecoveryFeedback } from './ui/TurnRecoveryFeedback';
 import { conversationLayout, type ConversationLayout } from './ui/useConversationEntrance';
 import { VoiceFeedback } from './ui/VoiceFeedback';
@@ -32,6 +33,7 @@ const recoveryLines = {
 
 export type ConversationScreenProps = {
   end?: EndControls;
+  foreground?: boolean;
   voice?: VoiceControls;
   recovery?: TurnRecoveryView;
   transcribing?: boolean;
@@ -54,10 +56,12 @@ export type ConversationScreenProps = {
   limited?: boolean;
   onRetry: () => void;
   onHome: () => void;
+  onHomeAvailable?: (available: boolean) => void;
   reduceMotion: boolean;
 };
 
 const calendar = require('./ui/assets/calendar.svg');
+const back = require('./ui/assets/back.svg');
 const wave = require('./ui/assets/wave.svg');
 const weekdays = ['일', '월', '화', '수', '목', '금', '토'];
 
@@ -98,20 +102,37 @@ function PanelHeader({ serviceDate, scale, active, obscured, blank = false }: Pi
   </View>;
 }
 
-function Waiting({ label, scale, reduceMotion, detail }: { label?: string; scale: number; reduceMotion: boolean; detail?: string }) {
+function PanelHome({ scale, onHome }: { scale: number; onHome: () => void }) {
+  return <Pressable accessibilityRole="button" accessibilityLabel="홈으로" onPress={onHome}
+    style={({ pressed }) => [styles.home, {
+      marginTop: 24 * scale, gap: 13 * scale, paddingHorizontal: 12 * scale, paddingVertical: 6 * scale,
+      minWidth: Math.max(96, 126 * scale), minHeight: Math.max(48, 48 * scale), opacity: pressed ? 0.8 : 1,
+    }]}>
+    <Icon accessible={false} source={back} style={{ width: 13 * scale, height: 24 * scale }} />
+    <AppText style={{ color: colors.textPrimary, fontFamily: fonts.extraBold, fontSize: 22 * scale, lineHeight: 30 * scale }}>홈으로</AppText>
+  </Pressable>;
+}
+
+function Waiting({ label, scale, reduceMotion, detail, inPanel }: {
+  label?: string; scale: number; reduceMotion: boolean; detail?: string; inPanel?: boolean;
+}) {
   const helper = detail ?? (label ? '잠시만 기다려 주세요.' : '잠시만 기다려 주세요');
   return <View accessible accessibilityRole="progressbar" accessibilityLabel={label ?? helper}
     accessibilityLiveRegion="polite" accessibilityState={{ busy: true }} style={styles.wait}>
-    {reduceMotion ? (
-      <View aria-hidden style={{ flexDirection: 'row', gap: (label ? 9 : 14) * scale }}>
-        {['#59B33F', '#A6D83D', '#FFCE39'].map(backgroundColor => (
-          <View key={backgroundColor} style={{ backgroundColor, width: (label ? 13 : 20) * scale, aspectRatio: 1, borderRadius: 20 }} />
-        ))}
-      </View>
-    ) : <View style={{ transform: [{ scale: (label ? 0.86 : 1.25) * scale }] }}><LoadingDots /></View>}
-    {!!label && <AppText style={[styles.status, { fontSize: 25 * scale, lineHeight: 30 * scale }]}>{label}</AppText>}
-    <AppText style={[styles.helper, { fontSize: (label ? 20 : 24) * scale, marginTop: label ? 14 : 30,
-      color: label ? colors.textPrimary : colors.textSecondary }]}>{helper}</AppText>
+    <View style={inPanel && { height: 13 * scale, justifyContent: 'center' }}>
+      {reduceMotion ? (
+        <View aria-hidden style={{ flexDirection: 'row', gap: (label ? 9 : 14) * scale }}>
+          {['#59B33F', '#A6D83D', '#FFCE39'].map(backgroundColor => (
+            <View key={backgroundColor} style={{ backgroundColor, width: (label ? 13 : 20) * scale, aspectRatio: 1, borderRadius: 20 }} />
+          ))}
+        </View>
+      ) : <View style={{ transform: [{ scale: (label ? 0.86 : 1.25) * scale }] }}><LoadingDots /></View>}
+    </View>
+    {!!label && <AppText style={[styles.status, { fontSize: 25 * scale, lineHeight: 30 * scale,
+      marginTop: inPanel ? 34 * scale : 28 }]}>{label}</AppText>}
+    <AppText style={[styles.helper, { fontSize: (label ? 20 : 24) * scale,
+      color: label ? colors.textPrimary : colors.textSecondary },
+      inPanel ? { lineHeight: 29 * scale, marginTop: 14 * scale } : { marginTop: label ? 14 : 30 }]}>{helper}</AppText>
   </View>;
 }
 
@@ -152,13 +173,13 @@ export function ConversationScreen(props: ConversationScreenProps) {
   useEndBack(end?.phase, end?.onCancel);
   // 종료 승인 뒤에는 지연된 발화·복구 상태가 남아 있어도 대화 트리를 다시 만들지 않는다.
   if (end && end.phase !== 'idle' && end.phase !== 'confirm') {
-    return <EndResult end={end} layout={layout} serviceDate={serviceDate} reduceMotion={reduceMotion} />;
+    return <EndResult end={end} foreground={props.foreground} layout={layout} serviceDate={serviceDate} reduceMotion={reduceMotion} />;
   }
   return <ConversationBody {...props} layout={layout} />;
 }
 
-function EndResult({ end, layout, serviceDate, reduceMotion }: {
-  end: EndControls; layout: ConversationLayout; serviceDate?: string; reduceMotion: boolean;
+function EndResult({ end, foreground, layout, serviceDate, reduceMotion }: {
+  end: EndControls; foreground?: boolean; layout: ConversationLayout; serviceDate?: string; reduceMotion: boolean;
 }) {
   // 응답이 끊긴 동안에는 자동 요청이 없다. 직접 다시 확인한 뒤에만 11-B를 표시한다.
   if (end.phase === 'expired' || end.phase === 'unavailable' || end.phase === 'limited'
@@ -169,18 +190,46 @@ function EndResult({ end, layout, serviceDate, reduceMotion }: {
   const { scale } = layout;
   const detail = end.retryAt ? '마치면 홈으로 이동해요.' : '잠시만 기다려 주세요.\n마치면 홈으로 이동해요.';
   return <View style={styles.row}>
-    <ConversationScene layout={layout} opening={false} showHome={midnight} onHome={end.onHome}
-      line={line} announceLine farewell={!midnight && !checking && !end.retryAt && !reduceMotion} />
+    <ConversationScene layout={layout} opening={false}
+      line={line} announceLine foreground={!midnight && (foreground ?? true)} reduceMotion={reduceMotion}
+      onFarewellEnd={end.onFarewellEnd} />
     <View style={panelStyle(layout)}>
       <PanelHeader scale={scale} serviceDate={serviceDate} active={false} />
-      {midnight ? <View style={styles.wait} accessible accessibilityRole="alert" accessibilityLiveRegion="polite">
-        <AppText style={[styles.status, { fontSize: 25 * scale, lineHeight: 30 * scale }]}>오늘 이야기는 여기까지예요</AppText>
-        <AppText style={[styles.helper, { fontSize: 20 * scale, marginTop: 14 * scale }]}>오전 8시에 다시 만나요.</AppText>
+      {midnight ? <View style={styles.wait}>
+        <View style={styles.half} aria-hidden />
+        <View style={styles.notice} accessible accessibilityRole="alert" accessibilityLiveRegion="polite">
+          <AppText style={[styles.status, { fontSize: 25 * scale, lineHeight: 30 * scale }]}>오늘 이야기는 여기까지예요</AppText>
+          <AppText style={[styles.helper, { fontSize: 20 * scale, lineHeight: 29 * scale, marginTop: 14 * scale }]}>오전 8시에 다시 만나요.</AppText>
+        </View>
+        <View style={styles.half}><PanelHome scale={scale} onHome={end.onHome} /></View>
       </View> : <Waiting scale={scale} reduceMotion={reduceMotion}
         label={checking ? '마쳤는지 확인하고 있어요' : '이야기를 마무리하고 있어요'}
         detail={checking ? undefined : detail} />}
     </View>
   </View>;
+}
+
+// 같은 위치에서 버튼이 바뀌면 이어지는 연타를 새 동의로 받지 않는다.
+// 네이티브 터치 시간이 없거나 초기화된 경우에는 이 화면의 단조 시계를 쓴다.
+function useTapGuard() {
+  const last = useRef<{ native?: number; local: number } | undefined>(undefined);
+  function mark(event: GestureResponderEvent) {
+    last.current = isNonTouchClick(event) ? undefined
+      : { native: event?.nativeEvent?.timestamp, local: performance.now() };
+  }
+  function accept(event: GestureResponderEvent) {
+    const previous = last.current;
+    if (!previous) return true;
+    mark(event);
+    const tap = last.current;
+    if (!tap) return true;
+    const elapsed = tap.native !== undefined && previous.native !== undefined && tap.native > previous.native
+      ? tap.native - previous.native : tap.local - previous.local;
+    if (elapsed < 300) return false;
+    last.current = undefined;
+    return true;
+  }
+  return { mark, accept };
 }
 
 function ConversationBody(props: ConversationScreenProps & { layout: ConversationLayout }) {
@@ -190,14 +239,22 @@ function ConversationBody(props: ConversationScreenProps & { layout: Conversatio
   const active = !opening && phase === 'active';
   const end = active ? props.end : undefined;
   const confirming = end?.phase === 'confirm';
-  const homeRef = useRef<View>(null);
   const endRef = useRef<View>(null);
-  const origin = useRef(homeRef);
   const restore = useRef(false);
-  const openEnd = end && (() => {
-    origin.current = endRef;
+  const questionRef = useRef<Text>(null);
+  const endTap = useTapGuard();
+  const cancelTap = useTapGuard();
+  const openEnd = end && ((event: GestureResponderEvent) => {
+    endTap.mark(event);
     end.onOpen();
   });
+  const onEnd = confirming ? (event: GestureResponderEvent) => {
+    if (endTap.accept(event)) end.onConfirm();
+  } : openEnd;
+  const onContinue = confirming ? (event: GestureResponderEvent) => {
+    cancelTap.mark(event);
+    end.onCancel();
+  } : undefined;
   const recovery = active ? props.recovery : undefined;
   const waitPhase = active && props.awaitingReply ? 'thinking'
     : recovery?.phase ?? (active && processing ? 'resuming' : undefined);
@@ -208,20 +265,22 @@ function ConversationBody(props: ConversationScreenProps & { layout: Conversatio
   const missed = rerecord ? '잘 못 들었어.\n다시 말해 줄래?' : '잘 못 들었어.';
   const announcement = !confirming && reply?.phase === 'done' ? (noSpeech ? missed : reply.notice) : undefined;
   const showFailure = reply?.failure === 'failed' || reply?.failure === 'timeout';
-  const dialog = showFailure || !!voice?.dialog || !!recovery?.dialog;
+  // 확인 중 뒤늦게 도착한 오류는 취소 후에만 열고, 질문의 초점은 한 번만 옮긴다.
+  const dialog = !confirming && (showFailure || !!voice?.dialog || !!recovery?.dialog);
   useEffect(() => {
     if (confirming) {
       restore.current = true;
-      return;
+      const frame = requestAnimationFrame(() => {
+        if (questionRef.current) AccessibilityInfo.sendAccessibilityEvent(questionRef.current, 'focus');
+      });
+      return () => cancelAnimationFrame(frame);
     }
     if (!restore.current) return;
     restore.current = false;
-    const target = origin.current;
-    origin.current = homeRef;
     // 복원한 오류창은 공통 팝업이 직접 초점을 받는다.
     if (!active || dialog) return;
     const frame = requestAnimationFrame(() => {
-      if (target.current) AccessibilityInfo.sendAccessibilityEvent(target.current, 'focus');
+      if (endRef.current) AccessibilityInfo.sendAccessibilityEvent(endRef.current, 'focus');
     });
     return () => cancelAnimationFrame(frame);
   }, [active, confirming, dialog]);
@@ -232,11 +291,29 @@ function ConversationBody(props: ConversationScreenProps & { layout: Conversatio
     }
   }, [announcement]);
 
+  const failure = phase === 'startFailed' || phase === 'retryStart' || phase === 'uncertain' || phase === 'restoreFailed' ? phase : undefined;
+  const visible = !opening && props.foreground !== false;
+  const waiting = visible && (phase === 'starting' || phase === 'restoring' || (phase === 'checking' && !!props.checkingStart));
+  // 대기 중에는 Android 시스템 뒤로 가기만 지연 허용한다. 오류창은 즉시 복귀할 수 있다.
+  const { onHomeAvailable } = props;
+  useLayoutEffect(() => {
+    if (!visible || !onHomeAvailable) return;
+    if (failure) {
+      onHomeAvailable(true);
+      return () => onHomeAvailable(false);
+    }
+    if (!waiting || Platform.OS !== 'android') return;
+    const timer = setTimeout(() => onHomeAvailable(true), 2000);
+    return () => {
+      clearTimeout(timer);
+      onHomeAvailable(false);
+    };
+  }, [failure, onHomeAvailable, visible, waiting]);
+
   if (phase === 'checking' && !props.checkingStart) {
     return <View style={styles.screen}><Waiting reduceMotion={props.reduceMotion} scale={scale} /></View>;
   }
 
-  const failure = phase === 'startFailed' || phase === 'retryStart' || phase === 'uncertain' || phase === 'restoreFailed' ? phase : undefined;
   const last = messages[messages.length - 1];
   // null은 마지막 실제 발화에 표시할 답변이 없다는 뜻이다. 속성을 생략한 호출만 목록을 참고한다.
   const { latestReply = last?.role === 'dodam' ? last.text : undefined } = props;
@@ -249,29 +326,37 @@ function ConversationBody(props: ConversationScreenProps & { layout: Conversatio
   const line = noSpeech ? announcement : stopping ? undefined
     : voiceLine ?? (emptyResume ? '우리 이야기 이어서 해볼까?' : greeting ?? latestReply ?? undefined);
 
-  const hidden = !!failure || !!opening || (!confirming && dialog);
+  const hidden = !!failure || !!opening || dialog;
+  const unsent = voice?.phase === 'ready' || voice?.phase === 'stopping' || voice?.phase === 'recording';
   const transcribing = active && props.transcribing && !props.awaitingReply && !hidden
     && waitPhase !== 'resuming' && !reply && !rerecord;
   return <View style={styles.row}>
     {/* 팝업을 열고 닫을 때도 Android가 대화 패널을 다른 부모로 옮기지 않도록 한다. */}
-    <View collapsable={false} style={styles.row} pointerEvents={hidden ? 'none' : 'auto'} accessibilityElementsHidden={hidden}
+    <View collapsable={false} style={styles.row} accessibilityViewIsModal={confirming}
+      onAccessibilityEscape={confirming ? end.onCancel : undefined} pointerEvents={hidden ? 'none' : 'auto'} accessibilityElementsHidden={hidden}
       importantForAccessibility={hidden ? 'no-hide-descendants' : 'auto'}>
-      <ConversationScene layout={layout} opening={!!opening} showHome={!hidden && !confirming}
-        recording={!confirming && voice?.phase === 'recording'} thinking={!confirming && (!!waitPhase || thinking)}
+      <ConversationScene layout={layout} opening={!!opening}
+        foreground={props.foreground} reduceMotion={props.reduceMotion}
+        recording={!confirming && voice?.phase === 'recording'}
+        thinking={!confirming && !hidden && (!!waitPhase || thinking || voice?.phase === 'sending')}
+        reply={!confirming && !hidden ? reply : undefined}
         greeting={!confirming && active && !voiceLine && !stopping ? greeting : undefined}
-        line={confirming ? '이야기를 마치면\n홈으로 돌아가요.' : active ? line : undefined}
-        announceLine={!confirming && (!!voiceLine || emptyResume || noSpeech)} liveLine={noSpeech && !confirming}
-        homeRef={homeRef} onHome={end?.onOpen ?? onHome} />
+        line={confirming ? '우리 이제\n이야기를 마칠까?' : active ? line : undefined}
+        questionRef={confirming ? questionRef : undefined} announceLine={confirming || !!voiceLine || emptyResume || noSpeech} liveLine={noSpeech && !confirming} />
       <Animated.View testID="conversation-panel" style={panelStyle(layout, opening)}>
         <PanelHeader scale={scale} serviceDate={serviceDate} active={active && !showFailure && !recovery?.dialog}
           obscured={confirming || !!voice?.dialog} />
         {opening ? null : active ? <>
           <ConversationHistory scale={scale} messages={messages} greeting={greeting ?? props.resumeGreeting}
             transcribing={transcribing} reduceMotion={props.reduceMotion} obscured={confirming} />
-          {confirming ? <EndConfirmation end={end} scale={scale} />
-            : <ConversationControls scale={scale} waitPhase={waitPhase} obscured={hidden} voice={showFailure ? undefined : voice}
-              reply={reply} reduceMotion={props.reduceMotion} onEnd={openEnd} endRef={endRef} />}
-        </> : <Waiting reduceMotion={props.reduceMotion} scale={scale} label={waitingLabel(phase)} />}
+          {confirming && Platform.OS !== 'android' ? (
+            <ConversationActions scale={scale} notice={unsent ? 'unsent' : undefined} confirming onEnd={onEnd}>
+              <ActionButton scale={scale} label="계속 이야기하기" onPress={onContinue} />
+            </ConversationActions>
+          ) : <ConversationControls scale={scale} waitPhase={waitPhase} obscured={hidden} voice={showFailure ? undefined : voice}
+              reply={reply} reduceMotion={props.reduceMotion} onEnd={onEnd} endRef={endRef} acceptVoiceTap={cancelTap.accept}
+              onContinue={onContinue} unsent={unsent} />}
+        </> : <Waiting inPanel reduceMotion={props.reduceMotion} scale={scale} label={waitingLabel(phase)} />}
       </Animated.View>
     </View>
     {!confirming && recovery?.dialog && <TurnRecoveryFeedback phase={recovery.phase} kind={recovery.dialog} retryAt={recovery.retryAt}
@@ -294,6 +379,10 @@ const styles = StyleSheet.create({
   date: { flexDirection: 'row', alignItems: 'center', gap: 7 },
   heading: { fontFamily: fonts.extraBold, color: '#354C23', letterSpacing: -0.2 },
   wait: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 16 },
-  status: { fontFamily: fonts.extraBold, color: '#46250B', textAlign: 'center', marginTop: 28 },
+  half: { flex: 1, alignItems: 'center', alignSelf: 'stretch' },
+  notice: { alignItems: 'center' },
+  home: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFDFAE6',
+    borderRadius: 64, boxShadow: '0px 4px 10px #38261014' },
+  status: { fontFamily: fonts.extraBold, color: '#46250B', textAlign: 'center' },
   helper: { fontFamily: fonts.bold, textAlign: 'center' },
 });

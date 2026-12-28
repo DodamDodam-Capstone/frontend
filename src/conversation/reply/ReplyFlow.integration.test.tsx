@@ -124,7 +124,8 @@ test.each(['home', 'inactive', 'background', 'finished'])('%s에서 스피커 �
   }
   if (action === 'home' || action === 'background') {
     if (action === 'home') {
-      await press('홈으로');
+      await press('이야기 마치기');
+      await act(() => jest.advanceTimersByTime(300));
       await press('마치고 홈으로');
     }
     expect(controls.signal.aborted).toBe(true);
@@ -161,7 +162,7 @@ test.each(['silent', 'omitted', 'unavailable', 'expired', 'failed', 'failedEmpty
   }
   if (mode === 'failed') expect(screen.getByText('목소리 대신 글로 읽어 줘.')).toBeVisible();
   else if (mode === 'expired' || mode === 'unavailable') {
-    expect(screen.getByText('지금은 소리를 들을 수 없어. 글로 읽어 줘.')).toBeVisible();
+    expect(screen.getByText('지금은 글로 읽어 줘.')).toBeVisible();
   } else expect(screen.queryByText(/글로 읽어 줘/)).not.toBeOnTheScreen();
   expect(play).not.toHaveBeenCalled();
 });

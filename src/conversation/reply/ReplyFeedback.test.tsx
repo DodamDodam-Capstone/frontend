@@ -8,7 +8,7 @@ const props: ConversationScreenProps = {
   phase: 'active', serviceDate: '2026-08-05', processing: false, messages: [],
   onHome: jest.fn(), onRetry: jest.fn(), reduceMotion: true, onDismissReply: jest.fn(),
 };
-const notice = '지금은 소리를 들을 수 없어. 글로 읽어 줘.';
+const notice = '지금은 글로 읽어 줘.';
 const original = Dimensions.get('window');
 const resize = (width: number, height: number, fontScale: number) => act(() => {
   Dimensions.set({ window: { ...original, width, height, fontScale } });
@@ -96,8 +96,8 @@ test.each([1, 1.5])('글자 배율 %s에서 재생 중 표시만 스피커와 �
   expect(control).toHaveProp('accessibilityLabel', name);
   expect(screen.getAllByLabelText(name)).toHaveLength(1);
   const words = screen.getByText(name, { includeHiddenElements: true });
-  expect(words).toHaveProp('children', fontScale === 1 ? name : '도담이가\n말해요');
-  if (fontScale === 1) expect(control).toHaveStyle({ width: 128, minHeight: 128 });
+  expect(words).toHaveProp('children', name);
+  expect(control).toHaveStyle({ width: 234, height: 124 });
   expect(screen.getByTestId('reply-playing', { includeHiddenElements: true })).toHaveProp('accessible', false);
   expect(screen.queryByTestId('conversation-mic-icon', { includeHiddenElements: true })).not.toBeOnTheScreen();
   await screen.rerender(<ConversationScreen {...props} processing />);
@@ -114,7 +114,7 @@ test.each([[1180, 820], [1280, 800]])('%d×%d 글자 150%%에서 재생 중 낭�
   await render(<ConversationScreen {...props} reply={{ phase: 'loading' }} />);
   await screen.rerender(<ConversationScreen {...props} reply={{ phase: 'playing' }} />);
   expect(screen.getByRole('button', { name: '도담이가 말해요', busy: true })).toBeDisabled();
-  expect(screen.getByRole('button', { name: '홈으로' })).toBeEnabled();
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
   expect(announce).not.toHaveBeenCalled();
   await screen.rerender(<ConversationScreen {...props} reply={{ phase: 'done', notice }} />);
   expect(screen.getByText(notice)).toBeVisible();

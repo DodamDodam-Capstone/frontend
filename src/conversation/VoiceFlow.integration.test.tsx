@@ -122,7 +122,8 @@ const endConfirm = '마치고 홈으로';
 const endCancel = '계속 이야기하기';
 
 async function finishConversation() {
-  await tap('홈으로');
+  await tap('이야기 마치기');
+  await act(() => jest.advanceTimersByTime(300));
   await tap(endConfirm);
 }
 
@@ -431,13 +432,14 @@ test('설정에서 허용한 뒤 같은 대화로 돌아와도 직접 눌러야 
   expect(device.start).toHaveBeenCalledTimes(1);
 });
 
-test.each(['홈으로', 'Android 뒤로', '이야기 마치기'])('녹음 중 %s 확인을 취소하면 같은 파일을 직접 보낼 때만 올린다', async exit => {
+test.each(['Android 뒤로', '이야기 마치기'])('녹음 중 %s 확인을 취소하면 같은 파일을 직접 보낼 때만 올린다', async exit => {
   if (exit === 'Android 뒤로') jest.replaceProperty(Platform, 'OS', 'android');
   const back = jest.spyOn(BackHandler, 'addEventListener');
   const pressBack = () => act(() => { expect(back.mock.lastCall?.[1]({ type: 'hardwareBackPress', timeStamp: 0 })).toBe(true); });
   const device = recorder();
   const api = await openConversation();
   await tap(talk);
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
   if (exit === 'Android 뒤로') await pressBack();
   else await tap(exit);
   expect(device.stop).toHaveBeenCalledTimes(1);
@@ -566,7 +568,7 @@ test('자동 정지 후 종료 확인을 취소하면 보존하고 확정하면 
   await act(async () => { await jest.advanceTimersByTimeAsync(30000); });
   await device.finish();
   expect(screen.getByRole('button', { name: '보내기' })).toBeEnabled();
-  await tap('홈으로');
+  await tap('이야기 마치기');
   await tap(endCancel);
   expect(screen.getByRole('button', { name: '보내기' })).toBeEnabled();
   expect(await device.file.bytes()).toEqual(device.bytes);
@@ -1914,7 +1916,7 @@ test('녹음 시험은 직접 보낸 뒤에만 재생하고 두 발화의 순서
   await advance(700);
   expectExampleHistory(2);
   expect(screen.getAllByText('별이야, 오늘 만나서 반가워!', { includeHiddenElements: true })).toHaveLength(1);
-  await tap('홈으로');
+  await tap('이야기 마치기');
   await tap(endCancel);
   expectExampleHistory(2);
   await change('background');
@@ -2013,7 +2015,7 @@ test.each(['인사 비활성', '답변 비활성', '답변 만료', '인사 배�
     await act(() => notify({ isLoaded: true, playing: true }));
     expect(screen.queryByRole('button', { name: '도담이가 말해요' })).toBeNull();
     expect(screen.getByLabelText(greeting ? '도담이, 별이야, 오늘 만나서 반가워!' : '도담이, 토끼가 창밖으로 뭘 볼 수 있을까?')).toBeVisible();
-    const notice = '지금은 소리를 들을 수 없어. 글로 읽어 줘.';
+    const notice = '지금은 글로 읽어 줘.';
     if (expired) expect(screen.getByText(notice)).toBeVisible();
     expect(screen.queryByRole('button', { name: talk })).toBeNull();
     expect(screen.getByRole('button', { name: '준비 중', busy: true })).toBeDisabled();
