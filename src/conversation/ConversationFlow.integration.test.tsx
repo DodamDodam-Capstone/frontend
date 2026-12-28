@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, jest, test } from '@jest/globals';
 import { act, fireEvent, render, screen, userEvent, within } from '@testing-library/react-native';
+import { Image as ExpoImage } from 'expo-image';
 import { AccessibilityInfo, Animated, AppState, BackHandler, Platform, StyleSheet, type AppStateStatus } from 'react-native';
 
 import App from '../../App';
@@ -117,6 +118,15 @@ async function tap(name: string | RegExp) {
   await userEvent.setup().press(await screen.findByRole('button', { name }));
 }
 
+function androidBack() {
+  jest.replaceProperty(Platform, 'OS', 'android');
+  const back = jest.spyOn(BackHandler, 'addEventListener');
+  return () => act(() => {
+    expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
+    expect(back.mock.lastCall?.[1]({ type: 'hardwareBackPress', timeStamp: 0 })).toBe(true);
+  });
+}
+
 const end = `${start}/${conversationId}/end`;
 const confirmEnd = '마치고 홈으로';
 
@@ -142,6 +152,7 @@ async function confirmFromActive() {
   await enter();
   await tap('대화하기');
   await tap('이야기 마치기');
+  await act(() => jest.advanceTimersByTime(350));
   await fireEvent.press(screen.getByRole('button', { name: confirmEnd }));
 }
 
@@ -153,14 +164,18 @@ test('종료 취소는 같은 대화를 유지하고 종료 확정은 즉시 가
   const api = endServer(() => ++attempts === 1 ? first.promise : ended());
   await enter();
   await tap('대화하기');
-  await tap('홈으로');
-  expect(screen.getByText('이야기를 마칠까?')).toBeVisible();
+  await tap('이야기 마치기');
+  expect(screen.getByText('우리 이제 이야기를 마칠까?')).toBeVisible();
   expect(screen.queryByRole('button', { name: '눌러서 말하기' })).toBeNull();
   await tap('계속 이야기하기');
   expect(screen.getByRole('button', { name: '눌러서 말하기' })).toBeEnabled();
   expect(api.posts()).toEqual([start]);
   await tap('이야기 마치기');
   const confirm = screen.getByRole('button', { name: confirmEnd });
+  await fireEvent.press(confirm);
+  expect(api.posts()).toEqual([start]);
+  expect(confirm).toBeVisible();
+  await act(() => jest.advanceTimersByTime(350));
   await fireEvent.press(confirm);
   await fireEvent.press(confirm);
   expectConversationHidden();
@@ -541,7 +556,8 @@ test('같은 날 종료 후 새 대화를 시작하면 대화 ID와 요청 키�
   const api = server();
   await confirmFromActive();
   await tap('대화하기');
-  await tap('홈으로');
+  await tap('이야기 마치기');
+  await act(() => jest.advanceTimersByTime(300));
   await tap(confirmEnd);
   const [first, second] = api.calls(start);
   expect(JSON.parse(String(second.body)).clientRequestId).not.toBe(JSON.parse(String(first.body)).clientRequestId);
@@ -620,7 +636,7 @@ test('DEV Mock에서 대화하기 연타는 한 번만 시작하고 앱 복귀 �
   expect(api.posts()).toEqual([start, continued]);
   expect(api.calls(continued)[0]).not.toHaveProperty('body');
   expect(await screen.findByRole('button', { name: '눌러서 말하기' })).toBeEnabled();
-  expect(screen.getByRole('button', { name: '홈으로' })).toBeEnabled();
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
   expectResumeGreeting();
   expect(screen.getByText(resumeHint)).toBeVisible();
   expect(screen.getByTestId('conversation-tail')).toBeOnTheScreen();
@@ -718,6 +734,7 @@ test('Android 뒤로 가기 후 홈에서 로그아웃하면 늦은 시작 성�
   await tap('대화하기');
   expect(api.posts()).toEqual([start]);
   expect(back.mock.lastCall?.[0]).toBe('hardwareBackPress');
+  await act(() => jest.advanceTimersByTime(2000));
   await act(() => { expect(back.mock.lastCall?.[1]({ type: 'hardwareBackPress', timeStamp: 0 })).toBe(true); });
   await tap('로그아웃');
   expect(api.calls(home)).toHaveLength(2);
@@ -1015,7 +1032,8 @@ test('진행 중 발화를 복원하면 해당 ID만 조회하고 종료 확정 
   await act(async () => { await jest.advanceTimersByTimeAsync(10000); });
   expect(api.calls(lookup)).toHaveLength(5);
   expect(screen.getByRole('button', { name: '생각하는 중' })).toBeDisabled();
-  await tap('홈으로');
+  await tap('이야기 마치기');
+  await act(() => jest.advanceTimersByTime(300));
   await tap(confirmEnd);
   expect(await screen.findByRole('button', { name: '대화하기' })).toBeEnabled();
   await act(async () => { await jest.advanceTimersByTimeAsync(31000); });
@@ -1267,7 +1285,7 @@ test.each<[string, boolean]>([
   if (!seen) expect(screen.getByRole('button', { name: '이어하기' })).toBeEnabled();
 });
 
-test.each(['진입 중', '홈으로', 'Android 뒤로'])('%s 전환 중 앱을 떠나면 홈만 복구한다', async exit => {
+test.each(['진입 중', 'Android 뒤로'])('%s 전환 중 앱을 떠나면 홈만 복구한다', async exit => {
   jest.replaceProperty(Platform, 'OS', 'android');
   const change = observeAppState();
   const motion = holdEntrance();
@@ -1283,8 +1301,9 @@ test.each(['진입 중', '홈으로', 'Android 뒤로'])('%s 전환 중 앱을 �
   if (exit !== '진입 중') {
     await act(() => motion.finish[0]());
     expect(screen.queryByText(greeting)).toBeNull();
-    if (exit === '홈으로') await tap('홈으로');
-    else await act(() => { expect(back.mock.lastCall?.[1]({ type: 'hardwareBackPress', timeStamp: 0 })).toBe(true); });
+    await act(() => jest.advanceTimersByTime(2000));
+    expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
+    await act(() => { expect(back.mock.lastCall?.[1]({ type: 'hardwareBackPress', timeStamp: 0 })).toBe(true); });
     expect(motion.directions).toEqual([1, 0]);
   }
   await change('background');
@@ -1310,20 +1329,50 @@ test('홈 버튼 연타 중에도 시작은 즉시 한 번만 요청하고 빠�
   await act(() => motion.finish[0]());
   expect(screen.getByText('별이야, 오늘 만나서 반가워!')).toBeVisible();
   expect(screen.queryByRole('progressbar')).toBeNull();
+  await act(() => jest.advanceTimersByTime(3000));
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
 });
 
-test('느린 시작은 전환 후에만 홈으로 돌아가고 연타와 늦은 201에도 한 번만 갱신한다', async () => {
+test.each(['starting', 'restoring'] as const)('%s 지연이 끝나 ACTIVE가 돼도 홈 버튼이 나타나거나 종료 확인이 열리지 않는다', async phase => {
+  const held = pending();
+  const resuming = phase === 'restoring';
+  const api = server(({ path }) => {
+    if (resuming && path === home) return json(200, { data: createHomeFixture({ activeConversationId: conversationId }) });
+    if (path === (resuming ? resume : start)) return held.promise;
+  });
+  await enter();
+  await tap(resuming ? '이어하기' : '대화하기');
+  await act(() => jest.advanceTimersByTime(2000));
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
+  expect(screen.getByRole('progressbar')).toBeBusy();
+  await act(() => held.resolve(resuming ? restored() : started(201)));
+  expect(screen.queryByRole('progressbar')).toBeNull();
+  await act(() => jest.advanceTimersByTime(2000));
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
+  expect(screen.queryByText('우리 이제 이야기를 마칠까?')).toBeNull();
+  expect(screen.getByRole('button', { name: '이야기 마치기' })).toBeEnabled();
+  expect(api.posts()).toEqual([resuming ? resume : start]);
+  expect(api.calls(home)).toHaveLength(1);
+});
+
+test('느린 시작은 전환 후 대기 2초부터 Android 뒤로 가기로 돌아가고 연타와 늦은 201에도 한 번만 갱신한다', async () => {
+  const pressBack = androidBack();
   const motion = holdEntrance();
   const held = pending();
   const api = server(({ path }) => path === start ? held.promise : undefined);
   await enter();
   await tap('대화하기');
   expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
+  await act(() => jest.advanceTimersByTime(2500));
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
   await act(() => motion.finish[0]());
   expect(screen.getByRole('progressbar', { name: '이야기를 준비하고 있어요' })).toBeBusy();
-  const button = screen.getByRole('button', { name: '홈으로' });
-  await fireEvent.press(button);
-  await fireEvent.press(button);
+  await act(() => jest.advanceTimersByTime(1999));
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
+  await act(() => jest.advanceTimersByTime(1));
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
+  await pressBack();
+  await pressBack();
   expect(motion.directions).toEqual([1, 0]);
   expect(screen.queryByRole('button')).toBeNull();
   await act(() => held.resolve(started(201)));
@@ -1334,8 +1383,19 @@ test('느린 시작은 전환 후에만 홈으로 돌아가고 연타와 늦은 
   expect(api.posts()).toEqual([start]);
 });
 
+async function displayHomeMotion() {
+  // Jest에는 네이티브 WebP 제어 메서드가 없다. 앱이 원래 클립을 멈추고 다시 재생하는지 기록한다.
+  const pause = jest.spyOn(ExpoImage.prototype, 'stopAnimating').mockResolvedValue(undefined);
+  const restart = jest.spyOn(ExpoImage.prototype, 'startAnimating').mockResolvedValue(undefined);
+  const image = screen.getByTestId('character-motion-home', { includeHiddenElements: true });
+  await fireEvent(image, 'display');
+  await act(() => jest.advanceTimersByTime(64));
+  expect(image).not.toHaveStyle({ opacity: 0 });
+  return { image, pause, restart };
+}
+
 test('Android 시작 재시도 대기에서 홈으로 돌아오면 대화 패널과 복귀 패널을 차례로 제거한다', async () => {
-  jest.replaceProperty(Platform, 'OS', 'android');
+  const pressBack = androidBack();
   const motion = holdEntrance();
   const held = pending();
   let attempts = 0;
@@ -1345,9 +1405,12 @@ test('Android 시작 재시도 대기에서 홈으로 돌아오면 대화 패널
     return held.promise;
   });
   await enter();
+  const hidden = { includeHiddenElements: true };
+  const { image: originalHome, pause, restart } = await displayHomeMotion();
   await tap('대화하기');
   await act(() => motion.finish[0]());
-  const hidden = { includeHiddenElements: true };
+  expect(pause).toHaveBeenCalledTimes(1);
+  expect(originalHome).toHaveProp('autoplay', false);
   const panel = screen.getByTestId('conversation-panel', hidden);
   const parent = panel.parent;
   expect(parent).toHaveProp('collapsable', false);
@@ -1356,8 +1419,12 @@ test('Android 시작 재시도 대기에서 홈으로 돌아오면 대화 패널
   expect(screen.getByRole('progressbar', { name: '이야기를 준비하고 있어요' })).toBeBusy();
   expect(screen.getByTestId('conversation-panel').parent).toBe(parent);
   expect(parent).toHaveProp('collapsable', false);
-  await tap('홈으로');
+  await act(() => jest.advanceTimersByTime(2000));
+  await pressBack();
   expect(motion.directions).toEqual([1, 0]);
+  expect(screen.getByTestId('character-motion-home', hidden)).toBe(originalHome);
+  expect(originalHome).toHaveProp('autoplay', true);
+  expect(restart).toHaveBeenCalledTimes(1);
   expect(screen.queryByTestId('conversation-panel', hidden)).not.toBeOnTheScreen();
   expect(screen.getByTestId('conversation-closing-panel', hidden)).toBeOnTheScreen();
   await act(() => motion.finish[1]());
@@ -1370,6 +1437,7 @@ test('Android 시작 재시도 대기에서 홈으로 돌아오면 대화 패널
 });
 
 test.each(['home', 'background'])('결과 확인 429 본문 대기 중 %s 이탈 시 기한 이후 직접 홈을 조회한다', async exit => {
+  const pressBack = androidBack();
   const change = observeAppState();
   const response = error(429, 'RATE_LIMITED', {}, { 'Retry-After': '5' });
   const read = response.text.bind(response);
@@ -1384,7 +1452,7 @@ test.each(['home', 'background'])('결과 확인 429 본문 대기 중 %s 이탈
   await tap('대화하기');
   await tap('다시 확인');
   expect(response.text).toHaveBeenCalledTimes(1);
-  if (exit === 'home') await tap('홈으로');
+  if (exit === 'home') { await act(() => jest.advanceTimersByTime(2000)); await pressBack(); }
   else {
     await change('background');
     await change('active');
@@ -1429,6 +1497,7 @@ test('복원 429 본문을 읽다가 앱에 복귀해도 기한 경과 후 직�
 });
 
 test('시작 확인 중 홈 복귀 후 늦은 활성 ID는 폐기하고 직접 재확인·재시도할 때만 같은 키로 시작한다', async () => {
+  const pressBack = androidBack();
   const held = pending();
   let reads = 0;
   let attempts = 0;
@@ -1440,7 +1509,8 @@ test('시작 확인 중 홈 복귀 후 늦은 활성 ID는 폐기하고 직접 �
   await tap('대화하기');
   await tap('다시 확인');
   expect(screen.getByRole('progressbar', { name: '이야기가 시작됐는지 확인하고 있어요' })).toBeBusy();
-  await tap('홈으로');
+  await act(() => jest.advanceTimersByTime(2000));
+  await pressBack();
   await tap('대화하기');
   expect(api.calls(home)).toHaveLength(3);
   await act(() => held.resolve(json(200, { data: createHomeFixture({ activeConversationId: conversationId }) })));
@@ -1456,6 +1526,7 @@ test('시작 확인 중 홈 복귀 후 늦은 활성 ID는 폐기하고 직접 �
 });
 
 test.each([false, true])('이어하기 대기 중 홈으로 나가면 지연 응답을 폐기하고 다음 복원만 표시한다 · 재시도 %s', async retry => {
+  const pressBack = androidBack();
   const held = pending();
   let attempts = 0;
   const api = server(({ path }) => {
@@ -1469,7 +1540,8 @@ test.each([false, true])('이어하기 대기 중 홈으로 나가면 지연 응
   await tap('이어하기');
   if (retry) await tap('다시 불러오기');
   expect(screen.getByRole('progressbar', { name: '이전 이야기를 불러오고 있어요' })).toBeBusy();
-  await tap('홈으로');
+  await act(() => jest.advanceTimersByTime(2000));
+  await pressBack();
   expect(screen.getByRole('button', { name: '이어하기' })).toBeEnabled();
   expect(api.calls(home)).toHaveLength(2);
   await tap('이어하기');
@@ -1498,7 +1570,7 @@ test('캐릭터로 이어하기 진입이 느리면 전환 뒤에만 대기하�
   await tap('다시 불러오기');
   expect(api.posts()).toEqual([resume, resume]);
   expect(motion.finish).toHaveLength(1);
-  expect(screen.getByRole('button', { name: '홈으로' })).toBeEnabled();
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
 });
 
 test('전환 중 이탈하면 즉시 가리고 늦은 애니메이션 완료와 응답을 무시한다', async () => {
@@ -1515,7 +1587,8 @@ test('전환 중 이탈하면 즉시 가리고 늦은 애니메이션 완료와 
   expect(screen.queryByText(/함께한 시간|별이야|오늘의 이야기/, { includeHiddenElements: true })).toBeNull();
 });
 
-test('ACTIVE 확정 전 홈으로 누르면 350ms 전환을 되감은 뒤 갱신한 메뉴만 연다', async () => {
+test('ACTIVE 확정 전 Android 뒤로 가기를 누르면 350ms 전환을 되감은 뒤 갱신한 메뉴만 연다', async () => {
+  const pressBack = androidBack();
   const motion = holdEntrance();
   const held = pending();
   const api = server(async (request, standard) => {
@@ -1545,7 +1618,8 @@ test('ACTIVE 확정 전 홈으로 누르면 350ms 전환을 되감은 뒤 갱신
   expect(screen.queryByText(/별이야/)).toBeNull();
   expect(actor()).toBe(homeImage);
   expect(transparent()).toBe(true);
-  await tap('홈으로');
+  await act(() => jest.advanceTimersByTime(2000));
+  await pressBack();
   expect(actor()).toBe(homeImage);
   expect(transparent()).toBe(false);
   expect(motion.directions).toEqual([1, 0]);
@@ -1588,7 +1662,7 @@ test('복원 오류에서 홈으로 돌아갈 때 갱신이 늦으면 이전 메
   expect(api.calls(home)).toHaveLength(2);
 });
 
-test('Android 진입 중 뒤로 연타하면 한 번만 되감고 이탈 후 완료·응답을 무시한다', async () => {
+test('Android 진입과 짧은 대기 중 뒤로는 차단하고 지연 후 연타해도 한 번만 되감고 이탈 후 완료·응답을 무시한다', async () => {
   jest.replaceProperty(Platform, 'OS', 'android');
   const back = jest.spyOn(BackHandler, 'addEventListener');
   const change = observeAppState();
@@ -1601,6 +1675,13 @@ test('Android 진입 중 뒤로 연타하면 한 번만 되감고 이탈 후 완
   await press();
   await press();
   await act(() => motion.finish[0]());
+  expect(motion.directions).toEqual([1]);
+  await act(() => jest.advanceTimersByTime(1999));
+  await press();
+  expect(api.calls(home)).toHaveLength(1);
+  await act(() => jest.advanceTimersByTime(1));
+  await press();
+  await press();
   expect(motion.directions).toEqual([1, 0]);
   expect(api.calls(home)).toHaveLength(2);
   await change('background');
@@ -1635,8 +1716,17 @@ test('시작 200 후 모든 발화를 생략해도 오른쪽 인사만 유지하
   expect(player.playGreeting).not.toHaveBeenCalled();
 });
 
-test('0턴 복원 안내는 전환이 끝난 뒤 한 번 읽히고 종료 확정 시 대화 말풍선을 즉시 제거한다', async () => {
+async function playFarewellUntilLastMillisecond() {
+  await fireEvent(screen.getByTestId('character-motion-farewell', { includeHiddenElements: true }), 'display');
+  // Android는 표시 신호 뒤 프레임을 기다린다. 표시 시각부터 3,250ms인 작별 기한은 동일하다.
+  await act(() => jest.advanceTimersByTime(64));
+  await act(() => jest.advanceTimersByTime(3249 - 64));
+}
+
+test.each(['ios', 'android'] as const)('%s 0턴 복원 안내는 전환 후 한 번 읽히고 정상 작별 뒤 홈으로 전환한다', async os => {
+  jest.replaceProperty(Platform, 'OS', os);
   const motion = holdEntrance();
+  const hidden = { includeHiddenElements: true };
   const api = server(({ path }) => {
     if (path === end) return ended();
     if (path === home) return json(200, { data: createHomeFixture({ activeConversationId: api.calls(end).length ? null : conversationId, nickname: '미연' }) });
@@ -1645,19 +1735,170 @@ test('0턴 복원 안내는 전환이 끝난 뒤 한 번 읽히고 종료 확정
     } });
   });
   await enter();
+  const { image: originalHome, pause, restart } = await displayHomeMotion();
   await tap('이어하기');
   expect(screen.queryByTestId('conversation-tail', { includeHiddenElements: true })).toBeNull();
   expect(screen.queryByText(/오늘 만나서 반가워/, { includeHiddenElements: true })).toBeNull();
   await act(() => motion.finish[0]());
+  const poster = screen.getByTestId('character-motion-home-static', hidden);
+  const expectNeutral = () => {
+    expect(screen.getByTestId('character-motion-home-static', hidden)).toBe(poster);
+    expect(poster.props.source.testUri).toMatch(/dodami-neutral\.png$/);
+    // 홈 캐릭터는 접근성 트리에서 숨긴 장식이다. 캐릭터와 상위 레이어의 실제 표시 스타일을 확인한다.
+    for (let layer: typeof poster | null = poster; layer; layer = layer.parent) {
+      expect(layer).not.toHaveStyle({ opacity: 0 });
+      expect(layer).not.toHaveStyle({ display: 'none' });
+    }
+  };
+  if (os === 'android') expect(poster.props.source.testUri).toMatch(/dodami-neutral\.png$/);
+  expect(pause).toHaveBeenCalledTimes(1);
+  expect(originalHome).toHaveProp('autoplay', false);
   expectResumeGreeting('미연아, 오늘 만나서 반가워!');
   expect(screen.getAllByText(resumeHint)).toHaveLength(1);
-  expect(screen.getByTestId('conversation-tail')).toBeOnTheScreen();
-  await tap('홈으로');
+  const resumeTail = screen.getByTestId('conversation-tail');
+  await tap('이야기 마치기');
+  await act(() => jest.advanceTimersByTime(300));
   await tap(confirmEnd);
-  expect(screen.queryByTestId('conversation-tail', { includeHiddenElements: true })).toBeNull();
+  expectConversationHidden();
+  expect(resumeTail).not.toBeOnTheScreen();
+  expect(screen.queryByText(resumeHint, { includeHiddenElements: true })).toBeNull();
   expect(screen.queryByText(/오늘 만나서 반가워/, { includeHiddenElements: true })).toBeNull();
-  expect(await screen.findByRole('button', { name: '대화하기' })).toBeEnabled();
+  const farewell = screen.getByText(/오늘 이야기해 줘서/);
+  expect(farewell.parent).toContainElement(screen.getByTestId('conversation-tail'));
+  await playFarewellUntilLastMillisecond();
+  expect(api.calls(home)).toHaveLength(1);
+  expect(motion.directions).toEqual([1]);
+  await act(() => jest.advanceTimersByTime(1));
+  expect(screen.queryByTestId('conversation-tail', { includeHiddenElements: true })).toBeNull();
+  expect(motion.directions).toEqual([1, 0]);
+  expect(api.calls(home)).toHaveLength(2);
+  expectConversationHidden();
+  if (os === 'android') {
+    expect(screen.queryByTestId('character-motion-home', hidden)).toBeNull();
+    expectNeutral();
+  } else {
+    expect(screen.getByTestId('character-motion-home', hidden)).toBe(originalHome);
+    expect(originalHome).toHaveProp('autoplay', true);
+  }
+  expect(screen.queryByText(/우리 이야기 이어서|오늘 이야기해 줘서|오늘 만나서 반가워/, hidden)).toBeNull();
+  expect(screen.queryByTestId('conversation-pose', hidden)).toBeNull();
+  const panel = screen.getByTestId('conversation-closing-panel', hidden);
+  expect(panel.parent).toHaveProp('pointerEvents', 'none');
+  expect(within(panel).queryAllByText(/\S/, hidden)).toHaveLength(0);
+  const menu = screen.getByTestId('home-top-controls', hidden).parent;
+  expect(menu).toHaveProp('pointerEvents', 'none');
+  expect(menu).toHaveProp('accessibilityElementsHidden', true);
+  expect(screen.queryByRole('button')).toBeNull();
+  await fireEvent.press(screen.getByRole('button', { name: '대화하기', ...hidden }));
+  await fireEvent.press(screen.getByRole('button', { name: '로그아웃', ...hidden }));
   expect(api.posts()).toEqual([resume, end]);
+  await act(() => motion.finish[1]());
+  expect(panel).not.toBeOnTheScreen();
+  expect(screen.getByRole('button', { name: '대화하기' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: '로그아웃' })).toBeEnabled();
+  const returnedHome = screen.getByTestId('character-motion-home', hidden);
+  expect(returnedHome).toHaveProp('autoplay', true);
+  if (os === 'android') {
+    expect(returnedHome).not.toBe(originalHome);
+    expectNeutral();
+    await fireEvent(returnedHome, 'display');
+    await act(() => jest.advanceTimersByTime(64));
+    expectNeutral();
+    expect(returnedHome).toHaveStyle({ opacity: 0 });
+    await act(() => jest.advanceTimersByTime(48));
+    expect(returnedHome).not.toHaveStyle({ opacity: 0 });
+    expect(poster).toHaveStyle({ opacity: 0 });
+  } else {
+    expect(returnedHome).toBe(originalHome);
+  }
+  expect(restart).toHaveBeenCalledTimes(os === 'android' ? 0 : 1);
+  expect(api.calls(home)).toHaveLength(2);
+  expect(api.posts()).toEqual([resume, end]);
+});
+
+test.each([
+  { os: 'ios', reason: '홈 조회 지연' },
+  { os: 'ios', reason: '전환 중 백그라운드 이탈' },
+  { os: 'android', reason: '홈 조회 지연' },
+  { os: 'android', reason: '전환 중 백그라운드 이탈' },
+] as const)('$os 작별이 먼저 끝나도 ENDED를 기다리고 $reason 시 이전 아이와 메뉴를 가린다', async ({ os, reason }) => {
+  jest.replaceProperty(Platform, 'OS', os);
+  const change = observeAppState();
+  const motion = holdEntrance();
+  const result = pending();
+  const refreshed = pending();
+  const hidden = { includeHiddenElements: true };
+  const api = server(({ path }) => {
+    if (path === home) return api.calls(end).length ? refreshed.promise
+      : json(200, { data: createHomeFixture({ nickname: '새봄', activeConversationId: conversationId }) });
+    if (path === resume) return restored();
+    if (path === end) return result.promise;
+  });
+  await enter();
+  await tap('이어하기');
+  await act(() => motion.finish[0]());
+  expect(screen.getByLabelText('아이, 첫 질문')).toBeOnTheScreen();
+  await tap('이야기 마치기');
+  await act(() => jest.advanceTimersByTime(350));
+  await tap(confirmEnd);
+  await playFarewellUntilLastMillisecond();
+  await act(() => jest.advanceTimersByTime(1));
+  expect(motion.directions).toEqual([1]);
+  expect(api.calls(home)).toHaveLength(1);
+  expectConversationHidden();
+  await act(() => result.resolve(ended()));
+  expect(motion.directions).toEqual([1, 0]);
+  expect(api.calls(home)).toHaveLength(2);
+  const expectProtected = () => {
+    expectConversationHidden();
+    expect(screen.queryByText(/새봄|첫 질문|서버 대체문|둘째 답변/, hidden)).toBeNull();
+    expect(screen.queryByTestId('home-top-controls', hidden)).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+  };
+  expectProtected();
+  if (reason === '전환 중 백그라운드 이탈') {
+    await change('background');
+    expect(screen.queryByTestId('conversation-closing-panel', hidden)).toBeNull();
+    await act(() => motion.finish[1]());
+    await act(() => refreshed.resolve(json(200, { data: createHomeFixture({ nickname: '이전아이' }) })));
+    expectProtected();
+    expect(screen.queryByText(/이전아이/, hidden)).toBeNull();
+    expect(api.posts()).toEqual([resume, end]);
+    expect(api.calls(home)).toHaveLength(2);
+    return;
+  }
+  await act(() => motion.finish[1]());
+  expectProtected();
+  expect(screen.getByRole('progressbar', { name: '홈 정보 확인 중' })).toBeBusy();
+  await act(() => refreshed.resolve(json(200, { data: createHomeFixture() })));
+  expect(screen.getByRole('button', { name: '대화하기' })).toBeEnabled();
+  expect(screen.queryByText(/새봄|첫 질문|둘째 답변/, hidden)).toBeNull();
+  expect(api.posts()).toEqual([resume, end]);
+  expect(api.calls(home)).toHaveLength(2);
+});
+
+test.each([401, 403, 429])('작별 중 종료 %i 응답은 350ms 복귀를 생략하고 즉시 보호한다', async status => {
+  const motion = holdEntrance();
+  const held = pending();
+  const api = endServer(() => held.promise);
+  await enter();
+  await tap('대화하기');
+  await act(() => motion.finish[0]());
+  await tap('이야기 마치기');
+  await act(() => jest.advanceTimersByTime(300));
+  await tap(confirmEnd);
+  await fireEvent(screen.getByTestId('character-motion-farewell', { includeHiddenElements: true }), 'display');
+  const code = status === 401 ? 'AUTHENTICATION_REQUIRED' : status === 403 ? 'CHILD_SESSION_REQUIRED' : 'RATE_LIMITED';
+  await act(() => held.resolve(error(status, code)));
+  expectConversationHidden();
+  expect(screen.queryByTestId('character-motion-farewell', { includeHiddenElements: true })).toBeNull();
+  if (status === 401) expect(screen.getByRole('button', { name: '로그인하기' })).toBeEnabled();
+  if (status === 403) expect(screen.getByRole('button', { name: '대화하기' })).toBeEnabled();
+  if (status === 429) expect(screen.getByText('요청이 많아요')).toBeVisible();
+  await act(() => jest.advanceTimersByTime(9000));
+  expect(motion.directions).toEqual([1]);
+  expect(api.calls(home)).toHaveLength(status === 403 ? 2 : 1);
+  expect(api.posts()).toEqual([start, end]);
 });
 
 function holdGreeting() {
@@ -1718,7 +1959,7 @@ test.each(['홈', '비활성', '백그라운드', '기한'])('공통 인사 도�
   await tap('대화하기');
   expect(player.playGreeting).toHaveBeenCalledTimes(1);
   if (reason !== '비활성') await act(() => audio.status(true));
-  if (reason === '홈') { await tap('홈으로'); await tap(confirmEnd); }
+  if (reason === '홈') { await tap('이야기 마치기'); await act(() => jest.advanceTimersByTime(300)); await tap(confirmEnd); }
   else if (reason === '기한') await act(async () => { await jest.advanceTimersByTimeAsync(6000); });
   else await change(reason === '비활성' ? 'inactive' : 'background');
   expect(audio.aborted()).toBe(true);

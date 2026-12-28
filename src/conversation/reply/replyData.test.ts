@@ -29,7 +29,7 @@ describe('SCRUM-140 발화 결과', () => {
       ...(reply === 'OMITTED' ? [] : [reply === 'REDACTED' ? '대체 답변' : '답변']),
     ]);
     expect(result?.state).toEqual({ phase: 'done' });
-    expect(unavailable(result!.turns[0]).notice).toBe('지금은 소리를 들을 수 없어.' + (reply === 'OMITTED' ? '' : ' 글로 읽어 줘.'));
+    expect(unavailable(result!.turns[0]).notice).toBe(reply === 'OMITTED' ? '지금은 소리를 들을 수 없어.' : '지금은 글로 읽어 줘.');
   });
   it('조회 소유자와 현재 아이·대화·처리 중인 발화가 다르면 거절한다', () => {
     expect(ownsReply(owner, childId, conversation)).toBe(true);

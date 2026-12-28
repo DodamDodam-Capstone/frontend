@@ -3,14 +3,66 @@ import type { File } from 'expo-file-system';
 import { uuid } from 'expo-modules-core';
 import { Platform } from 'react-native';
 
+import type { SubscribeSpeechLevel } from '../../characterMotion/speechMotion';
 import { greetingAsset, greetingEnabled } from './replyPreview';
 import type { ReplyMedia } from './replyRequest';
 
-type Controls = { current: () => boolean; signal: AbortSignal; playing: (active: boolean) => void };
+type Controls = { current: () => boolean; signal: AbortSignal; playing: (active: boolean, subscribeLevel?: SubscribeSpeechLevel) => void };
 type Outcome = 'finished' | 'failed' | 'cancelled';
 
 function clean(action: () => void) {
   try { action(); } catch { /* 네이티브 자원 하나가 이미 해제되어도 다음 정리는 계속한다. */ }
+}
+
+// 한 재생 구간에서만 유효하다. 원본 샘플은 저장하지 않고 첫 채널의 음량만 전달한다.
+function speechSource(player: AudioPlayer, current: () => boolean) {
+  let closed = false;
+  let unsubscribe: (() => void) | undefined;
+  const subscribe: SubscribeSpeechLevel = receive => {
+    if (closed || !current()) return () => {};
+    unsubscribe?.();
+    let listener: { remove: () => void } | undefined;
+    const valid = () => !closed && unsubscribe === dispose && current();
+    function dispose() {
+      if (unsubscribe !== dispose) return;
+      unsubscribe = undefined;
+      if (listener) {
+        clean(() => listener?.remove());
+        clean(() => player.setAudioSamplingEnabled(false));
+      }
+    }
+    unsubscribe = dispose;
+    async function start() {
+      try {
+        if (Platform.OS === 'android') {
+          // 권한창을 띄우지 않는다. 확인이 늦어져도 실제 재생은 기다리지 않는다.
+          // eslint-disable-next-line @typescript-eslint/no-require-imports -- 재생 중에만 권한 상태를 읽는다.
+          const audio: typeof import('expo-audio') = require('expo-audio');
+          if (!(await audio.getRecordingPermissionsAsync()).granted || !valid()) return;
+        }
+        listener = player.addListener('audioSampleUpdate', sample => {
+          if (!valid()) return;
+          const receivedAt = performance.now();
+          const frames = sample?.channels?.[0]?.frames;
+          if (!frames?.length) return;
+          let sum = 0;
+          for (const frame of frames) sum += frame * frame;
+          const rms = Math.sqrt(sum / frames.length);
+          if (!Number.isFinite(rms)) return;
+          // Android Visualizer의 정규화된 파형은 약한 소리도 크게 잡힌다.
+          // RMS 0.3/0.4/0.5를 공통 입 모양의 약/중/강 범위로 펼치고 0은 그대로 둔다.
+          const level = Platform.OS === 'android' ? 0.25 * Math.min(1, rms / 0.5) ** 4 : rms;
+          receive({ rms: level, receivedAt });
+        });
+        player.setAudioSamplingEnabled(true);
+      } catch {
+        dispose();
+      }
+    }
+    void start();
+    return dispose;
+  };
+  return { subscribe, close() { closed = true; unsubscribe?.(); } };
 }
 
 const inUse = new Set<string>();
@@ -55,6 +107,7 @@ async function play(media: ReplyMedia | undefined, controls: Controls): Promise<
   let finished = false;
   let requested = false;
   let audible = false;
+  let speech: ReturnType<typeof speechSource> | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let greetingTimeout: ReturnType<typeof setTimeout> | undefined;
   let complete: (outcome: Outcome) => void;
@@ -66,6 +119,7 @@ async function play(media: ReplyMedia | undefined, controls: Controls): Promise<
     signal.removeEventListener('abort', cancel);
     clearTimeout(timeout);
     clearTimeout(greetingTimeout);
+    speech?.close();
     clean(() => subscription?.remove());
     clean(() => player?.pause());
     clean(() => player?.remove());
@@ -106,7 +160,15 @@ async function play(media: ReplyMedia | undefined, controls: Controls): Promise<
       audible = active;
       if (active) clearTimeout(timeout);
       else watchLoading();
-      playing(active);
+      speech?.close();
+      speech = undefined;
+      if (active && player) {
+        try {
+          if (player.isAudioSamplingSupported) speech = speechSource(player, valid);
+        } catch { /* 음량을 제공하지 않는 기기에서도 음성은 계속 재생한다. */ }
+      }
+      if (speech) playing(true, speech.subscribe);
+      else playing(active);
     }
   }
 

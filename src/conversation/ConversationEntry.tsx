@@ -17,12 +17,13 @@ type Props = ConversationVisit & {
   home: HomeData;
   deadline: number;
   reduceMotion: boolean;
-  onHome: () => void;
+  onHome: (animate: boolean) => void;
   onRequestHome: () => void;
 };
 
 export function ConversationEntry({ layout, opening, visit, scope, returnIntent, home, deadline, reduceMotion, onHome, onRequestHome }: Props) {
   const session = useEntrySession();
+  const [foreground, setForeground] = useState(AppState.currentState === 'active');
   const { appEnv, apiMode } = readEnvironment();
   const mode = previewMode();
   const preview = !!mode && mode !== 'voice';
@@ -36,9 +37,15 @@ export function ConversationEntry({ layout, opening, visit, scope, returnIntent,
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   const end = useSyncExternalStore(controller.end.subscribe, controller.end.getSnapshot);
   useLayoutEffect(() => {
+    // 동작 줄이기가 작별을 즉시 끝낼 수 있으므로 최신 복귀 조건부터 연결한다.
+    controller.setHomeHandler(onHome);
+    controller.end.setMotionEnabled(!reduceMotion);
+  }, [controller, onHome, reduceMotion]);
+  useLayoutEffect(() => {
     controller.setInactive(AppState.currentState !== 'active');
     const subscription = AppState.addEventListener('change', status => {
       controller.setInactive(status !== 'active');
+      setForeground(status === 'active');
     });
     let mounted = true;
     let started = false;
@@ -76,7 +83,7 @@ export function ConversationEntry({ layout, opening, visit, scope, returnIntent,
   const latest = active?.turns[active.turns.length - 1];
   const latestReply = latest?.messages.find(message => message.role === 'dodam')?.text ?? null;
   const error = 'limited' in state ? state : undefined;
-  return <ConversationScreen layout={layout} opening={opening} phase={state.phase} checkingStart={state.phase === 'checking' && state.checkingStart}
+  return <ConversationScreen foreground={foreground} layout={layout} opening={opening} phase={state.phase} checkingStart={state.phase === 'checking' && state.checkingStart}
     transcribing={active?.transcribing} awaitingReply={active?.awaitingReply}
     reply={active?.reply} onDismissReply={controller.dismissReply}
     recovery={active?.recovery} voice={active?.voice} serviceDate={home.availability.serviceDate} reduceMotion={reduceMotion}
@@ -85,5 +92,8 @@ export function ConversationEntry({ layout, opening, visit, scope, returnIntent,
     resumeGreeting={active && !active.greeting ? firstGreeting(home.child.nickname) : undefined}
     latestReply={latestReply} greeting={active?.greeting} retryAt={error?.retryAt} limited={error?.limited} connection={error?.connection}
     end={active || end.phase !== 'idle' ? end : undefined}
-    onHome={() => { if (!controller.end.back()) onRequestHome(); }} onRetry={() => { void controller.retry(); }} />;
+    onHomeAvailable={controller.setHomeAvailable}
+    onHome={() => {
+      if (controller.getSnapshot() === state && controller.canRequestHome()) onRequestHome();
+    }} onRetry={() => { void controller.retry(); }} />;
 }

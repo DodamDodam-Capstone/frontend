@@ -11,7 +11,8 @@ const mockMode = jest.fn<() => Promise<void>>();
 const mockPrepare = jest.fn<() => Promise<void>>();
 const mockStop = jest.fn<() => Promise<unknown>>();
 const mockRead = jest.fn<() => Promise<Uint8Array>>();
-const mockStatus = jest.fn<() => { mediaServicesDidReset: boolean; canRecord: boolean; isRecording: boolean }>();
+const mockStatus = jest.fn<() => { mediaServicesDidReset: boolean; canRecord: boolean; isRecording: boolean; metering?: number }>();
+const mockOptions = jest.fn();
 const mockRelease = jest.fn();
 const mockStart = jest.fn();
 let mockEvent: (event: Partial<RecordingStatus>) => void;
@@ -25,7 +26,7 @@ const mockNative = {
   },
 };
 jest.mock('expo-audio', () => ({
-  AudioModule: { AudioRecorder: function () { return mockNative; } },
+  AudioModule: { AudioRecorder: function (options: unknown) { mockOptions(options); return mockNative; } },
   RecordingPresets: { HIGH_QUALITY: { numberOfChannels: 2 } },
   setAudioModeAsync: mockMode,
 }));
@@ -50,6 +51,38 @@ beforeEach(() => {
   mockStop.mockImplementation(async () => { mockNative.isRecording = false; });
 });
 afterEach(() => { jest.restoreAllMocks(); jest.useRealTimers(); });
+
+it('기존 상태 검사에서 녹음 중인 레벨만 전달하고 정지를 시작하면 전달을 멈춘다', async () => {
+  const receive = jest.fn();
+  const recorder = createVoiceRecorder(receive);
+  await recorder.start(() => true, jest.fn());
+  expect(mockOptions).toHaveBeenCalledWith(expect.objectContaining({
+    isMeteringEnabled: true, numberOfChannels: 1, directory: 'cache',
+  }));
+  mockStatus.mockReturnValueOnce({ canRecord: true, isRecording: true, mediaServicesDidReset: false, metering: -23 });
+  jest.advanceTimersByTime(500);
+  expect(mockStatus).toHaveBeenCalledTimes(2);
+  expect(receive.mock.calls).toEqual([[-23], [undefined]]);
+  const result = recorder.stop();
+  jest.advanceTimersByTime(250);
+  const saved = await result;
+  saved.file.dispose();
+  jest.advanceTimersByTime(250);
+  expect(receive).toHaveBeenCalledTimes(2);
+});
+
+it('파형 표시 오류는 녹음과 수동 정지를 막지 않는다', async () => {
+  const receive = jest.fn(() => { throw Error('display'); });
+  const recorder = createVoiceRecorder(receive);
+  const onFinish = jest.fn();
+  await recorder.start(() => true, onFinish);
+  jest.advanceTimersByTime(500);
+  expect(receive).toHaveBeenCalledTimes(1);
+  expect(onFinish).not.toHaveBeenCalled();
+  const saved = await recorder.stop();
+  expect(saved.automatic).toBe(false);
+  saved.file.dispose();
+});
 
 it('수동 정지 중 자동 완료 이벤트와 중복 정지가 겹치면 한 번만 보존한다', async () => {
   const recorder = createVoiceRecorder();

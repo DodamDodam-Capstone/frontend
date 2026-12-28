@@ -39,10 +39,10 @@ test.each([
   expect(screen.getByText(line)).toBeVisible();
   expect(screen.getAllByText('이미 받은 말', { includeHiddenElements: true })).toHaveLength(1);
   expect(screen.getAllByText('첫 인사', { includeHiddenElements: true })).toHaveLength(1);
-  expect(screen.getByTestId('conversation-thinking')).toHaveProp('autoplay', false);
+  expect(screen.getByTestId('character-motion-neutral', { includeHiddenElements: true })).toBeOnTheScreen();
   expect(button(label)).toBeBusy();
   expect(button(label)).toBeDisabled();
-  expect(button('홈으로')).toBeEnabled();
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
   expect(button('이야기 마치기')).toBeDisabled();
   expect(screen.queryByLabelText('도담이가 말해요')).not.toBeOnTheScreen();
   expect(screen.queryByTestId('conversation-mic-icon', { includeHiddenElements: true })).not.toBeOnTheScreen();

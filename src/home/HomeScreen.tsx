@@ -18,6 +18,7 @@ import type { HomeData, HomeTalkState } from './homeData';
 
 type HomeScreenProps = {
   onReturnComplete?: () => void;
+  returningFromFarewell?: boolean;
   waitingForHome?: boolean;
   renderConversation?: (layout: ConversationLayout, opening?: Animated.Value) => ReactNode;
   onTalk: () => void;
@@ -323,7 +324,8 @@ function HomeTime({ data, scale, openAttendance, attendanceAnchor, attendanceOpe
 
 export function HomeScreen({
   data, talkState, fallback, onTalk, onGuardian, onLogout, onRefresh, logoutDisabled, logoutButtonRef, logoutRetryAt,
-  animateRegistrationEntry = false, refreshing = false, reduceMotion, renderConversation, onReturnComplete, waitingForHome = false,
+  animateRegistrationEntry = false, refreshing = false, reduceMotion, renderConversation, onReturnComplete,
+  returningFromFarewell = false, waitingForHome = false,
 }: HomeScreenProps) {
   const window = useWindowDimensions();
   const logoutSeconds = useRetrySeconds(logoutRetryAt);
@@ -468,6 +470,7 @@ export function HomeScreen({
           <View style={{ width: sceneWidth, height: designHeight * scale }}>
             <Animated.View style={[position(characterBox.left, characterBox.top, scale), transition.actor]}>
               <CharacterMotionPlayer state="home" size={characterBox.size * scale}
+                holdHome={Platform.OS === 'android' && returningFromFarewell && !!transition.closing}
                 active={!attendanceOpen} pauseHome={hideHomeActor} reduceMotion={reduceMotion} />
             </Animated.View>
           </View>

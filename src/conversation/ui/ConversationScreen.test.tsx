@@ -1,6 +1,6 @@
 import { expect, jest, test } from '@jest/globals';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { AccessibilityInfo, Animated, Dimensions, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Animated, Dimensions, Platform, StyleSheet } from 'react-native';
 
 import { ClosingPanel, ConversationScreen, type ConversationScreenProps } from '../ConversationScreen';
 import { conversationLayout } from './useConversationEntrance';
@@ -74,8 +74,8 @@ test('새 대화의 인사는 두 곳에 표시하고 한 번만 읽는다. 검�
   expect(screen.getByRole('button', { name: '준비 중' })).toBeDisabled();
   expect(screen.getByRole('button', { name: '이야기 마치기' })).toBeDisabled();
   expect(screen.queryByRole('button', { name: '로그아웃' })).toBeNull();
-  await fireEvent.press(screen.getByRole('button', { name: '홈으로' }));
-  expect(onHome).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
+  expect(onHome).not.toHaveBeenCalled();
 });
 
 test.each([
@@ -89,13 +89,46 @@ test.each([
     messages={[{ id: 'a', role: 'child', text: '어제 이야기' }]} />);
   expect(screen.getByRole('progressbar', { name: label })).toBeBusy();
   expect(screen.queryByText(/미연아|어제 이야기/, { includeHiddenElements: true })).toBeNull();
-  if (phase === 'checking' && !checkingStart) {
-    expect(screen.queryByRole('button', { includeHiddenElements: true })).toBeNull();
-    expect(screen.queryByText('오늘의 이야기')).toBeNull();
-  } else {
-    expect(screen.getByRole('button', { name: '홈으로' })).toBeEnabled();
-    expect(screen.getAllByRole('button')).toHaveLength(1);
-  }
+  expect(screen.queryByRole('button', { includeHiddenElements: true })).toBeNull();
+  if (phase === 'checking' && !checkingStart) expect(screen.queryByText('오늘의 이야기')).toBeNull();
+});
+
+test.each(['ios', 'android'] as const)('%s 대기는 홈을 표시하지 않고 Android 뒤로만 연속 2초 뒤에 허용한다', async os => {
+  jest.useFakeTimers();
+  const platform = jest.replaceProperty(Platform, 'OS', os);
+  const available = jest.fn();
+  const view = { ...props, onHomeAvailable: available };
+  const advance = (ms: number) => act(() => jest.advanceTimersByTime(ms));
+  const home = () => screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true });
+  const waiting = <ConversationScreen {...view} phase="starting" />;
+  try {
+    await render(<ConversationScreen {...view} phase="checking" />);
+    await advance(3000);
+    expect(home()).toBeNull();
+    await screen.rerender(<ConversationScreen {...view} phase="starting" opening={new Animated.Value(0)} />);
+    await advance(3000);
+    expect(home()).toBeNull();
+    await screen.rerender(waiting);
+    await advance(1999);
+    expect(home()).toBeNull();
+    await screen.rerender(<ConversationScreen {...view} phase="starting" foreground={false} />);
+    await advance(3000);
+    expect(home()).toBeNull();
+    await screen.rerender(waiting);
+    await advance(1000);
+    await screen.rerender(<ConversationScreen {...view} phase="restoring" />);
+    await advance(999);
+    expect(available).not.toHaveBeenCalledWith(true);
+    expect(home()).toBeNull();
+    await advance(1);
+    if (os === 'android') expect(available).toHaveBeenLastCalledWith(true);
+    else expect(available).not.toHaveBeenCalled();
+    expect(home()).toBeNull();
+    await screen.rerender(<ConversationScreen {...view} />);
+    await advance(3000);
+    if (os === 'android') expect(available).toHaveBeenLastCalledWith(false);
+    expect(home()).toBeNull();
+  } finally { platform.restore(); jest.useRealTimers(); }
 });
 
 test('이어하기는 인사를 목록에만 유지하고 왼쪽은 끝 문장과 처리 상태를 표시한다', async () => {
@@ -123,7 +156,7 @@ test('오류 팝업은 배경을 막고 재시도 시 대기 상태만 표시한
   await fireEvent.press(screen.getByRole('button', { name: '다시 확인' }));
   expect(onRetry).toHaveBeenCalledTimes(1);
   await screen.rerender(<ConversationScreen {...props} phase="checking" checkingStart />);
-  expect(screen.getByRole('button', { name: '홈으로' })).toBeEnabled();
+  expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
   expect(screen.queryByRole('button', { name: '다시 확인' })).toBeNull();
 });
 
@@ -208,10 +241,10 @@ test('C안 구도와 짧은 꼬리, 홈 색상은 첫 인사·이어하기와 �
     expect(screen.getByText('8월 5일 수요일')).toHaveStyle({ color: '#625A49', fontSize: 16, lineHeight: 18 });
     expect(screen.getByTestId('conversation-calendar')).toHaveProp('tintColor', '#4C752E');
     expect(screen.getByTestId('conversation-calendar')).toHaveStyle({ width: 20, height: 20 });
-    expect(screen.getByTestId('conversation-mic-icon')).toHaveStyle({ width: 49, height: 49 });
-    expect(screen.getByTestId('conversation-end-icon')).toHaveStyle({ width: 32, height: 32 });
+    expect(screen.getByTestId('conversation-mic-icon')).toHaveStyle({ width: 52, height: 52 });
+    expect(screen.getByTestId('conversation-end-icon')).toHaveStyle({ width: 36, height: 36 });
     expect(screen.getByTestId('conversation-panel')).toHaveStyle({ backgroundColor: '#FFFDFA', marginRight: 52 });
-    expect(screen.getByRole('button', { name: '홈으로' })).toHaveStyle({ minHeight: 48, minWidth: 126 });
+    expect(screen.queryByRole('button', { name: '홈으로', includeHiddenElements: true })).toBeNull();
     await resize(1180, 820, 1);
     expect(pose()).toHaveStyle({ height: 610 * 1180 / 1280 });
     await resize(1180, 820, 1.5);
@@ -257,7 +290,7 @@ test.each([
   };
   if (fontScale === 1) expect(side).toBeCloseTo(552);
   else expect(y - side / 2 - layout.gap - (3 * 34 * fontScale + 28) * scale)
-    .toBeGreaterThanOrEqual(layout.top + Math.max(48, (30 * fontScale + 12) * scale));
+    .toBeGreaterThanOrEqual(layout.top);
   await render(<ConversationScreen {...props} layout={layout} phase="restoring" />);
   verify();
   await screen.rerender(<ConversationScreen {...props} layout={layout} greeting={undefined} latestReply={'긴 대답 '.repeat(30)} />);
@@ -308,7 +341,6 @@ test.each([[1280, 800, 1], [1280, 800, 1.5], [1180, 771, 1.5]])(
 
 test.each([1, 1.5])('배율 %s에서 답변 처리 중에만 안내 공간을 사용하고 두 버튼을 같은 크기로 유지한다', async fontScale => {
   const original = Dimensions.get('window');
-  const grow = Math.min(fontScale, 1.35);
   try {
     await act(() => Dimensions.set({ window: { ...original, width: 1280, height: 800, fontScale } }));
     await render(<ConversationScreen {...props} />);
@@ -318,13 +350,13 @@ test.each([1, 1.5])('배율 %s에서 답변 처리 중에만 안내 공간을 �
       const end = screen.getByRole('button', { name: '이야기 마치기' });
       expect(mic).toBeDisabled();
       expect(end).toBeDisabled();
-      expect(mic).toHaveStyle({ width: 128 * grow, minHeight: 128 * grow });
-      expect(end).toHaveStyle({ width: 100 * grow, minHeight: 100 * grow, marginRight: 6, backgroundColor: '#EDE8DE' });
+      expect(mic).toHaveStyle({ width: 234, height: 124, borderRadius: 43 });
+      expect(end).toHaveStyle({ width: 176, height: 96, borderRadius: 33, backgroundColor: '#EED9B4' });
       expect(StyleSheet.flatten(end.props.style).borderWidth).toBeUndefined();
-      const controls = mic.parent!;
-      const footer = controls.parent!;
-      expect(controls).toHaveStyle({ marginTop: 31 });
-      expect(footer).toHaveStyle({ paddingBottom: 36 });
+      const controls = end.parent!;
+      const footer = screen.getByTestId('conversation-actions');
+      expect(controls).toHaveStyle({ gap: 26, alignItems: 'center' });
+      expect(footer).toHaveStyle({ width: 436, paddingBottom: 42 });
       expect(StyleSheet.flatten(footer.props.style).marginTop).toBeUndefined();
       expect(footer.children).toHaveLength(processing ? 2 : 1);
       expect(screen.queryByText('아직 목소리를 보낼 수 없어요.', { includeHiddenElements: true })).toBeNull();
