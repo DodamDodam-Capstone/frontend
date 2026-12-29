@@ -215,7 +215,7 @@ describe('SCRUM-165 초기 세션·CSRF 공통 요청', () => {
 
   it('mock 모드는 CSRF와 계정 예제를 재현하고 미등록 POST도 실제 네트워크로 넘기지 않는다', async () => {
     const fetchImpl = server();
-    const api = client(fetchImpl, { ...config, apiMode: 'mock' });
+    const api = client(fetchImpl, { ...config, appEnv: 'development', apiMode: 'mock' });
     expect(await api.prepareCsrf()).toEqual({ ok: true });
     const result = await api.request({ method: 'GET', path: '/auth/me' });
     expect(result.kind).toBe('response');

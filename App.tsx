@@ -77,15 +77,14 @@ export default function App() {
     const client = result.value;
     const childCharacters = CHILD_CHARACTERS;
     const controller = createEntryController(client, readForegroundGeneration, childCharacters);
-    const conversationEnabled = environment.appEnv === 'development' && environment.apiMode === 'mock';
     return {
       controller,
       session: {
         client,
         receiveProtectedAuthResult: controller.receiveProtectedAuthResult,
         isHomeVisitCurrent: controller.isHomeVisitCurrent,
-        getConversationScope: conversationEnabled ? controller.getConversationScope : undefined,
-        takeConversationReturn: conversationEnabled ? controller.takeConversationReturn : undefined,
+        getConversationScope: controller.getConversationScope,
+        takeConversationReturn: controller.takeConversationReturn,
         getHomeRetryAt: controller.getHomeRetryAt,
         rememberHomeRetry: controller.rememberHomeRetry,
         refreshEntry: controller.refresh,
@@ -154,14 +153,14 @@ export default function App() {
   let screen: ReactNode;
   if (splashVisible) {
     screen = <EntrySplash onComplete={() => setSplashVisible(false)} />;
+  } else if (!startup) {
+    screen = <EntryFrame><ErrorMessage message="앱 설정을 확인할 수 없어요." /></EntryFrame>;
   } else if (onboarding === 'checking' || onboarding === 'saving') {
     screen = <AuthEntryFeedback kind="loading" />;
   } else if (onboarding === 'needed') {
     screen = <OnboardingFlow onComplete={() => { void completeOnboarding(); }} />;
-  } else if (startup) {
-    screen = <EntryContent controller={startup.controller} />;
   } else {
-    screen = <EntryFrame><ErrorMessage message="앱 설정을 확인할 수 없어요." /></EntryFrame>;
+    screen = <EntryContent controller={startup.controller} />;
   }
 
   return (

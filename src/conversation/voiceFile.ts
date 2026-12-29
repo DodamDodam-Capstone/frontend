@@ -1,6 +1,6 @@
-// SCRUM-138 DEV 기준. 배포 환경 업로드 규격은 통합 검증에서 별도로 확인한다.
+// SCRUM-221 FE 기준. 배포 환경 업로드 규격은 통합 검증에서 별도로 확인한다.
 export const MAX_VOICE_SECONDS = 30;
-export const MAX_VOICE_BYTES = 2 * 1024 * 1024;
+export const MAX_VOICE_BYTES = 10 * 1024 * 1024;
 
 export class VoiceFileError extends Error {
   constructor(readonly dialog: 'tooLong' | 'tooLarge' | 'format' | 'recordingError') {

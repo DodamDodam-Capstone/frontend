@@ -37,7 +37,7 @@ function deferred<T>() {
 }
 
 function client(fetchImpl: ApiFetch, scenario?: ExampleScenario, apiMode = 'real') {
-  const result = createApiClient({ appEnv: 'test', apiMode, apiBaseUrl: baseUrl }, { fetchImpl, scenario });
+  const result = createApiClient({ appEnv: apiMode === 'mock' ? 'development' : 'test', apiMode, apiBaseUrl: baseUrl }, { fetchImpl, scenario });
   if (!result.ok) throw new Error('Invalid test configuration');
   return result.value;
 }

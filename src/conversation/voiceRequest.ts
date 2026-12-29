@@ -1,9 +1,10 @@
 import { isUuid } from '../api/accountView';
 import type { ApiClient, ApiResult } from '../api/client';
 import type { CsrfFailure } from '../api/csrf';
-import { classifyRecovery, parseRetryAfter } from '../api/recovery';
+import { classifyRecovery } from '../api/recovery';
 import { prepareRequestBody } from '../api/requestBody';
 import { parseApiResponse } from '../api/response';
+import { turnRetryAt, validStatusUrl } from './turnRecoveryRequest';
 import { MAX_VOICE_BYTES, MAX_VOICE_SECONDS, type VoiceFile } from './voiceFile';
 
 export type VoiceUpload = Readonly<{
@@ -30,6 +31,7 @@ type Controls = {
   onRejected?: () => void;
   acceptFinal?: (turnId: string, data: unknown) => boolean;
   onLimited: (until: number) => void;
+  onStatusHeaders?: (retryAt?: number) => void;
   receiveProtectedAuthResult: (result: ApiResult, current: () => boolean) => Promise<boolean>;
 };
 
@@ -37,7 +39,7 @@ function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function readTurn(data: unknown, status: number, request: VoiceUpload, path: string): VoiceOutcome {
+function readTurn(data: unknown, status: number, request: VoiceUpload): VoiceOutcome {
   const lost = { kind: 'lost' } as const;
   const matches = (value: Record<string, unknown>) => (['childId', 'conversationId', 'clientRequestId'] as const)
     .every(key => !(key in value) || (isUuid(value[key]) && value[key].toLowerCase() === request[key].toLowerCase()));
@@ -45,8 +47,7 @@ function readTurn(data: unknown, status: number, request: VoiceUpload, path: str
   if (status === 202) {
     const { turnId, statusUrl } = data;
     if (!isUuid(turnId) || data.status !== 'PROCESSING' || typeof statusUrl !== 'string') return lost;
-    const expected = path + '/' + turnId;
-    if (statusUrl !== '/api/v1' + expected && statusUrl !== expected) return lost;
+    if (!validStatusUrl(statusUrl, request, turnId)) return lost;
     return { kind: 'processing', turnId, statusUrl };
   }
   const turn = data.turn;
@@ -113,17 +114,10 @@ export async function requestVoice(client: ApiClient, request: VoiceUpload, cont
   const { response } = result;
   // 명확한 거절 상태에서는 본문·CSRF 갱신 대기 중 이탈해도 미확인 전송으로 보관하지 않는다.
   // 409는 처리 중인 발화와 종료를 본문에서 구분해야 한다.
-  let retryAt: number | undefined;
+  const retryAt = turnRetryAt(response);
   if (response.status === 429) {
-    const after = parseRetryAfter(response.headers.get('Retry-After'));
-    if (after.kind === 'valid') {
-      const until = performance.now() + after.seconds * 1000;
-      if (Number.isSafeInteger(Math.ceil(until))) {
-        retryAt = until;
-        controls.onLimited(until);
-      }
-    }
-  }
+    if (retryAt !== undefined) controls.onLimited(retryAt);
+  } else if (response.status === 202 || retryAt !== undefined) controls.onStatusHeaders?.(retryAt);
   const rejected = confirmedRejection(response.status, retryAt);
   if (rejected) controls.onRejected?.();
   if (response.status === 401) {
@@ -133,7 +127,7 @@ export async function requestVoice(client: ApiClient, request: VoiceUpload, cont
   const parsed = await parseApiResponse(response, { kind: 'json', statuses: [200, 201, 202] });
   if (!current()) return ignored;
   if (parsed.kind === 'json') {
-    const outcome = readTurn(parsed.data, response.status, request, path);
+    const outcome = readTurn(parsed.data, response.status, request);
     if ((outcome.kind === 'succeeded' || outcome.kind === 'failed') && controls.acceptFinal
       && !controls.acceptFinal(outcome.turnId, parsed.data)) return { kind: 'lost' };
     return outcome;

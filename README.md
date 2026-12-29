@@ -139,7 +139,7 @@ Jest는 예제 컴포넌트를 직접 렌더하고 기존 CI의 `npm run test`�
 | 변수 | 용도·검증 시점 |
 | --- | --- |
 | `EXPO_PUBLIC_APP_ENV` | `development` / `test` / `production` 중 명시적으로 선택. 누락·오타에 기본값 없음 |
-| `EXPO_PUBLIC_API_MODE` | `mock` / `real` 중 명시적으로 선택. `production`에서 `mock`은 거절 |
+| `EXPO_PUBLIC_API_MODE` | `mock` / `real` 중 명시적으로 선택. `mock`은 `development`에서만 허용 |
 | `EXPO_PUBLIC_API_BASE_URL` | `resolveApiConfig()` 사용 시 필수. 절대 URL, test/production은 HTTPS만 허용 |
 | `EXPO_PUBLIC_OAUTH_REDIRECT_URI` | `resolveOAuthConfig()` 사용 시 필수. API 주소와 독립적으로 검증 |
 
@@ -202,9 +202,19 @@ if (config.ok) {
 ## mock·실제 API 모드 — SCRUM-161
 
 개발 중 `.env.local`에서 앱 환경·API 모드·공개 API 주소를 명시적으로 선택합니다.
-mock 검증에는 `EXPO_PUBLIC_APP_ENV=test`, `EXPO_PUBLIC_API_MODE=mock`,
+mock 검증에는 `EXPO_PUBLIC_APP_ENV=development`, `EXPO_PUBLIC_API_MODE=mock`,
 `EXPO_PUBLIC_API_BASE_URL=https://api.example.invalid/api/v1` 같은 **가상 주소**를
-사용할 수 있습니다. `production`과 `mock`의 조합은 설정 오류입니다.
+사용할 수 있습니다. QA(`test`)와 릴리스(`production`)에서는 `real`과 HTTPS API 주소를 지정하고
+개발 예시 변수 `EXPO_PUBLIC_REPLY_PREVIEW`, `EXPO_PUBLIC_TURN_PREVIEW`를 비워 둡니다.
+필수값이 없거나 이 환경에 Mock 또는 예시 설정이 섞이면 앱 설정 오류를 표시하고 요청을 보내지 않습니다.
+
+SCRUM-221부터 모든 `real` 환경에서 인증된 아이의 홈에서 대화를 시작하거나 이어갈 수 있습니다.
+실제 모드는 개발용 인사 음원이나 예문을 사용하지 않습니다. 발화 접수 후에는 발화 ID로,
+응답이 유실되면 기존 요청 키로만 조회합니다. 첫 조회는 1초 뒤, 다음 조회는 완료 2초 뒤이며
+유효한 `Retry-After` 기한을 지킵니다. 응답 대기를 포함해 30초가 지나거나 429가 오면
+사용자가 직접 다시 확인할 때 한 번만 조회합니다. 발화 POST를 자동 반복하지 않습니다.
+녹음은 29.9초에 자동 정지하도록 예약하며 파일은 30초 이하, 10 MiB 이하의 M4A만 허용합니다.
+서버의 M4A 수신과 실제 업로드 한도는 SCRUM-145에서 별도로 검증합니다.
 
 [`createExampleTransport`](src/api/exampleTransport.ts)는 현재 테스트 수신자인
 `GET /auth/me`만 지원합니다. mock 모드에서는 로컬 handler가 명세 기반 200 계정 상태를

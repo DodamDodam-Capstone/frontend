@@ -88,6 +88,7 @@ const mockHomeDestination = jest.fn<(destination: HomeDestination) => void>();
 
 const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL'] as const;
 const saved = keys.map(key => process.env[key]);
+const originalAppState = AppState.currentState;
 const markers = new Map<string, string>();
 const marker = '@dodamdodam/onboarding-complete-v1';
 let mockAccountLabel: string | undefined;
@@ -126,6 +127,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  Object.assign(AppState, { currentState: originalAppState });
   jest.restoreAllMocks();
   jest.useRealTimers();
   keys.forEach((key, index) => {
@@ -1799,28 +1801,47 @@ test.each([
   expect(home).not.toHaveBeenCalled();
 });
 
-test.each<[string, string | null, HomeDestination]>([
-  ['대화하기', null, { route: '/conversation', childId: account.childId, intent: 'start' }],
-  ['도담이 캐릭터로 대화하기', null, { route: '/conversation', childId: account.childId, intent: 'start' }],
-  ['이어하기', '33333333-3333-4333-8333-333333333333',
-    { route: '/conversation', childId: account.childId, intent: 'resume', conversationId: '33333333-3333-4333-8333-333333333333' }],
-  ['도담이 캐릭터로 이어하기', '33333333-3333-4333-8333-333333333333',
-    { route: '/conversation', childId: account.childId, intent: 'resume', conversationId: '33333333-3333-4333-8333-333333333333' }],
-  ['보호자 모드', null, { route: '/guardian', childId: account.childId }],
-])('%s 탭의 값을 목적지에서 받고, 뒤로 돌아오면 홈만 다시 조회한다', async (label, activeConversationId, destination) => {
+test.each<[string, string | null]>([
+  ['대화하기', null],
+  ['도담이 캐릭터로 대화하기', null],
+  ['이어하기', '33333333-3333-4333-8333-333333333333'],
+  ['도담이 캐릭터로 이어하기', '33333333-3333-4333-8333-333333333333'],
+])('%s 연타로 인증한 아이의 대화를 한 번만 요청하고 실패 후 돌아오면 홈만 다시 조회한다', async (label, activeConversationId) => {
+  Object.assign(AppState, { currentState: 'active' });
   markers.set(marker, 'true');
-  const data = createHomeFixture({
-    serverTime: label === '보호자 모드' ? '2026-11-24T02:00:00+09:00' : homeAtNoon.availability.serverTime,
-    activeConversationId,
-  });
+  const data = { ...homeAtNoon, activeConversationId };
   const home = jest.fn(() => response(200, { data }));
   const server = homeServer(home);
   await render(<App />);
   await finishSplash();
   const button = await screen.findByRole('button', { name: label });
+  server.mockResolvedValueOnce(authError(400, 'VALIDATION_FAILED'));
   await fireEvent.press(button);
   await fireEvent.press(button);
-  expect(mockHomeDestination.mock.calls).toEqual([[destination]]);
+  expect(mockHomeDestination).not.toHaveBeenCalled();
+  const path = '/api/v1/children/' + account.childId + '/conversations' + (activeConversationId ? '/' + activeConversationId + '/resume' : '');
+  expect(await screen.findByRole('header', {
+    name: activeConversationId ? '이야기를 불러오지 못했어요' : '이야기를 시작하지 못했어요',
+  })).toBeVisible();
+  expect(screen.queryByRole('button', { name: '로그아웃' })).not.toBeOnTheScreen();
+  await fireEvent.press(screen.getByRole('button', { name: '홈으로' }));
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
+  expect(server.mock.calls.map(([url, init]) => [init?.method, new URL(String(url)).pathname])).toEqual([
+    ['GET', '/api/v1/auth/csrf'], ['GET', '/api/v1/auth/me'], ['GET', homePath], ['POST', path], ['GET', homePath],
+  ]);
+});
+
+test('보호자 모드 탭의 값을 목적지에서 받고 뒤로 돌아오면 홈만 다시 조회한다', async () => {
+  markers.set(marker, 'true');
+  const data = createHomeFixture({ serverTime: '2026-11-24T02:00:00+09:00' });
+  const home = jest.fn(() => response(200, { data }));
+  const server = homeServer(home);
+  await render(<App />);
+  await finishSplash();
+  const button = await screen.findByRole('button', { name: '보호자 모드' });
+  await fireEvent.press(button);
+  await fireEvent.press(button);
+  expect(mockHomeDestination.mock.calls).toEqual([[{ route: '/guardian', childId: account.childId }]]);
   await fireEvent.press(screen.getByRole('button', { name: '홈으로 돌아가기' }));
   expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(home).toHaveBeenCalledTimes(2);
@@ -1925,17 +1946,23 @@ async function expectLogoutDialog(kind: keyof typeof logoutDialogCopy) {
   return confirm;
 }
 
-test.each(['홈', '홈 조회 실패', '보호자 모드', '대화하기'])('%s에서 로그아웃 거절을 닫으면 재조회 없이 같은 화면을 유지한다', async origin => {
+test.each(['홈', '홈 조회 실패', '보호자 모드', '대화 실패 후 홈'])('%s에서 로그아웃 거절을 닫으면 재조회 없이 같은 화면을 유지한다', async origin => {
   markers.set(marker, 'true');
+  if (origin === '대화 실패 후 홈') Object.assign(AppState, { currentState: 'active' });
   const failedHome = origin === '홈 조회 실패';
   const server = homeServer(() => failedHome ? authError(404, 'RESOURCE_NOT_FOUND') : response(200, { data: homeAtNoon }));
   await render(<App />);
   await finishSplash();
-  if (origin === '보호자 모드' || origin === '대화하기') {
+  if (origin === '보호자 모드') {
     await fireEvent.press(await screen.findByRole('button', { name: origin }));
+  } else if (origin === '대화 실패 후 홈') {
+    const talk = await screen.findByRole('button', { name: '대화하기' });
+    server.mockResolvedValueOnce(authError(400, 'VALIDATION_FAILED'));
+    await fireEvent.press(talk);
+    await fireEvent.press(await screen.findByRole('button', { name: '홈으로' }));
   }
-  const previous = failedHome ? '아이의 홈 정보를 확인할 수 없어요' : origin === '홈' ? '함께한 시간'
-    : origin === '대화하기' ? '대화 화면을 준비하고 있어요.' : '보호자 모드를 준비하고 있어요.';
+  const previous = failedHome ? '아이의 홈 정보를 확인할 수 없어요'
+    : origin === '보호자 모드' ? '보호자 모드를 준비하고 있어요.' : '함께한 시간';
   expect(await screen.findByText(previous)).toBeVisible();
   const before = server.mock.calls.length;
   for (let attempt = 1; attempt <= 2; attempt++) {
