@@ -1,6 +1,7 @@
 import { type ComponentProps, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { AccessibilityInfo, Animated, BackHandler, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, type Text, View } from 'react-native';
 
+import { dialogStyles } from './FeedbackDialog';
 import { AppText } from './AppText';
 import { colors, fonts } from '../theme/tokens';
 
@@ -8,6 +9,7 @@ type InputFocusTarget = { focus(): void };
 
 export type DialogProps = {
   visible: boolean;
+  picker?: boolean;
   title: string;
   children?: ReactNode;
   actions?: ReactNode;
@@ -19,7 +21,7 @@ export type DialogProps = {
   returnFocusRef?: RefObject<InputFocusTarget | null>;
 };
 
-export function Dialog({ visible, title, children, actions, scrollable = true, inline = false, panelMotionStyle,
+export function Dialog({ visible, picker, title, children, actions, scrollable = true, inline = false, panelMotionStyle,
   onRequestClose, initialFocusRef, returnFocusRef }: DialogProps) {
   const titleRef = useRef<Text>(null);
   const wasVisible = useRef(visible);
@@ -35,8 +37,10 @@ export function Dialog({ visible, title, children, actions, scrollable = true, i
 
   const restoreFocus = useCallback(() => {
     if (!mounted.current || current.current.visible) return;
-    current.current.returnFocusRef?.current?.focus();
-  }, []);
+    const target = current.current.returnFocusRef?.current;
+    target?.focus();
+    if (picker && target && 'measure' in target) AccessibilityInfo.sendAccessibilityEvent(target as View, 'focus');
+  }, [picker]);
 
   useEffect(() => {
     if (visible) { wasVisible.current = true; return; }
@@ -69,19 +73,19 @@ export function Dialog({ visible, title, children, actions, scrollable = true, i
 
   const body = <>{children}{actions && <View style={styles.actions}>{actions}</View>}</>;
   const content = visible && (
-    <KeyboardAvoidingView style={[styles.overlay, inline && styles.inline]} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-      <Animated.View style={[styles.panel, panelMotionStyle]} accessibilityViewIsModal importantForAccessibility="yes">
-        <View style={styles.header}>
-          <AppText ref={titleRef} accessibilityRole="header" style={styles.title}>{title}</AppText>
-          <Pressable accessibilityRole="button" accessibilityLabel="닫기"
+    <KeyboardAvoidingView style={[styles.overlay, inline && styles.inline, picker && styles.pickerBackdrop]} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+      <Animated.View style={[styles.panel, picker && dialogStyles.surface, panelMotionStyle]} accessibilityViewIsModal importantForAccessibility="yes">
+        <View style={picker ? styles.pickerHeader : styles.header}>
+          <AppText ref={titleRef} accessibilityRole="header" style={picker ? dialogStyles.title : styles.title}>{title}</AppText>
+          {!picker && <Pressable accessibilityRole="button" accessibilityLabel="닫기"
             onPress={onRequestClose} style={styles.close}>
             <Image source={require('../../assets/images/ui/close.png')} style={styles.closeIcon} accessible={false} />
-          </Pressable>
+          </Pressable>}
         </View>
         {scrollable
           ? <ScrollView bounces={false} style={styles.body} contentContainerStyle={styles.bodyContent}
               keyboardShouldPersistTaps={Platform.OS === 'ios' ? 'always' : 'handled'}>{body}</ScrollView>
-          : <View style={[styles.body, styles.bodyContent]}>{body}</View>}
+          : <View style={picker ? styles.pickerBody : [styles.body, styles.bodyContent]}>{body}</View>}
       </Animated.View>
     </KeyboardAvoidingView>
   );
@@ -104,6 +108,9 @@ export function Dialog({ visible, title, children, actions, scrollable = true, i
 const styles = StyleSheet.create({
   overlay: { flex: 1, backgroundColor: 'rgba(31,17,3,0.35)', justifyContent: 'center', alignItems: 'center', padding: 24 },
   inline: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, zIndex: 20 },
+  pickerBackdrop: { backgroundColor: 'rgba(24,18,6,0.48)', padding: 16 },
+  pickerHeader: { paddingTop: 22, paddingHorizontal: 22 },
+  pickerBody: { paddingHorizontal: 22, paddingTop: 8, paddingBottom: 22, gap: 22, flexShrink: 1 },
   panel: { width: '100%', maxWidth: 516, maxHeight: '100%', flexShrink: 1, backgroundColor: colors.surface, borderRadius: 40, overflow: 'hidden' },
   header: { minHeight: 68, paddingVertical: 16, paddingHorizontal: 64, justifyContent: 'center', backgroundColor: colors.surfaceWhite },
   title: { fontFamily: fonts.extraBold, fontSize: 22, lineHeight: 30.8, color: '#1C0D02', textAlign: 'center' },

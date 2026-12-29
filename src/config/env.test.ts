@@ -97,9 +97,18 @@ it('설정을 읽는 것만으로 누락값 검증 예외를 던지지 않는다
 });
 
 describe('API 실행 모드', () => {
-  it.each(['development', 'test'])('%s 환경에서 mock과 real을 각각 명시적으로 선택한다', (appEnv) => {
+  it('개발 환경에서 mock과 real을 각각 명시적으로 선택한다', () => {
+    const appEnv = 'development';
     expect(resolveApiMode({ appEnv, apiMode: 'mock' })).toEqual({ ok: true, value: 'mock' });
     expect(resolveApiMode({ appEnv, apiMode: 'real' })).toEqual({ ok: true, value: 'real' });
+  });
+
+  it.each(['test', 'production'])('%s에서는 real만 허용하며 DEV 예시가 섞이면 거절한다', appEnv => {
+    const config = { appEnv, apiMode: 'real' };
+    expect(resolveApiMode(config)).toEqual({ ok: true, value: 'real' });
+    expect(resolveApiMode({ ...config, apiMode: 'mock' }).ok).toBe(false);
+    expect(resolveApiMode({ ...config, replyPreview: 'voice' }).ok).toBe(false);
+    expect(resolveApiMode({ ...config, turnPreview: 'walkthrough' }).ok).toBe(false);
   });
 
   it.each([undefined, '', '  '])('모드 누락(%s)을 real이나 mock으로 대체하지 않는다', (apiMode) => {

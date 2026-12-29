@@ -3,11 +3,11 @@ import { Animated, Easing, Image, Pressable, StyleSheet, View } from 'react-nati
 
 import { AppText } from '../components/AppText';
 import { colors, fonts, typography } from '../theme/tokens';
-import { TEST_CHILD_CHARACTERS, UPCOMING_TEST_CHILD_CHARACTER, type ChildCharacter } from './childRegistrationData';
+import { CHILD_CHARACTERS, UPCOMING_CHILD_CHARACTER, type ChildCharacter } from './childRegistrationData';
 
 export const childCharacterImages: ReadonlyMap<string, number> = new Map([
-  [TEST_CHILD_CHARACTERS[0].id, require('../../assets/images/child-registration/preview-girl.png')],
-  [UPCOMING_TEST_CHILD_CHARACTER.id, require('../../assets/images/child-registration/preview-boy.png')],
+  [CHILD_CHARACTERS[0].id, require('../../assets/images/child-registration/preview-girl.png')],
+  [UPCOMING_CHILD_CHARACTER.id, require('../../assets/images/child-registration/preview-boy.png')],
 ]);
 
 const room = require('../../assets/images/child-registration/preview-room.png');
@@ -18,6 +18,8 @@ type ChildCharacterChoiceProps = {
   characters: readonly ChildCharacter[];
   value: string;
   disabled: boolean;
+  error?: string;
+  firstChoiceRef?: React.RefObject<View | null>;
   upcoming?: ChildCharacter;
   previewingUpcoming: boolean;
   largeText: boolean;
@@ -27,7 +29,7 @@ type ChildCharacterChoiceProps = {
 };
 
 export function ChildCharacterChoice({
-  characters, value, disabled, upcoming, previewingUpcoming, largeText, reduceMotion, onPreviewUpcoming, onChange,
+  characters, value, disabled, error, firstChoiceRef, upcoming, previewingUpcoming, largeText, reduceMotion, onPreviewUpcoming, onChange,
 }: ChildCharacterChoiceProps) {
   const showUpcoming = !!upcoming && previewingUpcoming;
   const target = showUpcoming ? 1 : 0;
@@ -61,15 +63,15 @@ export function ChildCharacterChoice({
       <Image source={room} resizeMode="stretch" style={styles.room} accessible={false} />
       {!!availableImage && <Animated.Image source={availableImage} resizeMode="contain" fadeDuration={0} accessible={false}
         style={[styles.characterImage, { opacity: availableOpacity }]} />}
-      {!!upcomingImage && <Animated.Image source={upcomingImage} resizeMode="contain" fadeDuration={0} accessible={false}
+      {!!upcomingImage && <Animated.Image testID="child-upcoming-image" source={upcomingImage} resizeMode="contain" fadeDuration={0} accessible={false}
         style={[styles.characterImage, { opacity: upcomingOpacity }]} />}
       {upcoming && <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.upcomingShade, { opacity: upcomingOpacity }]} />}
-      <View style={styles.characterOptions}>
-        {characters.map(character => {
+      <View style={[styles.characterOptions, !!error && styles.invalid]}>
+        {characters.map((character, index) => {
           const selected = value === character.id;
           const highlighted = selected && !showUpcoming;
           return (
-            <Pressable key={character.id} accessibilityRole="button" accessibilityLabel={character.label}
+            <Pressable key={character.id} ref={index === 0 ? firstChoiceRef : undefined} accessibilityHint={error} accessibilityRole="button" accessibilityLabel={character.label}
               accessibilityState={{ selected, disabled }} disabled={disabled} onPress={() => onChange(character.id)}
               style={({ pressed }) => [styles.characterChoice, highlighted && styles.characterSelected, pressed && styles.pressed]}>
               <AppText style={[styles.characterLabel, highlighted && styles.characterLabelSelected]}>{character.label}</AppText>
@@ -119,8 +121,9 @@ const styles = StyleSheet.create({
   lockKeyhole: { width: 4, height: 8, borderRadius: 2, backgroundColor: colors.surfaceWhite },
   upcomingTitle: { ...typography.title, fontSize: 24, lineHeight: 32, color: colors.surfaceWhite, textAlign: 'center' },
   upcomingDetail: { ...typography.label, color: colors.surfaceWhite, textAlign: 'center' },
+  invalid: { borderColor: colors.textError, borderWidth: 2, padding: 2 },
   characterOptions: { flexDirection: 'row', backgroundColor: '#EDF5E3', borderRadius: 28, padding: 4, margin: '6%' },
-  characterChoice: { flex: 1, minHeight: 44, paddingHorizontal: 4, paddingVertical: 6, alignItems: 'center',
+  characterChoice: { flex: 1, minHeight: 48, paddingHorizontal: 4, paddingVertical: 6, alignItems: 'center',
     justifyContent: 'center', borderRadius: 24 },
   characterSelected: { backgroundColor: colors.primary },
   characterUnavailable: { backgroundColor: '#625D58' },

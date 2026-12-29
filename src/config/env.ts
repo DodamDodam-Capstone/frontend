@@ -7,10 +7,13 @@ export type EnvironmentInput = {
   apiMode?: string;
   apiBaseUrl?: string;
   oauthRedirectUri?: string;
+  replyPreview?: string;
+  turnPreview?: string;
 };
 export type ConfigError = {
-  variable: 'EXPO_PUBLIC_APP_ENV' | 'EXPO_PUBLIC_API_MODE' | 'EXPO_PUBLIC_API_BASE_URL' | 'EXPO_PUBLIC_OAUTH_REDIRECT_URI';
-  code: 'required' | 'invalid_environment' | 'invalid_mode' | 'mock_in_production' | 'invalid_url';
+  variable: 'EXPO_PUBLIC_APP_ENV' | 'EXPO_PUBLIC_API_MODE' | 'EXPO_PUBLIC_API_BASE_URL' | 'EXPO_PUBLIC_OAUTH_REDIRECT_URI'
+    | 'EXPO_PUBLIC_REPLY_PREVIEW' | 'EXPO_PUBLIC_TURN_PREVIEW';
+  code: 'required' | 'invalid_environment' | 'invalid_mode' | 'mock_in_production' | 'mock_in_test' | 'preview_not_allowed' | 'invalid_url';
 };
 export type ConfigResult<T> =
   | { ok: true; value: T }
@@ -24,6 +27,8 @@ export function readEnvironment(): EnvironmentInput {
     apiMode: process.env.EXPO_PUBLIC_API_MODE,
     apiBaseUrl: process.env.EXPO_PUBLIC_API_BASE_URL,
     oauthRedirectUri: process.env.EXPO_PUBLIC_OAUTH_REDIRECT_URI,
+    replyPreview: process.env.EXPO_PUBLIC_REPLY_PREVIEW,
+    turnPreview: process.env.EXPO_PUBLIC_TURN_PREVIEW,
   };
 }
 
@@ -46,8 +51,12 @@ export function resolveApiMode(input: EnvironmentInput = readEnvironment()): Con
   if (input.apiMode !== 'mock' && input.apiMode !== 'real') {
     return failure('EXPO_PUBLIC_API_MODE', 'invalid_mode');
   }
-  if (environment.value === 'production' && input.apiMode === 'mock') {
-    return failure('EXPO_PUBLIC_API_MODE', 'mock_in_production');
+  if (environment.value !== 'development') {
+    if (input.apiMode === 'mock') {
+      return failure('EXPO_PUBLIC_API_MODE', environment.value === 'test' ? 'mock_in_test' : 'mock_in_production');
+    }
+    if (input.replyPreview) return failure('EXPO_PUBLIC_REPLY_PREVIEW', 'preview_not_allowed');
+    if (input.turnPreview) return failure('EXPO_PUBLIC_TURN_PREVIEW', 'preview_not_allowed');
   }
   return { ok: true, value: input.apiMode };
 }

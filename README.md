@@ -139,7 +139,7 @@ Jest는 예제 컴포넌트를 직접 렌더하고 기존 CI의 `npm run test`�
 | 변수 | 용도·검증 시점 |
 | --- | --- |
 | `EXPO_PUBLIC_APP_ENV` | `development` / `test` / `production` 중 명시적으로 선택. 누락·오타에 기본값 없음 |
-| `EXPO_PUBLIC_API_MODE` | `mock` / `real` 중 명시적으로 선택. `production`에서 `mock`은 거절 |
+| `EXPO_PUBLIC_API_MODE` | `mock` / `real` 중 명시적으로 선택. `mock`은 `development`에서만 허용 |
 | `EXPO_PUBLIC_API_BASE_URL` | `resolveApiConfig()` 사용 시 필수. 절대 URL, test/production은 HTTPS만 허용 |
 | `EXPO_PUBLIC_OAUTH_REDIRECT_URI` | `resolveOAuthConfig()` 사용 시 필수. API 주소와 독립적으로 검증 |
 
@@ -202,9 +202,19 @@ if (config.ok) {
 ## mock·실제 API 모드 — SCRUM-161
 
 개발 중 `.env.local`에서 앱 환경·API 모드·공개 API 주소를 명시적으로 선택합니다.
-mock 검증에는 `EXPO_PUBLIC_APP_ENV=test`, `EXPO_PUBLIC_API_MODE=mock`,
+mock 검증에는 `EXPO_PUBLIC_APP_ENV=development`, `EXPO_PUBLIC_API_MODE=mock`,
 `EXPO_PUBLIC_API_BASE_URL=https://api.example.invalid/api/v1` 같은 **가상 주소**를
-사용할 수 있습니다. `production`과 `mock`의 조합은 설정 오류입니다.
+사용할 수 있습니다. QA(`test`)와 릴리스(`production`)에서는 `real`과 HTTPS API 주소를 지정하고
+개발 예시 변수 `EXPO_PUBLIC_REPLY_PREVIEW`, `EXPO_PUBLIC_TURN_PREVIEW`를 비워 둡니다.
+필수값이 없거나 이 환경에 Mock 또는 예시 설정이 섞이면 앱 설정 오류를 표시하고 요청을 보내지 않습니다.
+
+SCRUM-221부터 모든 `real` 환경에서 인증된 아이의 홈에서 대화를 시작하거나 이어갈 수 있습니다.
+실제 모드는 개발용 인사 음원이나 예문을 사용하지 않습니다. 발화 접수 후에는 발화 ID로,
+응답이 유실되면 기존 요청 키로만 조회합니다. 첫 조회는 1초 뒤, 다음 조회는 완료 2초 뒤이며
+유효한 `Retry-After` 기한을 지킵니다. 응답 대기를 포함해 30초가 지나거나 429가 오면
+사용자가 직접 다시 확인할 때 한 번만 조회합니다. 발화 POST를 자동 반복하지 않습니다.
+녹음은 29.9초에 자동 정지하도록 예약하며 파일은 30초 이하, 10 MiB 이하의 M4A만 허용합니다.
+서버의 M4A 수신과 실제 업로드 한도는 SCRUM-145에서 별도로 검증합니다.
 
 [`createExampleTransport`](src/api/exampleTransport.ts)는 현재 테스트 수신자인
 `GET /auth/me`만 지원합니다. mock 모드에서는 로컬 handler가 명세 기반 200 계정 상태를
@@ -222,7 +232,8 @@ mock handler를 등록·실행하지 않으며, 수신자가 요청할 때에만
 
 온보딩 완료 표시는 기기 로컬 AsyncStorage에 저장합니다. 마이크 허용 또는 **다음에 할래요**를 누르면 이번 실행의 안내가 끝납니다. 저장에 실패하면 다음 시작 시 안내가 다시 열릴 수 있습니다. 신규 저장 모듈이 포함된 Android·iPad 개발 빌드를 사용합니다.
 
-인증되지 않은 세션은 로그인 화면을 엽니다. 인증된 계정의 `childId`가 null이면 아이 프로필 등록 화면, UUID이면 해당 아이의 홈을 엽니다. 등록 성공 후에는 `refreshEntry`로 현재 계정과 아이를 다시 확인한 뒤 같은 아이의 홈을 조회합니다. 실제 API 모드의 캐릭터 선택은 [캐릭터 목록 확정](docs/FE_TEST_CI_PLAN.md#8-아이-프로필-등록--scrum-131) 후 연결합니다.
+인증되지 않은 세션은 로그인 화면을 엽니다. 인증된 계정의 `childId`가 null이면 아이 프로필 등록 화면, UUID이면 해당 아이의 홈을 엽니다. 등록 성공 후에는 `refreshEntry`로 현재 계정과 아이를 다시 확인한 뒤 같은 아이의 홈을 조회합니다.
+P0에서는 실제 API 모드와 mock 모드 모두 여자 도담이가 기본으로 선택됩니다. 남자 도담이는 ‘준비 중’ 미리보기만 제공합니다. 미리보기를 열거나 등록 확인 화면으로 이동할 때는 등록 요청을 보내지 않습니다. **등록하고 시작**을 누르면 `POST /children` 본문의 `characterId`에 `dodam-girl`만 보냅니다.
 
 [EntryDestination](src/navigation/EntryDestination.tsx)은 경로에 맞는 화면을 열고, [useEntrySession](src/navigation/entrySession.ts)은 공통 client와 경로 갱신 함수를 제공합니다. 보호 요청의 결과는 본문을 소비하기 전에 같은 세션의 `receiveProtectedAuthResult`에 전달합니다. 현재 문맥의 계약상 만료만 로그인으로 이동합니다. 로그인·로그아웃 전환을 마친 후에는 `refreshEntry`로 새 계정 상태를 조회합니다.
 

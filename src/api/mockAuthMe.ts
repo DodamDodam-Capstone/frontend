@@ -1,9 +1,26 @@
+import { uuid } from 'expo-modules-core';
+
+import { previewAudio, previewMode, previewReply } from '../conversation/reply/replyPreview';
+import { isUuid } from './accountView';
 import { createHomeFixture, MOCK_CHILD_ID } from '../home/homeFixture';
-import { TEST_CHILD_CHARACTERS, validateChildDraft, type ChildRegistrationInput } from '../childRegistration/childRegistrationData';
+import { CHILD_CHARACTERS, validateChildDraft, type ChildRegistrationInput } from '../childRegistration/childRegistrationData';
 import type { ExampleTransport } from './exampleTransport';
 
 export type ExampleScenario = 'signedIn' | 'signedOut' | 'childRegistered';
 export const MOCK_NEW_CHILD_ID = '44444444-4444-4444-8444-444444444444';
+type TurnPreview = 'delayed' | 'lost' | 'network' | 'noSpeech' | 'limited';
+type MockTurn = {
+  clientRequestId: string; turnId: string; sequence: number; expiresAt: number;
+  preview?: TurnPreview; processing: boolean; checks: number;
+};
+
+function turnPreview(index: number): TurnPreview | undefined {
+  if (previewMode() !== 'voice') return;
+  const mode = process.env.EXPO_PUBLIC_TURN_PREVIEW;
+  if (mode === 'delayed') return 'delayed';
+  if (mode === 'walkthrough') return (['delayed', 'lost', 'network', 'noSpeech', 'limited'] as const)[index];
+}
+
 type MockChild = ChildRegistrationInput & { childId: string; createdAt: string };
 
 function readProfile(body: BodyInit | undefined) {
@@ -13,17 +30,22 @@ function readProfile(body: BodyInit | undefined) {
     if (Object.keys(extra).length > 0 || typeof name !== 'string' || typeof nickname !== 'string'
       || typeof birthDate !== 'string' || typeof characterId !== 'string'
       || !Array.isArray(interests) || interests.some(value => typeof value !== 'string')) return;
-    return validateChildDraft({ name, nickname, birthDate, gender, characterId, interests }, TEST_CHILD_CHARACTERS);
+    return validateChildDraft({ name, nickname, birthDate, gender, characterId, interests }, CHILD_CHARACTERS);
   } catch {
     return;
   }
 }
 
 export function registerExampleHandlers(scenario: ExampleScenario): ExampleTransport {
+  let active: { key: string; turns: MockTurn[]; data: { conversationId: string; status: 'ACTIVE'; serviceDate: string;
+    startedAt: string; scheduledEndAt: string } } | undefined;
+  // 종료 영수증이 만료돼도 이 Mock 세션에서는 시작 UUID의 재사용을 막는다. 발화·파일은 보관하지 않는다.
+  const endedStartKeys = new Set<string>();
+  const endings = new Map<string, { endedAt: number; summaryStatus: 'EMPTY' | 'PENDING'; pendingStartKey?: string }>();
   let signedIn = scenario !== 'signedOut';
   let registered: MockChild | undefined = scenario === 'childRegistered' ? {
     childId: MOCK_CHILD_ID, name: '도담친구', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE',
-    characterId: 'dodam', interests: [], createdAt: '2026-10-02T09:00:00+09:00',
+    characterId: CHILD_CHARACTERS[0].id, interests: [], createdAt: '2026-10-02T09:00:00+09:00',
   } : undefined;
   return async ({ method, path, body }) => {
     const requestId = '22222222-2222-4222-8222-222222222222';
@@ -41,6 +63,9 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
     if (method === 'POST' && path === '/auth/logout') {
       if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
       signedIn = false;
+      active = undefined;
+      endings.clear();
+      endedStartKeys.clear();
       return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Request-ID': requestId } });
     }
     if (method === 'POST' && path === '/children') {
@@ -58,9 +83,163 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
     if (method === 'GET' && path === '/children') {
       return signedIn ? json(200, { data: { items: registered ? [registered] : [] } }) : error(401, 'AUTHENTICATION_REQUIRED');
     }
-    if (method === 'GET' && registered && path === `/children/${registered.childId}/home`) {
+    if (registered && path.startsWith(`/children/${registered.childId}/`)) {
       if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
-      return json(200, { data: createHomeFixture({ ...registered, joinedAt: registered.createdAt }) });
+      const root = '/children/' + registered.childId;
+      const now = Date.now();
+      let closing = false;
+      for (const [id, receipt] of endings) {
+        if (now < receipt.endedAt) {
+          closing = true;
+          continue;
+        }
+        if (receipt.pendingStartKey) {
+          endedStartKeys.add(receipt.pendingStartKey);
+          delete receipt.pendingStartKey;
+        }
+        if (now - receipt.endedAt >= 600_000) endings.delete(id);
+      }
+      const home = createHomeFixture({ ...registered, joinedAt: registered.createdAt, closing });
+      const { canEnter, serviceDate, serverTime, closesAt } = home.availability;
+      if (active && active.data.serviceDate !== serviceDate) {
+        endedStartKeys.add(active.key);
+        active = undefined;
+      }
+      if (method === 'GET' && path === root + '/home') {
+        return json(200, { data: { ...home, activeConversationId: active?.data.conversationId ?? null } });
+      }
+      const start = root + '/conversations';
+      if (method === 'POST' && path.startsWith(start + '/') && path.endsWith('/end')) {
+        const conversationId = path.slice(start.length + 1, -'/end'.length).toLowerCase();
+        if (body !== undefined || !isUuid(conversationId)) return error(400, 'VALIDATION_FAILED');
+        if (active?.data.conversationId === conversationId) {
+          // DEV에서 처리 중인 발화만 1초 동안 CLOSING으로 모의한다. 재확인으로 종료 시각을 늦추지 않는다.
+          const processing = active.turns.some(turn => turn.processing);
+          const summaryStatus = active.turns.some(turn => turn.preview !== 'noSpeech') ? 'PENDING' : 'EMPTY';
+          endings.set(conversationId, { endedAt: now + (processing ? 1000 : 0), summaryStatus, pendingStartKey: active.key });
+          active = undefined;
+        }
+        const receipt = endings.get(conversationId);
+        if (!receipt) return error(403, home.availability.reason === 'OUTSIDE_SERVICE_HOURS'
+          ? 'SERVICE_HOURS_CLOSED' : 'CHILD_SESSION_REQUIRED');
+        if (now < receipt.endedAt) {
+          return json(202, { data: { conversationId, status: 'CLOSING' } }, { 'Retry-After': '1' });
+        }
+        const endedAt = new Date(receipt.endedAt + 9 * 3600_000).toISOString().replace('Z', '+09:00');
+        return json(200, { data: { conversationId, status: 'ENDED', endedAt, summaryStatus: receipt.summaryStatus } });
+      }
+      if (path.startsWith(start + '/')) {
+        const id = path.slice(start.length + 1).split('/')[0].toLowerCase();
+        const receipt = endings.get(id);
+        if (receipt) return error(409, now < receipt.endedAt ? 'CONVERSATION_CLOSING' : 'CONVERSATION_ENDED');
+        if (!active || id !== active.data.conversationId) return error(404, 'RESOURCE_NOT_FOUND');
+      }
+      const uploadData = (conversationId: string, item: MockTurn) => {
+        const { turnId, sequence, clientRequestId } = item;
+        const blank = { turnId, sequence, clientRequestId, childText: null, childTextVisibility: 'OMITTED',
+          replyText: null, replyTextVisibility: 'OMITTED' };
+        if (item.processing) return { turn: { ...blank, status: 'PROCESSING' }, audio: null };
+        if (item.preview === 'noSpeech') return { turn: { ...blank, status: 'FAILED', errorCode: 'STT_NO_SPEECH' }, audio: null };
+        const sample = previewReply(home.child.childId, conversationId, item);
+        return sample?.data ?? { turn: { ...blank, status: 'SUCCEEDED' }, audio: null };
+      };
+      if (method === 'GET' && active && path.startsWith(start + '/')) {
+        if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');
+        const { conversationId } = active.data;
+        const base = start + '/' + conversationId;
+        // 응답을 받기 전에 이탈한 요청은 미리보기 설정과 무관하게 같은 인증 세션에서만 찾는다.
+        if (path.startsWith(base + '/turn-requests/') || (path.startsWith(base + '/turns/') && !path.endsWith('/audio'))) {
+          const found = active.turns.find(item => path === base + '/turns/' + item.turnId
+            || path === base + '/turn-requests/' + item.clientRequestId);
+          if (!found) return error(404, 'RESOURCE_NOT_FOUND');
+          if (found.processing) {
+            const first = ++found.checks === 1;
+            if (first && found.preview === 'lost') return error(404, 'RESOURCE_NOT_FOUND');
+            if (first && found.preview === 'network') throw new TypeError('Mock lookup unavailable');
+            if (first && found.preview === 'limited') {
+              return json(429, { error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED', requestId, fields: [] } }, { 'Retry-After': '3' });
+            }
+            if (!first || found.preview !== 'delayed') {
+              found.processing = false;
+              found.expiresAt = Date.now() + 60000;
+            }
+          }
+          return json(200, { data: uploadData(conversationId, found) });
+        }
+        if (!previewMode()) return error(404, 'RESOURCE_NOT_FOUND');
+        const turn = active.turns.find(item => path === base + '/turns/' + item.turnId + '/audio');
+        if (turn?.processing || turn?.preview === 'noSpeech') return error(404, 'RESOURCE_NOT_FOUND');
+        const sample = previewReply(registered.childId, conversationId, turn);
+        if (sample?.data.audio?.url === '/api/v1' + path) {
+          if ((turn && turn.expiresAt <= Date.now()) || previewMode() === 'expired') return error(410, 'AUDIO_EXPIRED');
+          if (previewMode() === 'unavailable') return error(404, 'RESOURCE_NOT_FOUND');
+          const owner = active;
+          const response = await previewAudio();
+          if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
+          return owner === active ? response : error(409, 'CONVERSATION_ENDED');
+        }
+      }
+      if (method === 'POST' && path === start) {
+        if (home.availability.reason === 'OUTSIDE_SERVICE_HOURS') return error(403, 'SERVICE_HOURS_CLOSED');
+        let key: string;
+        try {
+          if (typeof body !== 'string') return error(400, 'VALIDATION_FAILED');
+          const input = JSON.parse(body);
+          if (!isUuid(input.clientRequestId) || Object.keys(input).length !== 1) return error(400, 'VALIDATION_FAILED');
+          key = input.clientRequestId.toLowerCase();
+        } catch {
+          return error(400, 'VALIDATION_FAILED');
+        }
+        // Mock에서는 다른 대화의 CLOSING·ACTIVE보다 요청한 키의 종료 여부를 우선한다.
+        if (endedStartKeys.has(key)) return error(409, 'CONVERSATION_ENDED');
+        if (closing) return error(409, 'CONVERSATION_CLOSING');
+        if (active) {
+          if (active.key === key) return json(200, { data: active.data });
+          const code = 'ACTIVE_CONVERSATION_EXISTS';
+          return json(409, { error: { code, message: code, requestId, fields: [], activeConversationId: active.data.conversationId } });
+        }
+        const conversationId = uuid.v4().toLowerCase();
+        active = { key, turns: [], data: { conversationId, status: 'ACTIVE', serviceDate, startedAt: serverTime, scheduledEndAt: closesAt } };
+        return json(201, { data: active.data }, { Location: '/api/v1' + start + '/' + conversationId });
+      }
+      if (method === 'POST' && path.startsWith(start + '/') && path.endsWith('/turns')) {
+        if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');
+        if (!active || path !== start + '/' + active.data.conversationId + '/turns') return error(404, 'RESOURCE_NOT_FOUND');
+        if (!(body instanceof FormData)) return error(400, 'VALIDATION_FAILED');
+        const keys = body.getAll('clientRequestId');
+        const parts = body.getAll('audio');
+        const key = keys[0];
+        const part: unknown = parts[0];
+        if (keys.length !== 1 || !isUuid(key) || key === active.key || parts.length !== 1
+          || !part || typeof part !== 'object' || !('type' in part) || part.type !== 'audio/mp4'
+          || !('bytes' in part) || typeof part.bytes !== 'function') return error(400, 'VALIDATION_FAILED');
+        // DEV 수신자는 전달된 파일만 읽는다. 원본과 발화 문구를 Mock에 저장하지 않는다.
+        const owner = active;
+        const bytes = await part.bytes();
+        if (!(bytes instanceof Uint8Array) || !bytes.length) return error(400, 'VALIDATION_FAILED');
+        // DEV에서 보내는 중 화면을 확인하기 위한 모의 응답 시간이다.
+        await new Promise(resolve => setTimeout(resolve, 700));
+        if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
+        if (owner !== active) return error(409, 'CONVERSATION_ENDED');
+        const saved = active.turns.find(item => item.clientRequestId === key);
+        if (!saved && active.turns.some(item => item.processing)) return error(409, 'TURN_IN_PROGRESS');
+        const preview = turnPreview(active.turns.length);
+        const turn = saved ?? { clientRequestId: key, turnId: uuid.v4(), sequence: active.turns.length + 1,
+          expiresAt: Date.now() + 60000, preview, processing: !!preview, checks: 0 };
+        if (!saved) active.turns.push(turn);
+        if (!saved && turn.preview === 'lost') throw new TypeError('Mock response unavailable');
+        if (turn.processing) return json(202, { data: { clientRequestId: key, turnId: turn.turnId,
+          status: 'PROCESSING', statusUrl: '/api/v1' + path + '/' + turn.turnId } });
+        return json(saved ? 200 : 201, { data: uploadData(active.data.conversationId, turn) });
+      }
+      if (method === 'POST' && path.startsWith(start + '/') && path.endsWith('/resume')) {
+        if (!canEnter) return error(403, 'SERVICE_HOURS_CLOSED');
+        if (body !== undefined) return error(400, 'VALIDATION_FAILED');
+        if (!active || path !== start + '/' + active.data.conversationId + '/resume') return error(404, 'RESOURCE_NOT_FOUND');
+        const { data, turns } = active;
+        return json(200, { data: { ...data, turns: turns.map(item => uploadData(data.conversationId, item).turn),
+          processingTurnId: turns.find(item => item.processing)?.turnId ?? null } });
+      }
     }
     if (method !== 'GET' || path !== '/auth/me') throw new Error('Unsupported example request');
 

@@ -1,3 +1,4 @@
+import { CHILD_CHARACTERS } from '../childRegistration/childRegistrationData';
 import type { HomeData } from './homeData';
 
 export const MOCK_CHILD_ID = '22222222-2222-4222-8222-222222222222';
@@ -14,7 +15,7 @@ export function createHomeFixture({
   closing = false,
   name = '도담친구',
   nickname = '별이',
-  characterId = 'dodam',
+  characterId = CHILD_CHARACTERS[0].id,
   joinedAt = '2026-10-02T09:00:00+09:00',
 }: {
   childId?: string;

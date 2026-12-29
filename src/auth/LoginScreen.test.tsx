@@ -61,7 +61,10 @@ test('입력별 오류를 보이게 하고 그 입력을 고치면 해당 오류
 
   const input = screen.getByLabelText('이메일');
   expect(input).toHaveProp('accessibilityHint', '오류: 이메일을 입력해 주세요.');
+  await fireEvent(input, 'focus');
+  expect(input).toHaveStyle({ borderColor: '#BC135D', borderWidth: 2 });
   await fireEvent.changeText(input, email);
+  expect(input).not.toHaveStyle({ borderColor: '#BC135D' });
   expect(input).not.toHaveProp('accessibilityHint', '오류: 이메일을 입력해 주세요.');
 });
 
@@ -74,7 +77,7 @@ test('재시도 기한이 지나도 사용자 조작까지 제출하지 않는�
 
   const button = screen.getByRole('button', { name: '로그인' });
   expect(button).toBeDisabled();
-  expect(screen.getByRole('alert')).toBeVisible();
+  expect(screen.getByRole('alert')).toHaveTextContent('요청이 많아요. 1초 후에 다시 시도해 주세요.');
   await fireEvent(screen.getByLabelText('비밀번호'), 'submitEditing');
   await act(() => { jest.advanceTimersByTime(1_000); });
   expect(button).toBeEnabled();
@@ -127,8 +130,31 @@ test.each([
   const alert = await screen.findByRole('alert');
   const reset = screen.getByRole('button', { name: '비밀번호를 잊으셨나요?' });
   expect(alert).toHaveTextContent(message);
-  expect(alert).toHaveStyle({ fontSize: 15, lineHeight: 21, color: '#BC135D' });
+  expect(alert).toHaveStyle({ fontSize: 15, lineHeight: 20, color: '#BC135D' });
   expect(alert.parent?.parent).toBe(reset.parent);
   expect(reset.parent).toHaveStyle({ flexDirection: 'row', alignItems: 'center' });
   expect(screen.queryByText(/^오류:/)).not.toBeOnTheScreen();
+});
+
+test('로그인 요청 제한에 대기 시각이 없으면 임의 카운트다운을 만들지 않는다', async () => {
+  const submit = jest.fn(async () => ({ message: '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.' }));
+  await render(<LoginScreen submit={submit} retryAt={undefined} />);
+  const button = screen.getByRole('button', { name: '로그인' });
+  await fireEvent.press(button);
+  expect(screen.getByRole('alert')).toHaveTextContent('요청이 많아요. 잠시 후 다시 시도해 주세요.');
+  expect(button).toBeEnabled();
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+test('로그인 준비 연결 오류는 폼에서 한 번 안내하고 사용자가 직접 재시도한다', async () => {
+  const submit = jest.fn(async () => undefined);
+  const retrySecurity = jest.fn(async () => {});
+  await render(<LoginScreen submit={submit} retryAt={undefined} retrySecurity={retrySecurity} />);
+  await enterCredentials();
+  expect(screen.getByRole('alert')).toHaveTextContent('인터넷 연결을 확인한 뒤 다시 시도해 주세요.');
+  expect(screen.getByRole('button', { name: '로그인' })).toBeDisabled();
+  expect(retrySecurity).not.toHaveBeenCalled();
+  await fireEvent.press(screen.getByRole('button', { name: '보안 확인 다시 시도' }));
+  expect(retrySecurity).toHaveBeenCalledTimes(1);
+  expect(submit).not.toHaveBeenCalled();
 });

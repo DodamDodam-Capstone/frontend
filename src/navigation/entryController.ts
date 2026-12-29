@@ -1,12 +1,15 @@
 import { isAccountView } from '../api/accountView';
 import type { ApiClient, ApiResult, AuthContext } from '../api/client';
+import { csrfRetryEpoch } from '../api/csrf';
 import { classifyRecovery, readCsrfFailure, type RecoveryDecision } from '../api/recovery';
 import { parseApiResponse } from '../api/response';
 import { submitEmailLogin, type LoginFeedback } from '../auth/emailLogin';
 import { createEmailVerification, type EmailVerificationFlow } from '../auth/emailVerification';
-import { submitLogoutRequest } from '../auth/logout';
+import { submitLogoutRequest, type LogoutFailure } from '../auth/logout';
 import { validateChildDraft, type ChildCharacter, type ChildDraft, type ChildFieldErrors } from '../childRegistration/childRegistrationData';
 import { requestChildRegistration, requestRegisteredChild } from '../childRegistration/childRegistrationRequest';
+import { checkPendingVoicePermission, clearVoice } from '../conversation/voiceController';
+import { retainPendingLimit, type ConversationReturn, type ConversationScope, type ConversationVisit } from '../conversation/conversationController';
 import { ROUTES, type RoutePath } from './routes';
 
 type EntryError = {
@@ -16,22 +19,30 @@ type EntryError = {
   retryAt?: number;
 };
 type HomeIdentity = { accountId: string; childId: string };
-type RegistrationRefresh = { accountId: string; generation: number };
+type RegistrationRefresh = { accountId: string; generation: number; confirmEmpty?: boolean };
+export type RegistrationPhase = 'uncertain' | 'unresolved' | 'empty';
+type RegistrationDraft = { accountId: string; draft: ChildDraft; confirmation: boolean; rejection?: RegistrationFeedback };
+type RegistrationWrite = {
+  pending: boolean;
+  mayConfirmEmpty: boolean;
+  rejection?: RegistrationFeedback & { retryAt?: number };
+};
 type EntryRoute = { kind: 'route'; route: RoutePath; child?: HomeIdentity; accountId?: string };
 type RegistrationCheck = {
   accountId: string;
-  message: string;
+  phase: RegistrationPhase;
   expectedChildId?: string;
-  lookupRequired: boolean;
+  write?: RegistrationWrite;
 };
-export type RegistrationFeedback = { message: string; errors?: ChildFieldErrors };
+export type RegistrationFeedback = { message: string; errors?: ChildFieldErrors; limited?: true };
 type EntryAttempt = {
   aborter: AbortController;
   finishCancelled: () => void;
   context: AuthContext;
   registrationAccountId?: string;
   account?: EntryRoute | EntryError;
-  csrf?: { kind: 'ready' } | EntryError;
+  accountCheck?: Promise<void>;
+  csrf?: { kind: 'ready' } | { kind: 'deferred'; retryAt?: number } | EntryError;
   expired?: boolean;
 };
 
@@ -48,7 +59,8 @@ type EntryVisit = Omit<EntryRoute, 'child' | 'accountId'> & {
   logoutPending?: boolean;
   logoutRetryAt?: number;
   logoutFeedback?: string;
-  registrationCheck?: string;
+  logoutFailure?: LogoutFailure;
+  registrationCheck?: RegistrationPhase;
   registrationRetryAt?: number;
 };
 export type EntrySnapshot = { kind: 'loading' } | EntryVisit | EntryError;
@@ -59,7 +71,7 @@ function routeForAccount(value: unknown): EntryRoute | undefined {
   if (!isAccountView(value)) return;
   const accountId = value.accountId.toLowerCase();
   if (value.childId === null) return { kind: 'route', route: ROUTES.childRegistration, accountId };
-  return { kind: 'route', route: ROUTES.home, accountId, child: { accountId, childId: value.childId } };
+  return { kind: 'route', route: ROUTES.home, accountId, child: { accountId, childId: value.childId.toLowerCase() } };
 }
 
 function rateLimit(decision: RecoveryDecision, receivedAt: number): EntryError | undefined {
@@ -72,6 +84,7 @@ function rateLimit(decision: RecoveryDecision, receivedAt: number): EntryError |
 async function prepareCsrf(client: ApiClient): Promise<NonNullable<EntryAttempt['csrf']>> {
   const result = await client.prepareCsrf();
   if (result.ok) return { kind: 'ready' };
+  if (result.reason === 'deferred') return { kind: 'deferred', retryAt: result.retryAt };
   if (result.reason === 'http' && result.status === 429) {
     const receivedAt = Date.now();
     const parsed = await readCsrfFailure(result);
@@ -100,14 +113,18 @@ export function createEntryController(
   let currentAttempt: EntryAttempt | undefined;
   let entryCsrf: Promise<void> | undefined;
   let retryAt = 0;
+  let conversation: (HomeIdentity & ConversationScope & { returnIntent?: ConversationReturn }) | undefined;
   let homeIdentity: HomeIdentity | undefined;
-  let homeRetry: (HomeIdentity & { retryAt: number }) | undefined;
+  let homeRetry: (HomeIdentity & { retryAt: number | null }) | undefined;
   let loginPending = false;
   let loginRetryAt = 0;
-  let loginFeedback: LoginFeedback | undefined;
+  // 공개 화면을 복원할 수 있는 경우만 세션 조회 실패를 화면 안에서 처리한다.
+  let entryMode: 'checking' | 'public' | 'protected' = 'checking';
   let logoutPending = false;
+  let logoutAccountId: string | undefined;
+  let logoutRoute: RoutePath | undefined;
   let logoutRetryAt = 0;
-  let logoutFeedback: string | undefined;
+  let logoutFeedback: { message: string; failure: LogoutFailure } | undefined;
   let showSignedOutOnResume = false;
   let loginCsrfRecovery = false;
   let retryingLogoutCsrf = false;
@@ -117,11 +134,13 @@ export function createEntryController(
   let signupVerifyRetryAt = 0;
   let registrationAccountId: string | undefined;
   let registrationCheck: RegistrationCheck | undefined;
+  let registrationDraft: RegistrationDraft | undefined;
   let registrationOperation: object | undefined;
   let registrationRefresh: RegistrationRefresh | undefined;
   let registrationLimit: { accountId: string; retryAt: number } | undefined;
 
   function clearRegistration() {
+    registrationDraft = undefined;
     registrationCheck = undefined;
     registrationOperation = undefined;
     registrationRefresh = undefined;
@@ -129,7 +148,7 @@ export function createEntryController(
   }
 
   function registrationControls() {
-    return { registrationCheck: registrationCheck?.message, registrationRetryAt: registrationLimit?.retryAt };
+    return { registrationCheck: registrationCheck?.phase, registrationRetryAt: registrationLimit?.retryAt };
   }
 
   function discardSignup(keepRetryDeadline = false) {
@@ -143,11 +162,21 @@ export function createEntryController(
   function openSignup() {
     if (!mounted || suspended || !isForegroundGeneration() || snapshot.kind !== 'route'
       || snapshot.route !== ROUTES.login || signup || loginPending || logoutPending || loginCsrfRecovery) return;
+    const signupMount = mountId;
     const flow: EmailVerificationFlow = createEmailVerification(client, 'SIGNUP', {
       isActive: () => mounted && !suspended && isForegroundGeneration() && signup === flow
         && snapshot.kind === 'route' && snapshot.signup === flow,
+      // /me 401은 조회를 종료하지만 이전 문맥에서 시작한 CSRF는 아직 끝나지 않을 수 있다.
+      // 그 응답의 제한을 반영한 뒤 새 문맥에서만 번호 확인·재전송을 준비한다.
+      entryAccount: () => currentAttempt?.accountCheck ?? entryCsrf,
       entryCsrf: () => entryCsrf,
       onCsrfLimited: (deadline, announce) => waitToRetryLogin(deadline, true, announce),
+      onDetachedCsrfLimited: deadline => {
+        if (mounted && !suspended && mountId === signupMount && isForegroundGeneration() && signup !== flow
+          && snapshot.kind === 'route' && snapshot.route === ROUTES.login) {
+          waitToRetryLogin(deadline, true, false);
+        }
+      },
     });
     flow.deferUntil(retryAt);
     flow.deferUntil(signupIssueRetryAt, 'issue');
@@ -174,26 +203,52 @@ export function createEntryController(
     return {
       ...(logoutPending ? { logoutPending: true } : {}),
       ...(logoutRetryAt > Date.now() ? { logoutRetryAt } : {}),
-      ...(logoutFeedback ? { logoutFeedback } : {}),
+      ...(logoutFeedback ? { logoutFeedback: logoutFeedback.message } : {}),
+      ...(logoutFeedback && logoutRoute === ROUTES.home ? { logoutFailure: logoutFeedback.failure } : {}),
     };
+  }
+
+  function restoreRejection(accountId: string) {
+    const rejection = registrationCheck?.write?.rejection;
+    if (!rejection || registrationCheck?.accountId !== accountId || registrationDraft?.accountId !== accountId) return;
+    if (rejection.retryAt !== undefined && rejection.retryAt > (registrationLimit?.retryAt ?? 0)) {
+      registrationLimit = { accountId, retryAt: rejection.retryAt };
+    }
+    registrationDraft.rejection = rejection;
+    registrationDraft.confirmation = !rejection.errors || Object.keys(rejection.errors).length === 0;
+    registrationCheck = undefined;
   }
 
   function publish(next: typeof loading | EntryRoute | EntryError) {
     let transition: EntryVisit['transition'];
     registrationAccountId = undefined;
     if (next.kind === 'route') {
+      if (logoutRoute !== next.route) logoutFeedback = undefined;
+      if (logoutAccountId && logoutAccountId !== next.accountId) {
+        logoutAccountId = undefined;
+        logoutRetryAt = 0;
+        logoutFeedback = undefined;
+      }
       if (registrationCheck && registrationCheck.accountId !== next.accountId) registrationCheck = undefined;
       if (registrationLimit && registrationLimit.accountId !== next.accountId) registrationLimit = undefined;
-      if (registrationCheck && !registrationCheck.lookupRequired && next.child
-        && next.child.childId.toLowerCase() === registrationCheck.expectedChildId) {
+      if (registrationDraft && registrationDraft.accountId !== next.accountId) registrationDraft = undefined;
+      if (next.route === ROUTES.childRegistration && next.accountId) restoreRejection(next.accountId);
+      if (registrationCheck?.expectedChildId && next.child?.childId === registrationCheck.expectedChildId) {
         if (registrationRefresh?.accountId === registrationCheck.accountId && registrationRefresh.generation === generation) {
           transition = 'registration-complete';
         }
         clearRegistration();
       }
-      if (registrationCheck && !registrationCheck.lookupRequired) {
-        registrationCheck = { ...registrationCheck, message: '아이 정보를 아직 확인할 수 없어요. 다시 확인해 주세요.' };
-      }
+      if (registrationCheck) {
+        // 빈 목록은 같은 계정의 현재 /me도 미등록일 때만 재등록 근거가 된다.
+        if (registrationCheck.write?.mayConfirmEmpty && registrationRefresh?.confirmEmpty
+          && registrationRefresh.generation === generation && !next.child && registrationDraft) {
+          registrationCheck.phase = 'empty';
+        } else if (registrationCheck.expectedChildId || next.child || registrationCheck.phase === 'empty') {
+          registrationCheck.phase = 'unresolved';
+          if (next.child) registrationCheck.write = undefined;
+        }
+      } else if (next.child) clearRegistration();
       if (registrationCheck || next.route === ROUTES.childRegistration) {
         registrationAccountId = next.accountId;
         next = { kind: 'route', route: ROUTES.childRegistration, accountId: next.accountId };
@@ -204,12 +259,15 @@ export function createEntryController(
     const loginState = next.kind === 'route' && next.route === ROUTES.login ? {
       ...loginControls(),
       ...(signup ? { signup } : {}),
-      ...(loginFeedback ? { loginFeedback } : {}),
     } : undefined;
-    if (next.kind === 'route') {
-      loginFeedback = undefined;
-      if (homeRetry && (next.child?.accountId !== homeRetry.accountId
-        || next.child?.childId !== homeRetry.childId)) homeRetry = undefined;
+    if (next.kind === 'route' && homeRetry && (next.child?.accountId !== homeRetry.accountId
+      || next.child?.childId !== homeRetry.childId)) homeRetry = undefined;
+    conversation?.stop?.();
+    if (next.kind === 'error' && conversation) conversation.returnIntent = undefined;
+    if (next.kind === 'route' && conversation && (next.child?.accountId !== conversation.accountId
+      || next.child?.childId !== conversation.childId)) {
+      clearVoice(conversation.voice);
+      conversation = undefined;
     }
     homeIdentity = next.kind === 'route' ? next.child : undefined;
     const controls = next.kind === 'route' ? loginState ?? logoutControls() : undefined;
@@ -274,12 +332,28 @@ export function createEntryController(
     });
   }
 
+  function showPublicEntry() {
+    if (snapshot.kind !== 'route' || snapshot.route !== ROUTES.login) {
+      publish({ kind: 'route', route: ROUTES.login });
+    }
+  }
+
+  function completeOnboarding() {
+    if (!mounted || entryMode === 'protected') return;
+    entryMode = 'public';
+    if (!suspended && isForegroundGeneration()) showPublicEntry();
+  }
+
   function confirmSignedOut() {
+    entryMode = 'public';
     cancelAttempt();
     clearRegistration();
     logoutFeedback = undefined;
     logoutRetryAt = 0;
     homeRetry = undefined;
+    conversation?.stop?.();
+    clearVoice(conversation?.voice);
+    conversation = undefined;
     if (suspended || !isForegroundGeneration()) {
       showSignedOutOnResume = true;
       publish(loading);
@@ -305,6 +379,11 @@ export function createEntryController(
     // 계정 응답을 기다리는 동안 CSRF 실패는 알리되, 보호 화면은 두 결과가 모두 준비된 뒤에 결정한다.
     client.commitIfCurrent(attempt.context, () => {
       retryAt = Math.max(retryAt, failure?.retryAt ?? 0);
+      if (failure && entryMode === 'public') {
+        // 조회 불가는 세션 만료가 아니다. 입력 중인 폼과 인증 문맥을 그대로 둔다.
+        if (account) showPublicEntry();
+        return;
+      }
       publish(next);
     });
   }
@@ -333,11 +412,17 @@ export function createEntryController(
         }
         const route = parsed.kind === 'json' ? routeForAccount(parsed.data) : undefined;
         if (route && attempt.registrationAccountId && route.accountId !== attempt.registrationAccountId) {
+          registrationDraft = undefined;
+          if (registrationCheck) registrationCheck.write = undefined;
           attempt.account = { kind: 'error', reason: 'registration_account_changed' };
           publishAttempt(attempt);
           return;
         }
-        if (route) discardSignup();
+        if (route) {
+          entryMode = 'protected';
+          discardSignup();
+          if (!attempt.csrf && snapshot.kind === 'route' && snapshot.route === ROUTES.login) publish(loading);
+        }
         attempt.account = route ?? rateLimit(decision, receivedAt) ?? {
           kind: 'error', reason: decision.kind === 'auth_state_unavailable' ? 'auth_state_unavailable' : 'invalid_response',
         };
@@ -360,12 +445,18 @@ export function createEntryController(
       return;
     }
     if (retryAt > Date.now()) {
+      if (entryMode === 'public' && nextGeneration >= 0) {
+        generation = nextGeneration;
+        showPublicEntry();
+        return;
+      }
       if (snapshot.kind !== 'error' || snapshot.retryAt !== retryAt) {
         publish({ kind: 'error', reason: 'rate_limited', retryAt });
       }
       return;
     }
-    discardAttempt();
+    if (entryMode === 'public' && snapshot.kind === 'route' && snapshot.route === ROUTES.login) cancelAttempt();
+    else discardAttempt();
     // 복귀가 먼저 처리되어도 인증 전환이 끝날 때까지 계정 조회를 보류한다.
     generation = nextGeneration;
     if (loginPending || generation < 0) return;
@@ -385,7 +476,25 @@ export function createEntryController(
       // Strict Mode에서 즉시 정리된 첫 실행은 전송하지 않는다.
       await Promise.resolve();
       if (!isCurrentAttempt(attempt)) return;
-      const csrf = prepareCsrf(client).then((result) => {
+      const csrf = prepareCsrf(client).then(async (result) => {
+        if (result.kind === 'deferred') {
+          // 대화에서 받은 발급 제한은 /me의 만료·계정 변경 판정을 막거나 로그인에 이월하지 않는다.
+          await attempt.accountCheck;
+          if (!isCurrentAttempt(attempt)) {
+            if (entryCsrf === csrf) entryCsrf = undefined;
+            return;
+          }
+          if (attempt.account?.kind === 'route' && conversation && attempt.account.accountId !== conversation.accountId) {
+            client.clearCsrfLimit(attempt.context);
+            result = await prepareCsrf(client);
+          }
+          if (result.kind === 'deferred') {
+            if (entryCsrf === csrf) entryCsrf = undefined;
+            const until = Math.max(retryAt, csrfRetryEpoch(result.retryAt) ?? 0);
+            publish({ kind: 'error', reason: 'rate_limited', ...(until > Date.now() ? { retryAt: until } : {}) });
+            return;
+          }
+        }
         if (entryCsrf === csrf) {
           entryCsrf = undefined;
           // /me 401이 먼저 로그인 화면을 열어도, 이미 전송한 CSRF 조회의 대기 기한은 지킨다.
@@ -399,7 +508,9 @@ export function createEntryController(
         publishAttempt(attempt);
       });
       entryCsrf = csrf;
-      await Promise.race([Promise.all([csrf, checkAccount(attempt)]), cancelled]);
+      const account = checkAccount(attempt);
+      attempt.accountCheck = Promise.race([account, cancelled]);
+      await Promise.race([Promise.all([csrf, account]), cancelled]);
     } finally {
       if (currentAttempt === attempt) currentAttempt = undefined;
     }
@@ -407,6 +518,7 @@ export function createEntryController(
 
   function start(): Promise<void> {
     mounted = true;
+    entryMode = 'checking';
     return refresh();
   }
 
@@ -415,18 +527,42 @@ export function createEntryController(
     suspended = true;
     signup?.suspend();
     registrationOperation = undefined;
-    loginFeedback = undefined;
-    // 화면이 바뀌어도 동일 세션의 로그아웃 또는 토큰 재획득 결과는 이어 받는다.
-    if (!logoutPending && !retryingLogoutCsrf) client.discardRequestContexts();
+    // 방문은 이미 차단됐다. 문맥 폐기 전에 받은 제한만 보존하고, 복귀 시 publish가 계정·아이를 대조한다.
+    const owner = homeIdentity;
+    if (conversation) conversation.returnIntent = undefined;
+    if (!logoutPending && owner && conversation?.accountId === owner.accountId && conversation.childId === owner.childId) {
+      if (!conversation.ending && conversation.stop && !homeRetry && conversation.limit === undefined) {
+        const { presented, voice } = conversation;
+        if (voice?.prompt) {
+          conversation.returnIntent = { kind: 'permission', conversationId: voice.conversationId,
+            deadline: voice.prompt.deadline, prompt: voice.prompt };
+        } else if (presented) {
+          conversation.returnIntent = { kind: 'active', ...presented };
+        }
+      }
+      retainPendingLimit(conversation, client, retryAt => {
+        if (retryAt > (homeRetry?.retryAt ?? 0)) homeRetry = { ...owner, retryAt };
+      });
+    }
+    // 전송된 등록의 거절 여부는 방문과 별개로 판정한다. 화면 갱신은 복귀 후 계정 확인까지 보류한다.
+    if (!logoutPending && !retryingLogoutCsrf && !registrationCheck?.write?.pending) client.discardRequestContexts();
     cancelAttempt();
     // 복귀 전 보호 화면을 내린다. 이미 표시된 오류의 재시도는 사용자에게 맡긴다.
     if (snapshot.kind !== 'error' || snapshot.reason === 'registration_account_changed') publish(loading);
   }
 
-  async function resume() {
+  async function resume(fromInactive = false) {
+    // 보존 원본은 세션 확인이 지연되거나 오류 화면이 유지되는 동안에도 보호한다.
+    if (mounted && (suspended || fromInactive)) void checkPendingVoicePermission(conversation?.voice, true);
     if (!suspended) return;
     suspended = false;
-    if (snapshot.kind !== 'error') await refresh();
+    if (snapshot.kind === 'error') {
+      // 기존 오류를 자동 재조회하지 않아도 온보딩 완료는 현재 전경에서 처리한다.
+      generation = readForegroundGeneration();
+      if (entryMode === 'public' && generation >= 0) showPublicEntry();
+      return;
+    }
+    await refresh();
   }
 
   function reenterTask(returnedGeneration: number) {
@@ -451,15 +587,21 @@ export function createEntryController(
     loginPending = true;
     let result;
     try {
-      if (entryCsrf) await entryCsrf;
+      // 온보딩이 먼저 끝났어도 이미 로그인된 계정의 진입이 로그인 POST보다 우선한다.
+      if (currentAttempt?.accountCheck) await currentAttempt.accountCheck;
+      if (entryCsrf && isSameForm()) await entryCsrf;
       if (loginRetryAt > Date.now() && isSameForm()) {
         return { message: '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.', retryAt: loginRetryAt };
       }
-      if (isSameForm()) result = await submitEmailLogin(client, email, password);
+      if (isSameForm()) {
+        result = await submitEmailLogin(client, email, password, () => isSameForm() && loginRetryAt <= Date.now());
+      }
     } finally {
       loginPending = false;
     }
     if (!mounted) return;
+    if (!result && entryMode === 'protected') return;
+    if (result?.kind === 'accepted') entryMode = 'protected';
     if (result?.kind === 'rejected') {
       if (result.retryAt !== undefined) waitToRetryLogin(result.retryAt, result.csrfLimited);
       if (isSameForm()) return { ...result.feedback, retryAt: result.retryAt };
@@ -470,7 +612,10 @@ export function createEntryController(
         : { kind: 'error', reason: 'rate_limited', retryAt });
       return;
     } else if (result?.kind === 'uncertain' && isSameForm()) {
-      loginFeedback = result.feedback;
+      // POST 결과가 유실됐어도 입력을 유지하고 GET으로만 세션을 대조한다.
+      await refresh();
+      if (isSameForm()) return result.feedback;
+      return;
     }
 
     // 화면이 이미 사라졌어도 현재 진입이 조회를 이어 간다. 네이티브가 먼저
@@ -484,9 +629,15 @@ export function createEntryController(
     const submittedVisit = snapshot.visit;
     const submittedMount = mountId;
     const isSameMount = () => mounted && submittedMount === mountId;
+    logoutAccountId = homeIdentity?.accountId ?? registrationAccountId;
+    logoutRoute = snapshot.route;
+    conversation?.stop?.();
     logoutPending = true;
+    logoutRetryAt = 0;
     logoutFeedback = undefined;
     const pending = { ...snapshot, logoutPending: true, logoutFeedback: undefined };
+    delete pending.logoutFailure;
+    delete pending.logoutRetryAt;
     delete pending.transition;
     setSnapshot(pending);
     let result;
@@ -516,12 +667,14 @@ export function createEntryController(
       confirmSignedOut();
     } else if (result.kind === 'expired') {
       receiveExpiry(result.context!);
-    } else if (result.kind === 'rejected' && !suspended && isForegroundGeneration()
-      && snapshot.kind === 'route' && snapshot.visit === submittedVisit) {
-      logoutFeedback = result.feedback;
-      setSnapshot({ ...snapshot, logoutPending: undefined, ...logoutControls() });
     } else {
-      if (result.kind === 'rejected') logoutFeedback = result.feedback;
+      if (result.kind === 'rejected') {
+        logoutFeedback = { message: result.feedback, failure: result.failure };
+        if (!suspended && isForegroundGeneration() && snapshot.kind === 'route' && snapshot.visit === submittedVisit) {
+          setSnapshot({ ...snapshot, logoutPending: undefined, ...logoutControls() });
+          return;
+        }
+      }
       await refresh();
     }
   }
@@ -554,11 +707,13 @@ export function createEntryController(
     suspended = false;
     mountId += 1;
     entryCsrf = undefined;
-    loginFeedback = undefined;
     logoutFeedback = undefined;
     showSignedOutOnResume = false;
     loginCsrfRecovery = false;
     homeRetry = undefined;
+    conversation?.stop?.();
+    clearVoice(conversation?.voice);
+    conversation = undefined;
     discardAttempt();
   }
 
@@ -574,10 +729,48 @@ export function createEntryController(
     }
   }
 
+  // 입력값은 계정별로 현재 실행 중에만 보관하고 공개 진입 스냅샷에는 싣지 않는다.
+  function readRegistrationDraft(visit: number) {
+    const accountId = registrationVisit(visit);
+    if (accountId && registrationDraft?.accountId === accountId) {
+      const { draft, confirmation, rejection } = registrationDraft;
+      return { draft, confirmation, ...(rejection ? { rejection } : {}) };
+    }
+  }
+
+  function saveRegistrationDraft(visit: number, draft: ChildDraft, confirmation: boolean) {
+    const accountId = registrationVisit(visit);
+    if (accountId && !registrationCheck && !registrationOperation) registrationDraft = { accountId, draft, confirmation };
+  }
+
+  function dismissLogoutFeedback(visit: number) {
+    if (!logoutFeedback || snapshot.kind !== 'route' || (!registrationVisit(visit) && !isHomeVisitCurrent(visit))) return;
+    logoutFeedback = undefined;
+    const next = { ...snapshot };
+    delete next.logoutFeedback;
+    delete next.logoutFailure;
+    setSnapshot(next);
+  }
+
+  function continueRegistration(visit: number) {
+    if (registrationCheck?.phase !== 'empty' || registrationOperation
+      || registrationVisit(visit) !== registrationCheck.accountId || !readRegistrationDraft(visit)) return;
+    registrationCheck = undefined;
+    updateRegistrationControls();
+  }
+
   function updateRegistrationControls() {
     if (snapshot.kind === 'route' && snapshot.route === ROUTES.childRegistration) {
       setSnapshot({ ...snapshot, ...registrationControls() });
     }
+  }
+
+  function finishRegistrationOperation(operation: object) {
+    if (registrationOperation === operation) registrationOperation = undefined;
+    // 복귀 직후 이미 목록을 확인 중이면 조회 결과를 먼저 대조한다. 아이가 확인되면 거절로 덮지 않는다.
+    if (registrationOperation || !registrationCheck?.write?.rejection || snapshot.kind !== 'route') return;
+    const accountId = registrationVisit(snapshot.visit);
+    if (accountId === registrationCheck.accountId) publish({ kind: 'route', route: ROUTES.childRegistration, accountId });
   }
 
   async function submitChild(visit: number, draft: ChildDraft): Promise<RegistrationFeedback | undefined> {
@@ -586,21 +779,30 @@ export function createEntryController(
       || (registrationLimit?.retryAt ?? 0) > Date.now()) return;
     const input = validateChildDraft(draft, childCharacters);
     if (!input.ok) return { errors: input.errors, message: '입력한 정보를 확인해 주세요.' };
-    const operation = {};
+    saveRegistrationDraft(visit, input.value, true);
+    const operation: RegistrationWrite = { pending: true, mayConfirmEmpty: false };
+    const isPendingWrite = () => mounted && registrationCheck?.accountId === accountId && registrationCheck.write === operation;
     registrationOperation = operation;
     const isCurrent = () => registrationOperation === operation && registrationVisit(visit) === accountId;
     try {
       const result = await requestChildRegistration(client, input.value, {
         isCurrent,
         receiveProtectedAuthResult,
+        isPendingWrite,
+        onWriteUncertain() { if (isPendingWrite()) operation.mayConfirmEmpty = true; },
         beforeSend() {
           if (!isCurrent()) return false;
           // 서버에 도달할 수 있는 시점부터 복귀·재조회에도 중복 POST를 막는다.
-          registrationCheck = { accountId, message: '아이 등록 상태를 다시 확인해 주세요.', lookupRequired: true };
+          registrationCheck = { accountId, phase: 'uncertain', write: operation };
           return true;
         },
       });
-      if (!isCurrent() || result.kind === 'ignored') return;
+      operation.pending = false;
+      if (!isCurrent()) {
+        if (result.kind === 'rejected' && isPendingWrite()) operation.rejection = result;
+        return;
+      }
+      if (result.kind === 'ignored') return;
       if (result.kind === 'rejected') {
         registrationCheck = undefined;
         registrationLimit = result.retryAt === undefined ? undefined : { accountId, retryAt: result.retryAt };
@@ -608,8 +810,8 @@ export function createEntryController(
         return result;
       }
       registrationCheck = {
-        accountId, message: result.message, expectedChildId: result.expectedChildId?.toLowerCase(),
-        lookupRequired: result.reason !== 'created',
+        accountId, phase: result.reason === 'uncertain' ? 'uncertain' : 'unresolved',
+        expectedChildId: result.expectedChildId?.toLowerCase(), write: operation,
       };
       updateRegistrationControls();
       if (result.reason === 'created') await refresh({ accountId, generation });
@@ -618,42 +820,75 @@ export function createEntryController(
         await checkChildRegistration(visit);
       }
     } finally {
-      if (registrationOperation === operation) registrationOperation = undefined;
+      finishRegistrationOperation(operation);
     }
   }
 
   async function checkChildRegistration(visit: number) {
     const check = registrationCheck;
-    if (!check || registrationVisit(visit) !== check.accountId || registrationOperation
+    if (!check || check.phase === 'empty' || registrationVisit(visit) !== check.accountId || registrationOperation
       || (registrationLimit?.retryAt ?? 0) > Date.now()) return;
     const operation = {};
     registrationOperation = operation;
     const isCurrent = () => registrationOperation === operation && registrationVisit(visit) === check.accountId;
     try {
-      if (check.lookupRequired) {
+      if (!check.expectedChildId) {
+        // 응답 유실·5xx가 확정된 뒤 시작한 조회만 미등록 대조에 사용한다.
+        const mayConfirmEmpty = check.write?.mayConfirmEmpty && !check.write.pending;
         const result = await requestRegisteredChild(client, { isCurrent, receiveProtectedAuthResult });
         if (!isCurrent() || result.kind === 'ignored') return;
-        if (result.kind === 'unresolved') {
-          registrationCheck = { ...check, message: '아이 등록 상태를 확인할 수 없어요. 다시 확인해 주세요.' };
-          if (result.retryAt !== undefined) registrationLimit = { accountId: check.accountId, retryAt: result.retryAt };
-          updateRegistrationControls();
+        if (result.kind === 'empty' && mayConfirmEmpty) {
+          registrationCheck = { ...check, phase: 'unresolved' };
+          await refresh({ accountId: check.accountId, generation, confirmEmpty: true });
           return;
         }
-        registrationCheck = { ...check, expectedChildId: result.childId.toLowerCase(), lookupRequired: false };
+        if (result.kind !== 'found') {
+          registrationCheck = { ...check, phase: 'unresolved' };
+          if (result.kind === 'unresolved' && result.retryAt !== undefined) {
+            registrationLimit = { accountId: check.accountId, retryAt: result.retryAt };
+          }
+          updateRegistrationControls();
+          if (result.kind === 'unresolved' && result.connectionFailed) return 'connection' as const;
+          return;
+        }
+        registrationCheck = { accountId: check.accountId, phase: 'unresolved', expectedChildId: result.childId.toLowerCase() };
       }
       await refresh({ accountId: check.accountId, generation });
     } finally {
-      if (registrationOperation === operation) registrationOperation = undefined;
+      finishRegistrationOperation(operation);
     }
   }
 
-  function getHomeRetryAt(visit: number): number | undefined {
+  // 세션 확인 직후 홈을 읽기 전에 한 번만 꺼낸다. 실패·제한 뒤 수동 재조회에는 넘기지 않는다.
+  function takeConversationReturn(visit: number): ConversationVisit | undefined {
+    if (!isHomeVisitCurrent(visit) || !conversation || !homeIdentity) return;
+    const { returnIntent } = conversation;
+    conversation.returnIntent = undefined;
+    if (homeRetry || homeIdentity.accountId !== conversation.accountId || homeIdentity.childId !== conversation.childId) return;
+    if (conversation.ending) return { scope: conversation };
+    if (!returnIntent || conversation.limit !== undefined || performance.now() >= returnIntent.deadline
+      || conversation.voice?.conversationId !== returnIntent.conversationId) return;
+    return { scope: conversation, returnIntent };
+  }
+
+  function getConversationScope(visit: number, childId: string, serviceDate: string): ConversationScope | undefined {
+    if (!isHomeVisitCurrent(visit) || !homeIdentity || homeIdentity.childId !== childId.toLowerCase()) return;
+    if (conversation) conversation.returnIntent = undefined;
+    if (!conversation || conversation.serviceDate !== serviceDate) {
+      conversation?.stop?.();
+      clearVoice(conversation?.voice);
+      conversation = { ...homeIdentity, serviceDate, expire: receiveExpiry };
+    }
+    return conversation;
+  }
+
+  function getHomeRetryAt(visit: number): number | null | undefined {
     return isHomeVisitCurrent(visit) ? homeRetry?.retryAt : undefined;
   }
 
-  function rememberHomeRetry(visit: number, retryAt: number) {
+  function rememberHomeRetry(visit: number, retryAt: number | null | undefined) {
     if (isHomeVisitCurrent(visit) && homeIdentity) {
-      homeRetry = { ...homeIdentity, retryAt };
+      homeRetry = retryAt === undefined ? undefined : { ...homeIdentity, retryAt };
     }
   }
 
@@ -680,7 +915,10 @@ export function createEntryController(
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    start, suspend, resume, reenterTask, refresh, retry, stop, receiveProtectedAuthResult, submitLogin, submitLogout, retryLogoutCsrf,
-    openSignup, closeSignup, isHomeVisitCurrent, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
+    start, completeOnboarding, suspend, resume, reenterTask, refresh, retry, stop, receiveProtectedAuthResult, submitLogin, submitLogout, dismissLogoutFeedback, retryLogoutCsrf,
+    registration: { readRegistrationDraft, saveRegistrationDraft, continueRegistration, dismissLogoutFeedback },
+    openSignup, closeSignup, isHomeVisitCurrent, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
   };
 }
+
+export type RegistrationActions = ReturnType<typeof createEntryController>['registration'];

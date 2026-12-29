@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  AccessibilityInfo, Animated, Image, Platform, ScrollView, StyleSheet, View, useAnimatedValue, useWindowDimensions,
+  AccessibilityInfo, Animated, Platform, ScrollView, StyleSheet, View, useAnimatedValue, useWindowDimensions,
   type NativeScrollEvent, type NativeSyntheticEvent,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
@@ -43,17 +43,7 @@ function PermissionGuide({ scale, onComplete }: { scale: number; onComplete: () 
         paddingHorizontal: 40 * scale, paddingTop: 56 * scale, paddingBottom: 44 * scale,
       }]}>
       <IntroText copy={guide} scale={scale} />
-      <View style={[styles.micCard, { marginTop: 38 * scale }]}>
-        <View style={styles.micIcon}>
-          <Image accessible={false} source={require('../../assets/images/onboarding/native/microphone-guide.png')}
-            resizeMode="contain" style={styles.micImage} />
-        </View>
-        <View style={styles.micText}>
-          <AppText style={styles.micTitle}>마이크 권한</AppText>
-          <AppText style={styles.micBody}>캐릭터와 음성으로 대화할 때 사용해요</AppText>
-        </View>
-      </View>
-      <View style={styles.guideAction}><MicrophonePermissionActions onComplete={onComplete} /></View>
+      <MicrophonePermissionActions scale={scale} onComplete={onComplete} />
     </ScrollView>
   );
 }
@@ -247,12 +237,4 @@ const styles = StyleSheet.create({
   heading: { ...typography.title, color: colors.textPrimary, textAlign: 'center' },
   body: { ...typography.body, color: colors.textSecondary, textAlign: 'center' },
   pager: { flex: 1 },
-  micCard: { flexDirection: 'row', alignItems: 'center', padding: 12, gap: 16, borderRadius: 24,
-    borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surfaceWhite },
-  micIcon: { borderRadius: 16, backgroundColor: '#F1F5D9', padding: 12 },
-  micImage: { width: 50, height: 48 },
-  micText: { flex: 1, gap: 6 },
-  micTitle: { ...typography.label, fontSize: 20, lineHeight: 28, color: colors.textPrimary },
-  micBody: { ...typography.input, color: colors.textSecondary },
-  guideAction: { flexGrow: 1, justifyContent: 'flex-end', paddingTop: 24 },
 });

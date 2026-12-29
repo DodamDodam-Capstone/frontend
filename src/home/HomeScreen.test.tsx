@@ -59,7 +59,7 @@ test('상단 카드는 상태 표시줄 기준으로 배치하고 두 버튼은 
   const topControls = screen.getByTestId('home-top-controls');
   const statusHeight = Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 24;
   expect(topControls.parent).toHaveStyle({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 });
-  expect(topControls).toHaveStyle({ top: statusHeight + 20, position: 'absolute' });
+  expect(topControls).toHaveStyle({ top: statusHeight + 12, position: 'absolute' });
   expect(topControls).toContainElement(screen.getByText('함께한 시간'));
   const logout = screen.getByRole('button', { name: '로그아웃' });
   const guardian = screen.getByRole('button', { name: '보호자 모드' });
@@ -79,12 +79,12 @@ test('서버 날짜와 함께한 날, 애칭 없는 홈 인사말을 표시하�
   const props = homeProps();
   await render(<HomeScreen {...props} talkState="start" />);
 
-  expect(screen.getByText('안녕 오늘은 무슨  이야기를 해볼까?', { normalizer: text => text })).toBeVisible();
+  expect(screen.getByText('안녕 오늘은 무슨 이야기를 해볼까?')).toBeVisible();
   expect(screen.queryByText(data.child.nickname, { exact: false })).not.toBeOnTheScreen();
   expect(screen.getByTestId('home-speech-bubble')).toHaveStyle({ tintColor: '#FFFFFF' });
   expect(screen.getByText('1일째')).toBeVisible();
   expect(screen.getByText('8월 5일 수요일')).toBeVisible();
-  expect(screen.getByText('이용시간 08:00–24:00')).toBeVisible();
+  expect(screen.getByLabelText('이용시간 08:00–24:00')).toBeVisible();
   expect(screen.queryByText(data.child.name)).not.toBeOnTheScreen();
   expect(screen.getByText('도담이 꾸미기 · 준비 중')).toBeVisible();
   expect(screen.getByText('추억 다시보기 · 준비 중')).toBeVisible();
@@ -131,7 +131,8 @@ test('출석 안내가 열리면 뒤로 가기를 처리하고 닫은 뒤 해제
 test('종료 처리 중에는 대화를 차단하고 재확인과 보호자 접근을 제공한다', async () => {
   const props = homeProps();
   await render(<HomeScreen {...props} talkState="closing" />);
-  expect(screen.getByRole('button', { name: '대화하기' })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: '대화하기' })).not.toBeOnTheScreen();
+  expect(screen.getByText('대화를 마무리하고 있어요.')).toBeVisible();
   const character = screen.getByRole('button', { name: '도담이 캐릭터로 대화하기' });
   expect(character).toBeDisabled();
   expect(character.props.pointerEvents).toBe('none');
@@ -156,6 +157,8 @@ test('이용시간 밖에는 다음 이용 시각을 알리고 보호자 모드�
   };
   await render(<HomeScreen {...props} data={outside} talkState="outside" />);
 
+  expect(screen.queryByText(/안녕 오늘은/)).not.toBeOnTheScreen();
+  expect(screen.getByText('지금은 쉬는 시간! 아침에 이야기하자')).toBeVisible();
   expect(screen.getByText('오전 8시에 만나요')).toBeVisible();
   expect(screen.getByRole('button', { name: '대화하기' })).toBeDisabled();
   expect(screen.getByRole('button', { name: '도담이 캐릭터로 대화하기' })).toBeDisabled();
@@ -292,4 +295,35 @@ test('동작 줄이기와 에셋 로드 오류에서 정적인 도담이와 대�
   expect(screen.queryByTestId('character-motion-home', hidden)).not.toBeOnTheScreen();
   await fireEvent.press(screen.getByRole('button', { name: '도담이 캐릭터로 대화하기' }));
   expect(props.onTalk).toHaveBeenCalledTimes(1);
+});
+
+test('시간 확인 중에는 이전 인사와 진입 버튼을 숨기고 이어하기가 확인되면 둘 다 교체한다', async () => {
+  const props = homeProps();
+  await render(<HomeScreen {...props} talkState="checking" />);
+  expect(screen.getByRole('progressbar', { name: '이용시간 확인 중' })).toBeBusy();
+  expect(screen.queryByRole('button', { name: '대화하기' })).not.toBeOnTheScreen();
+  expect(screen.getByRole('button', { name: '도담이 캐릭터로 대화하기' })).toBeDisabled();
+  expect(screen.queryByText(/안녕 오늘은/)).not.toBeOnTheScreen();
+  await screen.rerender(<HomeScreen {...props} talkState="resume" />);
+  expect(screen.getByText('우리 이야기 이어서 해볼까?')).toBeVisible();
+  expect(screen.getByRole('button', { name: '이어하기' })).toBeEnabled();
+});
+
+test('홈 로그아웃은 유효한 대기 시간만 버튼에서 표시하고 자동으로 다시 요청하지 않는다', async () => {
+  jest.useFakeTimers();
+  try {
+    const props = homeProps();
+    const logoutButtonRef = { current: null };
+    await render(<HomeScreen {...props} talkState="start" logoutButtonRef={logoutButtonRef} logoutRetryAt={Date.now() + 1500} />);
+    expect(logoutButtonRef.current).toBeTruthy();
+    expect(screen.getByRole('button', { name: '2초 후 로그아웃 가능' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '대화하기' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '보호자 모드' })).toBeEnabled();
+    expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+    await act(() => { jest.advanceTimersByTime(1499); });
+    expect(screen.getByRole('button', { name: '1초 후 로그아웃 가능' })).toBeDisabled();
+    await act(() => { jest.advanceTimersByTime(1); });
+    expect(screen.getByRole('button', { name: '로그아웃' })).toBeEnabled();
+    expect(props.onLogout).not.toHaveBeenCalled();
+  } finally { jest.useRealTimers(); }
 });

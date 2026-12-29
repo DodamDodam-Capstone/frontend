@@ -7,7 +7,7 @@ const childId = '33333333-3333-4333-8333-333333333333';
 const requestId = '22222222-2222-4222-8222-222222222222';
 const location = `/api/v1/children/${childId}`;
 const input = {
-  name: '가상', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE', interests: ['그림'], characterId: 'test-character',
+  name: '가상', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE', interests: ['그림'], characterId: 'dodam-girl',
 } as const;
 const draft = { ...input, interests: [...input.interests] };
 const child = { ...draft, childId, createdAt: '2026-11-04T10:00:00+09:00' };
@@ -39,6 +39,15 @@ function withPost(response: Response) {
 }
 
 afterEach(() => { jest.restoreAllMocks(); });
+
+it.each(['dodam-boy', 'test-dodam-girl', 'test-dodam-boy', 'unknown', ''])(
+  'rejects unsupported character %j before any network request', async characterId => {
+    const { client, controls, send } = withPost(json({ data: child }, 201, { Location: location }));
+    expect(await requestChildRegistration(client, { ...draft, characterId }, controls))
+      .toMatchObject({ kind: 'rejected', errors: { characterId: expect.any(String) } });
+    expect(send).not.toHaveBeenCalled();
+  },
+);
 
 it('sends a single credentialed POST and confirms the validated response identity', async () => {
   const { client, controls, send } = withPost(json({ data: child }, 201, { Location: location }));
@@ -110,7 +119,7 @@ it.each(['2', '1.5'])('honors integer Retry-After on a POST with header %s', asy
   jest.spyOn(Date, 'now').mockReturnValue(1000);
   const { client, controls } = withPost(error(429, 'RATE_LIMITED', { headers: { 'Retry-After': header } }));
   const result = await requestChildRegistration(client, draft, controls);
-  expect(result).toMatchObject({ kind: 'rejected' });
+  expect(result).toMatchObject({ kind: 'rejected', limited: true });
   expect(result.kind === 'rejected' && result.retryAt).toBe(header === '2' ? 3000 : undefined);
 });
 
@@ -142,8 +151,14 @@ it('queries a single existing profile only through read-only GET and shares no p
   expect(send.mock.calls.map(([url, init]) => [new URL(url).pathname, init.method])).toEqual([['/api/v1/children', 'GET']]);
 });
 
+it('구조가 유효한 빈 목록만 미등록 대조 대상으로 반환한다', async () => {
+  const { client, controls } = setup(async () => json({ data: { items: [] } }));
+  expect(await requestRegisteredChild(client, controls)).toEqual({ kind: 'empty' });
+});
+
 it.each([
-  ['empty', []],
+  ['missing', undefined],
+  ['null', null],
   ['malformed', [{ childId }]],
   ['multiple', [child, child]],
 ])('leaves %s profile lists unresolved', async (_case, items) => {

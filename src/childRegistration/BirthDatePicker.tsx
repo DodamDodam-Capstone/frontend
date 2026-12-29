@@ -2,10 +2,10 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject }
 import { FlatList, Pressable, StyleSheet, View, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native';
 
 import { AppText } from '../components/AppText';
-import { Button } from '../components/Button';
+import { DialogActions } from '../components/FeedbackDialog';
 import { Dialog } from '../components/Dialog';
 import { useEntranceMotion } from '../components/useEntranceMotion';
-import { colors, typography } from '../theme/tokens';
+import { colors, fonts, typography } from '../theme/tokens';
 import { isChildBirthDate } from './childRegistrationData';
 
 type DateParts = [year: number, month: number, day: number];
@@ -91,7 +91,6 @@ function DateWheel({ label, part, value, max, onChange, onMoving }: {
 
   return (
     <View style={styles.column}>
-      <AppText style={styles.label}>{label}</AppText>
       <FlatList
         ref={list}
         testID={`child-birth-${part}`}
@@ -118,7 +117,7 @@ function DateWheel({ label, part, value, max, onChange, onMoving }: {
           <Pressable accessibilityRole="button" accessibilityLabel={`${label} ${item}`}
             accessibilityState={{ selected: item === value }} onPress={() => select(item)}
             style={({ pressed }) => [styles.option, pressed && styles.pressed]}>
-            <AppText style={styles.value}>{pad(item, part === 'year' ? 4 : 2)}</AppText>
+            <AppText style={[styles.value, item === value && styles.chosen]}>{item}{label}</AppText>
           </Pressable>
         )}
       />
@@ -155,13 +154,14 @@ export function BirthDatePicker({ visible, value, onChange, onConfirm, onCancel,
     current[0] === today[0] && current[1] === today[1] ? today[2] : daysInMonth(current[0], current[1])];
 
   return (
-    <Dialog visible={visible} title="생년월일 선택" inline scrollable={false} onRequestClose={cancel}
+    <Dialog visible={visible} title="생년월일 선택" inline picker scrollable={false} onRequestClose={cancel}
       returnFocusRef={returnFocusRef} panelMotionStyle={panelMotion}
-      actions={<View style={styles.actions}>
-        <View style={styles.action}><Button label="취소" variant="secondary" onPress={cancel} /></View>
-        <View style={styles.action}><Button label="확인" variant="onboarding" disabled={moving}
-          onPress={() => { if (movingParts.current.size === 0) onConfirm(); }} /></View>
-      </View>}>
+      actions={<DialogActions wide secondary={{ label: '취소', onPress: cancel }}
+        primary={{ label: '선택 완료', disabled: moving, onPress: () => { if (movingParts.current.size === 0) onConfirm(); } }} />}>
+      <View style={styles.selection}>
+        <AppText style={styles.label}>선택한 날짜</AppText>
+        <AppText style={styles.selectedDate} accessibilityLiveRegion="polite">{current[0]}년 {current[1]}월 {current[2]}일</AppText>
+      </View>
       <View style={styles.picker}>
         <View pointerEvents="none" style={styles.highlight} />
         {dateColumns.map(([label, part], index) => (
@@ -175,24 +175,22 @@ export function BirthDatePicker({ visible, value, onChange, onConfirm, onCancel,
           }} />
         ))}
       </View>
-      <AppText style={styles.selectedDate} accessibilityLiveRegion="polite">{value.replaceAll('-', '.')}</AppText>
     </Dialog>
   );
 }
 
 const styles = StyleSheet.create({
-  picker: { flexDirection: 'row', backgroundColor: colors.surfaceWhite, borderColor: colors.border,
-    borderWidth: 2, borderRadius: 16, paddingVertical: 6, paddingHorizontal: 8 },
-  highlight: { position: 'absolute', top: 6 + 36 + wheelHeight, left: 12, right: 12, height: wheelHeight, borderRadius: 12, backgroundColor: '#F1F5E2' },
+  selection: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 14, minHeight: 25 },
+  label: { ...typography.label, fontFamily: fonts.bold, color: colors.textSecondary },
+  selectedDate: { ...typography.label, fontSize: 16, color: colors.textPrimary },
+  picker: { flexDirection: 'row', backgroundColor: colors.surfaceWhite, borderRadius: 16,
+    paddingVertical: 24, paddingHorizontal: 8 },
+  highlight: { position: 'absolute', top: 24 + wheelHeight, left: 8, right: 8, height: wheelHeight, borderRadius: 12, backgroundColor: '#E7F4D4' },
   column: { flex: 1, minWidth: 0, alignItems: 'stretch' },
-  label: { ...typography.label, color: colors.textLabel, minHeight: 36, textAlign: 'center', textAlignVertical: 'center', paddingTop: 6 },
   wheel: { height: wheelHeight * 3, flexGrow: 0 },
   wheelPadding: { paddingVertical: wheelHeight },
   option: { height: wheelHeight, justifyContent: 'center', alignItems: 'center' },
-  value: { ...typography.body, color: colors.textLabel },
+  value: { ...typography.body, fontSize: 18, color: '#786D60' },
+  chosen: { fontSize: 20, fontFamily: fonts.extraBold, color: '#244614' },
   pressed: { opacity: 0.65 },
-  selectedDate: { ...typography.body, color: colors.textLabel, backgroundColor: colors.surfaceWhite,
-    alignSelf: 'center', borderWidth: 2, borderColor: colors.border, borderRadius: 18, paddingHorizontal: 24, paddingVertical: 6 },
-  actions: { flexDirection: 'row', gap: 12 },
-  action: { flex: 1 },
 });

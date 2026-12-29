@@ -8,18 +8,26 @@ import {
 import { CharacterMotionPlayer } from '../characterMotion/CharacterMotionPlayer';
 import { AppText } from '../components/AppText';
 import { Button } from '../components/Button';
-import { ErrorMessage } from '../components/ErrorMessage';
+import { LoadingDots } from '../components/AuthMotion';
+import { useRetrySeconds } from '../components/useRetrySeconds';
 import { useEntranceMotion } from '../components/useEntranceMotion';
+import { ClosingPanel } from '../conversation/ConversationScreen';
+import { conversationLayout, type ConversationLayout, useConversationEntrance } from '../conversation/ui/useConversationEntrance';
 import { colors, fonts, typography } from '../theme/tokens';
 import type { HomeData, HomeTalkState } from './homeData';
 
 type HomeScreenProps = {
+  onReturnComplete?: () => void;
+  returningFromFarewell?: boolean;
+  waitingForHome?: boolean;
+  renderConversation?: (layout: ConversationLayout, opening?: Animated.Value) => ReactNode;
   onTalk: () => void;
   onGuardian: () => void;
   onLogout: () => void;
   onRefresh: () => void;
   logoutDisabled: boolean;
-  logoutFeedback?: string;
+  logoutRetryAt?: number;
+  logoutButtonRef?: RefObject<View | null>;
   animateRegistrationEntry?: boolean;
   refreshing?: boolean;
   reduceMotion: boolean;
@@ -133,10 +141,10 @@ function HomeButton({ label, onPress, disabled = false, blocked = false, scale, 
       disabled={unavailable} focusable={!unavailable} onPress={onPress}
       onPressIn={pairedPress && (() => pairedPress.onChange(true))}
       onPressOut={pairedPress && (() => pairedPress.onChange(false))}
-      hitSlop={tone === 'attendance' ? { top: 8, bottom: 8, left: 5, right: 5 } : undefined}
+      hitSlop={tone === 'attendance' ? { top: 8, bottom: 8, left: 5, right: 5 } : 4}
       style={({ pressed }) => [
-        styles.pill, { minHeight: Math.max(44, 43 * scale), paddingHorizontal: 16 * scale },
-        tone === 'attendance' && { backgroundColor: '#F1F7DC', minHeight: 29 * scale },
+        styles.pill, { minHeight: Math.max(40, 44 * scale), paddingHorizontal: 16 * scale },
+        tone === 'attendance' && { backgroundColor: '#F1F7DC', minHeight: Math.max(32, 29 * scale) },
         tone === 'confirm' && { backgroundColor: colors.primary, borderRadius: 18 * scale, minHeight: Math.max(44, 58 * scale) },
         disabled && styles.disabled, pressed && !pairedPress && styles.pressed,
         pairedPress && styles.captionBorder, pairedPress && (pressed || pairedPress.active) && styles.captionHighlight,
@@ -260,7 +268,8 @@ function AttendanceNotice({ scale, height, onClose }: { scale: number; height: n
   );
 }
 
-function HomeTime({ data, scale, openAttendance, attendanceAnchor, attendanceOpen }: {
+function HomeTime({ data, scale, openAttendance, attendanceAnchor, attendanceOpen, showTime }: {
+  showTime: boolean;
   data: HomeData;
   scale: number;
   openAttendance: () => void;
@@ -305,18 +314,21 @@ function HomeTime({ data, scale, openAttendance, attendanceAnchor, attendanceOpe
           );
         })}
       </View>
-      <AppText style={[styles.dateLabel, { fontSize: 15 * scale }]}>
-        이용시간 {opensAt.slice(11, 16)}–{closeTime}
-      </AppText>
+      {showTime && <View style={styles.timeRow} accessible accessibilityLabel={`이용시간 ${opensAt.slice(11, 16)}–${closeTime}`}>
+        <AppText style={[styles.dateLabel, { fontSize: 15 * scale }]}>이용시간</AppText>
+        <AppText style={[styles.greeting, { fontSize: 15 * scale }]}>{opensAt.slice(11, 16)}–{closeTime}</AppText>
+      </View>}
     </View>
   );
 }
 
 export function HomeScreen({
-  data, talkState, fallback, onTalk, onGuardian, onLogout, onRefresh, logoutDisabled, logoutFeedback,
-  animateRegistrationEntry = false, refreshing = false, reduceMotion,
+  data, talkState, fallback, onTalk, onGuardian, onLogout, onRefresh, logoutDisabled, logoutButtonRef, logoutRetryAt,
+  animateRegistrationEntry = false, refreshing = false, reduceMotion, renderConversation, onReturnComplete,
+  returningFromFarewell = false, waitingForHome = false,
 }: HomeScreenProps) {
   const window = useWindowDimensions();
+  const logoutSeconds = useRetrySeconds(logoutRetryAt);
   const homeEntrance = useEntranceMotion(animateRegistrationEntry, {
     reduceMotion, duration: 180, enabled: data !== undefined && animateRegistrationEntry,
   });
@@ -333,10 +345,15 @@ export function HomeScreen({
   const availableWidth = size.width || window.width;
   const availableHeight = size.height || window.height;
   const scale = Math.min(availableWidth / designWidth, availableHeight / designHeight);
+  const layout = conversationLayout(availableWidth, availableHeight, window.fontScale);
+  const returning = !!onReturnComplete || waitingForHome;
+  const transition = useConversationEntrance(!!renderConversation, reduceMotion, layout, onReturnComplete);
+  const hideHomeActor = !!renderConversation && !transition.opening;
   const sceneWidth = designWidth * scale;
   const attendanceHeight = Math.min(560 * scale + 60 * Math.max(0, window.fontScale - 1), availableHeight - 24);
   const statusHeight = Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 24;
-  const controlsTop = statusHeight + 20;
+  const showTime = talkState !== 'outside' && talkState !== 'checking';
+  const controlsTop = statusHeight + (showTime ? 12 : 20);
   const controlsSide = (availableWidth - sceneWidth) / 2 + 32 * scale;
   const hasRoom = data !== undefined;
 
@@ -356,10 +373,11 @@ export function HomeScreen({
 
   if (upcomingMenu) return <UpcomingNotice menu={upcomingMenu} onClose={closeUpcoming} />;
 
+  const hidden = attendanceOpen || !!renderConversation || returning;
   const backgroundAccessibility = {
-    pointerEvents: attendanceOpen ? 'none' : 'auto',
-    accessibilityElementsHidden: attendanceOpen,
-    importantForAccessibility: attendanceOpen ? 'no-hide-descendants' : 'auto',
+    pointerEvents: hidden ? 'none' : 'auto',
+    accessibilityElementsHidden: hidden,
+    importantForAccessibility: hidden ? 'no-hide-descendants' : 'auto',
   } as const;
 
   function renderRoom(data: HomeData, talkState: HomeTalkState | 'checking') {
@@ -367,11 +385,15 @@ export function HomeScreen({
     const talkLabel = talkState === 'resume' ? '이어하기' : '대화하기';
     const talkPress = { active: talkAllowed && !attendanceOpen && talkPressed, onChange: setTalkPressed };
     const largeText = window.fontScale > 1.25;
-    const speechWidth = largeText ? 260 : 175;
-    let talkNote: string | undefined;
-    if (talkState === 'outside') talkNote = '지금은 쉬는 시간! 아침에 이야기하자';
-    if (talkState === 'closing') talkNote = '대화를 마무리하고 있어요.';
-    if (talkState === 'checking') talkNote = '이용 가능 시간을 확인하고 있어요.';
+    const outside = talkState === 'outside';
+    const speechWidth = largeText ? 260 : outside ? 211 : 175;
+    const greetings = {
+      start: '안녕 오늘은 무슨\n이야기를 해볼까?',
+      resume: '우리 이야기\n이어서 해볼까?',
+      outside: '지금은 쉬는 시간!\n아침에 이야기하자',
+      closing: '대화를\n마무리하고 있어요.',
+      checking: '이용시간을\n확인하고 있어요.',
+    };
 
     return (
       <View pointerEvents="box-none" style={{ width: sceneWidth, height: designHeight * scale }}>
@@ -381,10 +403,6 @@ export function HomeScreen({
             <View testID="home-character-press-glow"
               style={[styles.characterPressGlow, position(516, 608, scale), { width: 248 * scale, height: 76 * scale }]} />
           )}
-          <View style={position(characterBox.left, characterBox.top, scale)}>
-            <CharacterMotionPlayer state="home" size={characterBox.size * scale}
-              active={!attendanceOpen} reduceMotion={reduceMotion} />
-          </View>
           {homeIllustrations.map(({ source, box, flip }) =>
             <IllustrationLayer key={`${box[0]}-${box[1]}`} source={source} box={box} flip={flip} scale={scale} />)}
           <View style={[position(815, 538, scale), { width: 240 * scale, height: 240 * scale, overflow: 'hidden' }]}>
@@ -397,24 +415,29 @@ export function HomeScreen({
           <IllustrationLayer source={smallSparkle} box={[840, 580, 11, 14]} scale={scale} flip />
         </View>
         <View style={[position(640, 155, scale), { alignItems: 'center', width: 215 * scale, marginLeft: -107.5 * scale }]}>
-          <HomeButton label={talkLabel} onPress={onTalk} pairedPress={talkPress}
-            disabled={!talkAllowed} blocked={attendanceOpen} scale={scale} />
-          {talkState === 'closing' && <HomeButton label="다시 확인" onPress={onRefresh} scale={scale} blocked={attendanceOpen} />}
+          {talkState === 'checking'
+            ? <View accessible accessibilityRole="progressbar" accessibilityLabel="이용시간 확인 중"
+                accessibilityState={{ busy: true }} style={[styles.pill, styles.waiting, { width: 124 * scale, height: 44 * scale }]}>
+                <View style={{ transform: [{ scale: 0.8 * scale }] }}><LoadingDots /></View>
+              </View>
+            : talkState === 'closing'
+              ? <HomeButton label="다시 확인" onPress={onRefresh} scale={scale} blocked={attendanceOpen} />
+              : <HomeButton label={talkLabel} onPress={onTalk} pairedPress={talkPress}
+                  disabled={!talkAllowed} blocked={attendanceOpen} scale={scale} />}
         </View>
         <HomeArtButton label={`도담이 캐릭터로 ${talkLabel}`} hitBox={[510, 226, 237, 423]}
           scale={scale} disabled={!talkAllowed} blocked={attendanceOpen}
           pairedPress={talkPress} onPress={onTalk} />
         <View pointerEvents="none" style={[styles.speech, position(701, 195, scale), {
-          width: speechWidth * scale, minHeight: 109 * scale,
-          paddingHorizontal: (largeText ? 40 : 22) * scale, paddingVertical: (largeText ? 44 : 24) * scale,
+          width: speechWidth * scale, minHeight: (outside ? 134 : 110) * scale,
+          paddingHorizontal: (largeText ? 20 : 10) * scale, paddingVertical: (largeText ? 32 : 23) * scale,
         }]} onLayout={event => setSpeechHeight(event.nativeEvent.layout.height)}>
           <Image source={speech} testID="home-speech-bubble" accessible={false} resizeMode="stretch" style={[
             position(0, 0, scale), { width: speechWidth * scale, height: speechHeight || 109 * scale, tintColor: colors.surfaceWhite },
           ]} />
-          <AppText style={[styles.greeting, { fontSize: 17 * scale }]}>{'안녕 오늘은 무슨  이야기를 해볼까?'}</AppText>
-          {talkNote && <AppText style={[styles.availability, { fontSize: 14 * scale }]}>{talkNote}</AppText>}
+          <AppText accessibilityLiveRegion="polite" style={[styles.greeting, { fontSize: 17 * scale }]}>{greetings[talkState]}</AppText>
           {talkState === 'outside' && data.availability.nextOpensAt && (
-            <AppText style={[styles.availability, { fontSize: 14 * scale }]}>
+            <AppText style={[styles.availability, { fontSize: 15 * scale }]}>
               오전 {Number(data.availability.nextOpensAt.slice(11, 13))}시에 만나요
             </AppText>
           )}
@@ -441,28 +464,47 @@ export function HomeScreen({
       const { width, height } = event.nativeEvent.layout;
       setSize(current => current.width === width && current.height === height ? current : { width, height });
     }}>
-      {(data || attendanceOpen) && <Animated.Image source={room} accessible={false} style={[styles.room, homeEntrance]} resizeMode="stretch" />}
-      {data ? (
-        <Animated.View {...backgroundAccessibility} style={[styles.roomContent, homeEntrance]}>
+      {(data || attendanceOpen || returning) && <Animated.Image source={room} accessible={false} style={[styles.room, homeEntrance, transition.room]} resizeMode="stretch" />}
+      {(data || returning) && (
+        <Animated.View pointerEvents="none" aria-hidden style={[styles.roomContent, homeEntrance, hideHomeActor && styles.hiddenActor]}>
+          <View style={{ width: sceneWidth, height: designHeight * scale }}>
+            <Animated.View style={[position(characterBox.left, characterBox.top, scale), transition.actor]}>
+              <CharacterMotionPlayer state="home" size={characterBox.size * scale}
+                holdHome={Platform.OS === 'android' && returningFromFarewell && !!transition.closing}
+                active={!attendanceOpen} pauseHome={hideHomeActor} reduceMotion={reduceMotion} />
+            </Animated.View>
+          </View>
+        </Animated.View>
+      )}
+      {data && (!renderConversation || transition.opening) && (
+        <Animated.View {...backgroundAccessibility} style={[styles.roomContent, homeEntrance, transition.menu]}>
           <View testID="home-top-controls" pointerEvents="box-none"
             style={[styles.topControls, { top: controlsTop, left: controlsSide, right: controlsSide }]}>
-            <HomeTime data={data} scale={scale} attendanceAnchor={attendanceAnchor} attendanceOpen={attendanceOpen} openAttendance={() => {
+            <HomeTime showTime={showTime} data={data} scale={scale} attendanceAnchor={attendanceAnchor} attendanceOpen={attendanceOpen} openAttendance={() => {
               returnFocus.current = 'attendance';
               setAttendanceOpen(true);
             }} />
-            <View style={styles.guardianControls}>
-              <View style={styles.guardianActions}>
-                <HomeButton label="로그아웃" scale={scale} disabled={logoutDisabled} blocked={attendanceOpen} onPress={onLogout} />
-                <HomeButton label="보호자 모드" scale={scale} disabled={refreshing} blocked={attendanceOpen} onPress={onGuardian} />
-              </View>
-              {logoutFeedback && <View style={{ marginTop: 4, width: 300 * scale }}>
-                <ErrorMessage message={logoutFeedback} />
-              </View>}
+            <View style={[styles.guardianActions, { maxWidth: sceneWidth - (64 + 332 + 16) * scale }]}>
+              <HomeButton buttonRef={logoutButtonRef} label={logoutSeconds ? logoutSeconds + '초 후 로그아웃 가능' : '로그아웃'}
+                scale={scale} disabled={logoutDisabled || logoutSeconds > 0} blocked={attendanceOpen} onPress={onLogout} />
+              <HomeButton label="보호자 모드" scale={scale} disabled={refreshing} blocked={attendanceOpen} onPress={onGuardian} />
             </View>
           </View>
           {renderRoom(data, talkState)}
         </Animated.View>
-      ) : !attendanceOpen && <View style={styles.fallback}>{fallback}</View>}
+      )}
+      {!reduceMotion && (renderConversation || transition.closing) && (
+        <ClosingPanel layout={layout} progress={transition.closing} />
+      )}
+      {waitingForHome && <View accessible accessibilityRole="progressbar" accessibilityLabel="홈 정보 확인 중"
+        accessibilityState={{ busy: true }} style={[styles.pill, styles.waiting, {
+          position: 'absolute', top: (availableHeight - designHeight * scale) / 2 + 155 * scale,
+          width: 124 * scale, height: 44 * scale,
+        }]}>
+        <View style={{ transform: [{ scale: 0.8 * scale }] }}><LoadingDots /></View>
+      </View>}
+      {!data && !attendanceOpen && !returning && <View style={styles.fallback}>{fallback}</View>}
+      {renderConversation && <View style={StyleSheet.absoluteFill}>{renderConversation(layout, transition.opening)}</View>}
       {attendanceOpen && <AttendanceNotice scale={scale} height={attendanceHeight} onClose={closeAttendance} />}
     </View>
   );
@@ -472,6 +514,7 @@ const styles = StyleSheet.create({
   screen: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surfaceWarm },
   fallback: { flex: 1, alignSelf: 'stretch' },
   room: { ...StyleSheet.absoluteFill, width: '100%', height: '100%' },
+  hiddenActor: { opacity: 0 },
   roomContent: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center' },
   topControls: { position: 'absolute', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', zIndex: 1 },
   pill: {
@@ -508,7 +551,7 @@ const styles = StyleSheet.create({
   speech: { justifyContent: 'center', gap: 4 },
   greeting: { fontFamily: fonts.extraBold, color: colors.textBubble, textAlign: 'center' },
   availability: { fontFamily: fonts.bold, color: colors.textSecondary, textAlign: 'center' },
-  guardianControls: { alignItems: 'flex-end' },
+  waiting: { backgroundColor: '#F1F7DC' },
   guardianActions: { flexDirection: 'row', gap: 10 },
   dim: {
     ...StyleSheet.absoluteFill, backgroundColor: 'rgba(24, 18, 6, 0.62)',

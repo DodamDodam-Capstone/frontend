@@ -5,12 +5,14 @@ import { AppState, ScrollView, StyleSheet, View } from 'react-native';
 
 import { createApiClient } from './src/api/client';
 import { SignupVerificationScreen } from './src/auth/SignupVerificationScreen';
-import { TEST_CHILD_CHARACTERS } from './src/childRegistration/childRegistrationData';
-import { Button } from './src/components/Button';
+import { CHILD_CHARACTERS } from './src/childRegistration/childRegistrationData';
+import { AuthEntryFeedback } from './src/components/AuthEntryFeedback';
 import { EntrySplash } from './src/components/EntrySplash';
 import { ErrorMessage } from './src/components/ErrorMessage';
-import { LoadingIndicator } from './src/components/LoadingIndicator';
+import { useRetryWaiting } from './src/components/useRetryWaiting';
 import { useReduceMotion } from './src/components/useReduceMotion';
+import { cleanReplyCache } from './src/conversation/reply/replyPlayer';
+import { previewMode } from './src/conversation/reply/replyPreview';
 import { readEnvironment } from './src/config/env';
 import { createEntryController, type EntrySnapshot } from './src/navigation/entryController';
 import { EntryDestination } from './src/navigation/EntryDestination';
@@ -20,7 +22,6 @@ import { OnboardingFlow } from './src/onboarding/OnboardingFlow';
 import { colors } from './src/theme/tokens';
 
 const onboardingKey = '@dodamdodam/onboarding-complete-v1';
-const maxTimerDelay = 2_147_483_647;
 type Onboarding = 'checking' | 'needed' | 'saving' | 'complete';
 type EntryController = ReturnType<typeof createEntryController>;
 type EntryErrorState = Extract<EntrySnapshot, { kind: 'error' }>;
@@ -34,28 +35,9 @@ function EntryFrame({ children }: { children: ReactNode }) {
 }
 
 function EntryError({ state, onRetry }: { state: EntryErrorState; onRetry: () => void }) {
-  const { retryAt } = state;
-  const [waiting, setWaiting] = useState(() => retryAt !== undefined && retryAt > Date.now());
-
-  useEffect(() => {
-    if (retryAt === undefined) return;
-    const deadline = retryAt;
-    let timer: ReturnType<typeof setTimeout>;
-    function syncDelay() {
-      clearTimeout(timer);
-      const remaining = deadline - Date.now();
-      setWaiting(remaining > 0);
-      if (remaining > 0) timer = setTimeout(syncDelay, Math.min(remaining, maxTimerDelay));
-    }
-    syncDelay();
-    const subscription = AppState.addEventListener('change', status => { if (status === 'active') syncDelay(); });
-    return () => { clearTimeout(timer); subscription.remove(); };
-  }, [retryAt]);
-
-  return <>
-    <ErrorMessage message={waiting ? '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.' : '로그인 상태를 확인할 수 없어요. 다시 시도해 주세요.'} />
-    <Button label="다시 시도" variant="secondary" disabled={waiting} onPress={onRetry} />
-  </>;
+  const waiting = useRetryWaiting(state.retryAt);
+  return <AuthEntryFeedback kind="error" disabled={waiting} onRetry={onRetry}
+    message={waiting ? '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.' : undefined} />;
 }
 
 function EntryContent({ controller }: { controller: EntryController }) {
@@ -63,39 +45,37 @@ function EntryContent({ controller }: { controller: EntryController }) {
   const reduceMotion = useReduceMotion();
   if (state.kind === 'route') {
     const signup = state.signup;
-    const hideHome = state.logoutPending && state.childId !== undefined;
     return <EntryPrivacySurface key={state.visit} generation={state.generation} style={styles.screen}>
       <View style={state.logoutPending ? styles.hidden : styles.screen}
         accessibilityElementsHidden={state.logoutPending}
         importantForAccessibility={state.logoutPending ? 'no-hide-descendants' : 'auto'}>
         {signup
           ? <SignupVerificationScreen flow={signup} onBack={() => controller.closeSignup(signup)} />
-          : !hideHome && <EntryDestination route={state.route} visit={state.visit} childId={state.childId}
+          : <EntryDestination route={state.route} visit={state.visit} childId={state.childId}
             openSignup={controller.openSignup} loginRetryAt={state.loginRetryAt} loginFeedback={state.loginFeedback}
             loginBlocked={state.loginBlocked} loginCsrfRecovery={state.loginCsrfRecovery}
-            registrationCheck={state.registrationCheck} registrationRetryAt={state.registrationRetryAt}
+            registration={controller.registration} registrationCheck={state.registrationCheck}
+            registrationRetryAt={state.registrationRetryAt}
             animateRegistrationEntry={state.transition === 'registration-complete'} reduceMotion={reduceMotion}
+            logoutPending={state.logoutPending} logoutFailure={state.logoutFailure}
             logoutRetryAt={state.logoutRetryAt} logoutFeedback={state.logoutFeedback} />}
       </View>
-      {state.logoutPending && <EntryFrame><LoadingIndicator label="로그아웃 중" /></EntryFrame>}
+      {state.logoutPending && <AuthEntryFeedback kind="loading" message="로그아웃 중" />}
     </EntryPrivacySurface>;
   }
 
-  return (
-    <EntryFrame>
-      {state.kind === 'loading' && <LoadingIndicator label="로그인 상태 확인 중" />}
-      {state.kind === 'error' && <EntryError key={state.retryAt} state={state} onRetry={() => { void controller.retry(); }} />}
-    </EntryFrame>
-  );
+  return state.kind === 'loading'
+    ? <AuthEntryFeedback kind="loading" />
+    : <EntryError key={state.retryAt} state={state} onRetry={() => { void controller.retry(); }} />;
 }
 
 export default function App() {
   const [startup] = useState(() => {
     const environment = readEnvironment();
-    const result = createApiClient(environment);
+    const result = createApiClient(environment, previewMode() ? { scenario: 'childRegistered' } : undefined);
     if (!result.ok) return null;
     const client = result.value;
-    const childCharacters = environment.apiMode === 'mock' ? TEST_CHILD_CHARACTERS : [];
+    const childCharacters = CHILD_CHARACTERS;
     const controller = createEntryController(client, readForegroundGeneration, childCharacters);
     return {
       controller,
@@ -103,6 +83,8 @@ export default function App() {
         client,
         receiveProtectedAuthResult: controller.receiveProtectedAuthResult,
         isHomeVisitCurrent: controller.isHomeVisitCurrent,
+        getConversationScope: controller.getConversationScope,
+        takeConversationReturn: controller.takeConversationReturn,
         getHomeRetryAt: controller.getHomeRetryAt,
         rememberHomeRetry: controller.rememberHomeRetry,
         refreshEntry: controller.refresh,
@@ -111,6 +93,7 @@ export default function App() {
         checkChildRegistration: controller.checkChildRegistration,
         submitLogin: controller.submitLogin,
         submitLogout: controller.submitLogout,
+        dismissLogoutFeedback: controller.dismissLogoutFeedback,
         retryLogoutCsrf: controller.retryLogoutCsrf,
       },
     };
@@ -122,9 +105,12 @@ export default function App() {
   useEffect(() => {
     if (!startup) return;
     const { controller } = startup;
+    cleanReplyCache();
+    let inactive = false;
     const subscription = AppState.addEventListener('change', status => {
       if (status === 'background') controller.suspend();
-      if (status === 'active') void controller.resume();
+      if (status === 'active') void controller.resume(inactive);
+      inactive = status === 'inactive';
     });
     const taskSubscription = subscribeToTaskReentry(controller.reenterTask);
     void controller.start();
@@ -160,20 +146,21 @@ export default function App() {
     } catch {
       // 쓰기 실패가 이번 실행의 진입을 막지 않는다.
     }
+    startup?.controller.completeOnboarding();
     setOnboarding('complete');
   }
 
   let screen: ReactNode;
   if (splashVisible) {
     screen = <EntrySplash onComplete={() => setSplashVisible(false)} />;
+  } else if (!startup) {
+    screen = <EntryFrame><ErrorMessage message="앱 설정을 확인할 수 없어요." /></EntryFrame>;
   } else if (onboarding === 'checking' || onboarding === 'saving') {
-    screen = <EntryFrame><LoadingIndicator label="앱 시작 준비 중" /></EntryFrame>;
+    screen = <AuthEntryFeedback kind="loading" />;
   } else if (onboarding === 'needed') {
     screen = <OnboardingFlow onComplete={() => { void completeOnboarding(); }} />;
-  } else if (startup) {
-    screen = <EntryContent controller={startup.controller} />;
   } else {
-    screen = <EntryFrame><ErrorMessage message="앱 설정을 확인할 수 없어요." /></EntryFrame>;
+    screen = <EntryContent controller={startup.controller} />;
   }
 
   return (

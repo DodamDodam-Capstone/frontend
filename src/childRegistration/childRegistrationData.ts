@@ -11,11 +11,15 @@ export type ChildRegistrationInput = Omit<ChildDraft, 'gender'> & { gender: Excl
 export type ChildFieldErrors = Partial<Record<keyof ChildDraft, string>>;
 export type ChildCharacter = { id: string; label: string };
 
-// J-04 확정 전 mock 모드에서만 사용하는 ID다. 실서버 카탈로그의 교체 지점이다.
-export const TEST_CHILD_CHARACTERS = [
-  { id: 'test-dodam-girl', label: '여자 도담이' },
+// P0에서는 두 API 모드 모두 여자 도담이만 등록할 수 있다.
+export const CHILD_CHARACTERS = [
+  { id: 'dodam-girl', label: '여자 도담이' },
 ] as const satisfies readonly ChildCharacter[];
-export const UPCOMING_TEST_CHILD_CHARACTER = { id: 'test-dodam-boy', label: '남자 도담이' } as const satisfies ChildCharacter;
+export const UPCOMING_CHILD_CHARACTER = { id: 'dodam-boy', label: '남자 도담이' } as const satisfies ChildCharacter;
+
+export function isRegistrableCharacter(characterId: string) {
+  return CHILD_CHARACTERS.some(character => character.id === characterId);
+}
 
 export const childFieldMessages = {
   name: '아이 이름을 1~5자로 입력해 주세요.',
@@ -61,7 +65,9 @@ export function validateChildDraft(draft: ChildDraft, characters: readonly Child
   if (!hasValidLength(nickname, 20)) errors.nickname = childFieldMessages.nickname;
   const todayKst = new Date(now + 9 * 3600_000).toISOString().slice(0, 10);
   if (!isChildBirthDate(birthDate, todayKst)) errors.birthDate = childFieldMessages.birthDate;
-  if (!characters.some(character => character.id === characterId)) errors.characterId = childFieldMessages.characterId;
+  if (!isRegistrableCharacter(characterId) || !characters.some(character => character.id === characterId)) {
+    errors.characterId = childFieldMessages.characterId;
+  }
   if (interests.length > 10 || interests.some(value => !hasValidLength(value, 30)) || new Set(interests).size !== interests.length) {
     errors.interests = childFieldMessages.interests;
   }

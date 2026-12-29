@@ -128,3 +128,51 @@ describe('CSRF 실패의 헤더 전달과 지연 본문 해석', () => {
     expect(await readCsrfFailure(invalid)).toBeUndefined();
   });
 });
+
+describe('대화 CSRF 제한의 세션 공유', () => {
+  afterEach(() => { jest.useRealTimers(); });
+
+  it('대화에서만 발급 제한을 공유하고 화면 폐기 뒤에도 기한 자체는 연장하지 않는다', async () => {
+    jest.useFakeTimers();
+    const response = error(429, 'RATE_LIMITED');
+    const text = jest.spyOn(response, 'text');
+    const send = jest.fn<ApiFetch>().mockResolvedValueOnce(response).mockResolvedValueOnce(csrf());
+    const api = client(send);
+    const old = api.captureCurrentContext();
+    if (!old) throw new Error('missing context');
+    const result = await api.request({ method: 'POST', path: '/children/example/conversations', shareCsrfLimit: true });
+    if (result.kind !== 'not_sent' || result.reason !== 'csrf_unavailable') throw new Error('unexpected POST');
+    expect(await readCsrfFailure(failed(result.csrf))).toMatchObject({ kind: 'http_error' });
+    expect(text).toHaveBeenCalledTimes(1);
+    api.discardRequestContexts();
+    api.clearCsrfLimit(old);
+    jest.advanceTimersByTime(1999);
+    expect(await api.prepareCsrf()).toMatchObject({ reason: 'deferred', retryAt: 2000 });
+    expect(send).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(1);
+    expect(await api.prepareCsrf()).toEqual({ ok: true });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['wrongCode', 'invalidBody', 'unrelated'])('신뢰할 수 없거나 공유 대상이 아닌 429는 다음 발급을 막지 않는다 · %s', async mode => {
+    const response = mode === 'invalidBody' ? new Response('invalid', { status: 429, headers: { 'Retry-After': '2' } })
+      : error(429, mode === 'wrongCode' ? 'AUTH_STATE_UNAVAILABLE' : 'RATE_LIMITED');
+    const send = jest.fn<ApiFetch>().mockResolvedValueOnce(response).mockResolvedValueOnce(csrf());
+    const api = client(send);
+    await api.request({ method: 'POST', path: '/example', shareCsrfLimit: mode !== 'unrelated' });
+    expect(await api.prepareCsrf()).toEqual({ ok: true });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it('만료 전에 시작한 공유 발급의 늦은 429를 새 세션에 적용하지 않는다', async () => {
+    const held = deferred<Response>();
+    const send = jest.fn<ApiFetch>().mockReturnValueOnce(held.promise).mockResolvedValueOnce(csrf());
+    const api = client(send);
+    const pending = api.request({ method: 'POST', path: '/example', shareCsrfLimit: true });
+    expect(api.expireIfCurrent(api.captureCurrentContext(), () => undefined)).toBe(true);
+    held.resolve(error(429, 'RATE_LIMITED'));
+    await pending;
+    expect(await api.prepareCsrf()).toEqual({ ok: true });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+});
