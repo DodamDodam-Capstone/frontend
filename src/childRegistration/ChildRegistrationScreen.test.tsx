@@ -16,7 +16,7 @@ afterEach(() => {
 test('로그아웃 거절은 중단 팝업에서 안내하고 계속 등록하면 입력과 뒤로 가기 초점을 복원한다', async () => {
   jest.useFakeTimers();
   const focus = jest.spyOn(AccessibilityInfo, 'sendAccessibilityEvent').mockImplementation(() => {});
-  const result = createApiClient({ appEnv: 'test', apiMode: 'mock', apiBaseUrl: 'https://example.invalid/api/v1' });
+  const result = createApiClient({ appEnv: 'development', apiMode: 'mock', apiBaseUrl: 'https://example.invalid/api/v1' });
   if (!result.ok) throw new Error('invalid mock');
   const client = result.value;
   const entry = createEntryController(client, () => 0, CHILD_CHARACTERS);

@@ -821,6 +821,33 @@ test.each(['녹음', '종료 확인창', '전송', '종료 대기'])('KST 자정
   expect(await screen.findByText('오전 8시에 만나요')).toBeVisible();
 });
 
+test.each(['202', '유실'])('종료 확인 중 %s 발생 후 30초가 지나 취소하면 수동 GET 한 번만 허용한다', async mode => {
+  const device = recorder();
+  const pending = deferred<void>();
+  const api = await openConversation(async request => {
+    await pending.promise;
+    return mode === '202' ? processing(request) : lostResponse();
+  }, async (request, standard) => request.path.includes('/turn')
+    ? turnResponse({ status: 'PROCESSING' }) : standard(request));
+  await tap(talk);
+  await tap(send);
+  const key = await checkUpload(api, device.bytes);
+  await tap('이야기 마치기');
+  await act(() => pending.resolve());
+  await advance(30001);
+  expect(api.statusGets()).toHaveLength(0);
+  await tap(endCancel);
+  await advance(3000);
+  expect(api.statusGets()).toHaveLength(0);
+  expect(await device.file.bytes()).toEqual(device.bytes);
+  await tap('다시 확인');
+  await advance(31000);
+  const path = mode === '202' ? api.path + '/' + turnId : start + '/' + api.conversationId + '/turn-requests/' + key;
+  expect(api.statusGets().map(r => r.path)).toEqual([path]);
+  expect(api.uploads()).toHaveLength(1);
+  expect(screen.getByRole('button', { name: '다시 확인' })).toBeEnabled();
+});
+
 test('202 후 1초와 다음 2초에만 조회하고 같은 발화의 답변을 한 번 전달한다', async () => {
   const device = recorder();
   const second = deferred<Response>();
@@ -1077,7 +1104,7 @@ function expectChildFirst(child: string, reply: string) {
   expect(screen.queryByRole('button', { name: talk })).not.toBeOnTheScreen();
 }
 
-// 실서버 모드의 홈 진입 제한은 유지한다. 대화 화면부터 실제 API client를 사용하고 네트워크만 대체한다.
+// 대화 화면부터 실제 API client를 사용하고 네트워크만 대체한다.
 test.each([
   { status: 201, processingBehindDialog: false },
   { status: 202, processingBehindDialog: false },
@@ -1107,7 +1134,8 @@ test.each([
     if (url === base + start) return json({ data: { conversationId, serviceDate, startedAt, scheduledEndAt, status: 'ACTIVE' } }, 201);
     if (url === upload) return post.promise;
     if (url === statusUrl) {
-      if (processingBehindDialog && ++checks === 1) return json({ data: {
+      if (processingBehindDialog && ++checks === 1) throw Error('offline');
+      if (processingBehindDialog && checks === 2) return json({ data: {
         turn: { ...data.turn, status: 'PROCESSING', replyText: null, replyTextVisibility: 'OMITTED' }, audio: null,
       } });
       return json({ data });
@@ -1142,24 +1170,31 @@ test.each([
   };
   expectTranscribing();
   if (status === 202) {
-    await act(() => post.resolve(json({ data: { status: 'PROCESSING', turnId, clientRequestId,
-      statusUrl: '/api/v1' + start + '/' + conversationId + '/turns/' + turnId } }, 202)));
-    await advance(3000);
+    const receipt = json({ data: { status: 'PROCESSING', turnId, clientRequestId,
+      statusUrl: '/api/v1' + start + '/' + conversationId + '/turns/' + turnId } }, 202);
+    if (processingBehindDialog) receipt.headers.set('Retry-After', '3');
+    await act(() => post.resolve(receipt));
+    await advance(processingBehindDialog ? 2999 : 999);
+    expect(calls()).toEqual(expected);
+    expect(device.file.size).toBeGreaterThan(0);
+    await advance(1);
+    expected.push(['GET', statusUrl]);
     expect(calls()).toEqual(expected);
     expectNoTranscription();
     if (processingBehindDialog) {
+      expect(screen.getByText('인터넷 연결을 확인해 주세요.')).toBeVisible();
       await fireEvent.press(screen.getByRole('button', { name: '다시 확인' }));
       expected.push(['GET', statusUrl]);
       expect(screen.getByRole('header', { name: '답변을 확인하지 못했어요' })).toBeVisible();
       expect(screen.queryByLabelText('아이, ' + childText)).not.toBeOnTheScreen();
-      await advance(1500);
+      await advance(2500);
       expect(calls()).toEqual(expected);
       expect(screen.getByRole('button', { name: '다시 확인' })).toBeEnabled();
       expect(screen.queryByLabelText('아이, ' + childText)).not.toBeOnTheScreen();
       expect(play).not.toHaveBeenCalled();
+      await fireEvent.press(screen.getByRole('button', { name: '다시 확인' }));
+      expected.push(['GET', statusUrl]);
     }
-    await fireEvent.press(screen.getByRole('button', { name: '다시 확인' }));
-    expected.push(['GET', statusUrl]);
   } else await act(() => post.resolve(json({ data }, 201)));
   expectChildFirst(childText, replyText);
   expect(device.file.size).toBe(0);

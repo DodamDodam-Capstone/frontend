@@ -5,6 +5,7 @@ import type { TurnRecoveryView } from './voiceTypes';
 // 화면을 떠나도 같은 대화의 조회 기한과 수동 확인 상태만 유지한다. 타이머와 요청은 방문별이다.
 export type RecoveryState = {
   target: TurnTarget;
+  receivedAt?: number;
   until?: number;
   nextAt?: number;
   dialog?: TurnRecoveryView['dialog'];
@@ -15,7 +16,6 @@ export type RecoveryState = {
 type Options = {
   client: ApiClient;
   state: RecoveryState;
-  devMock: boolean;
   restored: boolean;
   current: () => boolean;
   publish: (view: TurnRecoveryView) => void;
@@ -27,11 +27,15 @@ type Options = {
   receiveProtectedAuthResult: (result: ApiResult, current: () => boolean) => Promise<boolean>;
 };
 
-// D13 운영값이 정해질 때까지 개발 Mock에서만 반복한다.
-const devTiming = { first: 1000, interval: 2000, window: 30000 };
+// SCRUM-221 FE 임시 기준. 실제 전송과 Mock 모두 같은 발화별 조회 창을 사용한다.
+const timing = { first: 1000, interval: 2000, window: 30000 };
 
 export function createTurnRecovery(options: Options) {
-  const { state, devMock } = options;
+  const { state } = options;
+  // 종료 확인 중에도 접수 또는 유실 시점부터 센다. 첫 활성화와 재방문은 기한을 갱신하지 않는다.
+  const receivedAt = state.receivedAt ?? performance.now();
+  state.until ??= receivedAt + timing.window;
+  state.nextAt ??= receivedAt + timing.first;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let limit: ReturnType<typeof setTimeout> | undefined;
   let request: AbortController | undefined;
@@ -49,8 +53,10 @@ export function createTurnRecovery(options: Options) {
     clearTimeout(limit);
     // 수동 확인 권한은 현재 방문의 GET 한 번으로 소진된다. 재방문용 시각으로 넘기지 않는다.
     if ((state.manual && !state.dialog) || protectedResponse) {
-      state.dialog = 'unknown';
+      state.dialog = (state.retryAt ?? 0) > performance.now() ? 'limited' : 'unknown';
       state.nextAt = undefined;
+    } else if (request) {
+      state.nextAt = performance.now() + timing.interval;
     }
     request?.abort();
     request = undefined;
@@ -65,7 +71,7 @@ export function createTurnRecovery(options: Options) {
         state.retryAt = undefined;
         state.dialog = undefined;
         state.manual = true;
-        state.until = devMock ? performance.now() + devTiming.window : undefined;
+        state.until = performance.now() + timing.window;
         state.nextAt = performance.now();
         schedule();
       },
@@ -74,10 +80,9 @@ export function createTurnRecovery(options: Options) {
     options.publish(next);
   }
 
-  function pause(dialog: NonNullable<TurnRecoveryView['dialog']>, retryAt?: number) {
+  function pause(dialog: NonNullable<TurnRecoveryView['dialog']>) {
     cancel();
-    state.dialog = dialog;
-    state.retryAt = retryAt;
+    state.dialog = (state.retryAt ?? 0) > performance.now() ? 'limited' : dialog;
     if (current()) publish();
   }
 
@@ -103,16 +108,13 @@ export function createTurnRecovery(options: Options) {
     clearTimeout(limit);
     if (state.dialog) return publish();
     const now = performance.now();
-    if (!devMock && state.nextAt === undefined) return pause('unknown');
-    if (devMock) {
-      state.until ??= now + devTiming.window;
-      state.nextAt ??= now + devTiming.first;
-      if (exhausted()) return timeout();
-      limit = setTimeout(timeout, Math.ceil(state.until - now));
-    }
+    if (state.until === undefined || state.nextAt === undefined || exhausted()) return timeout();
+    limit = setTimeout(timeout, Math.ceil(state.until - now));
     publish();
     if (!current()) return;
-    const delay = (state.nextAt ?? now) - now;
+    const next = Math.max(state.nextAt, state.retryAt ?? 0);
+    if (next >= state.until) return;
+    const delay = next - now;
     if (delay > 0) timer = setTimeout(check, Math.ceil(delay));
     else void check();
   }
@@ -122,10 +124,15 @@ export function createTurnRecovery(options: Options) {
     if (exhausted()) return timeout();
     const attempt = new AbortController();
     request = attempt;
-    state.nextAt = devMock ? performance.now() + devTiming.interval : undefined;
+    state.retryAt = undefined;
+    state.nextAt = performance.now() + timing.interval;
     const live = () => current() && request === attempt && !attempt.signal.aborted;
     const result = await requestTurnStatus(options.client, state.target, {
       current: live, signal: attempt.signal, receiveProtectedAuthResult: options.receiveProtectedAuthResult,
+      onRetryAfter(retryAt, limited) {
+        state.retryAt = retryAt;
+        if (limited) state.dialog = 'limited';
+      },
       protect() {
         protectedResponse = true;
         options.protect();
@@ -141,7 +148,7 @@ export function createTurnRecovery(options: Options) {
       protectedResponse = false;
       return pause('unknown');
     }
-    if (result.kind === 'limited') return pause('limited', result.retryAt);
+    if (result.kind === 'limited') return pause('limited');
     if (exhausted()) return timeout();
     switch (result.kind) {
       case 'processing':
@@ -157,8 +164,8 @@ export function createTurnRecovery(options: Options) {
       case 'network': return pause('network');
       default: return pause('unknown');
     }
-    if (!devMock || state.manual) return pause('unknown');
-    state.nextAt = performance.now() + devTiming.interval;
+    if (state.manual) return pause('unknown');
+    state.nextAt = performance.now() + timing.interval;
     schedule();
   }
 

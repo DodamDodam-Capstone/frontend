@@ -10,6 +10,7 @@ type Controls = {
   signal: AbortSignal;
   current: () => boolean;
   protect: () => void;
+  onRetryAfter?: (retryAt: number | undefined, limited: boolean) => void;
   receiveProtectedAuthResult: (result: ApiResult, current: () => boolean) => Promise<boolean>;
 };
 export type TurnCheck =
@@ -74,6 +75,14 @@ function readStatus(data: unknown, owner: TurnTarget): TurnCheck {
   return { kind: 'final', target, turn, data: item === data ? { turn: item, audio: data.audio } : data };
 }
 
+// 헤더를 받은 시각을 기준으로 계산한다. 본문 읽기와 앱 복귀로 제한을 늘리지 않는다.
+export function turnRetryAt(response: Response) {
+  const after = parseRetryAfter(response.headers.get('Retry-After'));
+  if (after.kind !== 'valid') return;
+  const until = performance.now() + after.seconds * 1000;
+  return Number.isSafeInteger(Math.ceil(until)) ? until : undefined;
+}
+
 export async function requestTurnStatus(client: ApiClient, target: TurnTarget, controls: Controls): Promise<TurnCheck> {
   const { childId, conversationId, clientRequestId, turnId } = target;
   if (!isUuid(childId) || !isUuid(conversationId) || (!turnId && !clientRequestId)
@@ -88,11 +97,9 @@ export async function requestTurnStatus(client: ApiClient, target: TurnTarget, c
   if (!current() || result.kind === 'stale_response') return { kind: 'stale' };
   if (result.kind !== 'response') return { kind: result.kind === 'transport_error' ? 'network' : 'unknown' };
   const { response } = result;
-  if (response.status === 429) {
-    const after = parseRetryAfter(response.headers.get('Retry-After'));
-    const until = after.kind === 'valid' ? performance.now() + after.seconds * 1000 : NaN;
-    return { kind: 'limited', retryAt: Number.isSafeInteger(Math.ceil(until)) ? until : undefined };
-  }
+  const retryAt = turnRetryAt(response);
+  if (response.status === 429 || retryAt !== undefined) controls.onRetryAfter?.(retryAt, response.status === 429);
+  if (response.status === 429) return { kind: 'limited', retryAt };
   if (response.status === 401 || response.status === 403) {
     controls.protect();
     if (response.status === 401 && await controls.receiveProtectedAuthResult(result, current)) return { kind: 'stale' };

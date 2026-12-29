@@ -61,7 +61,8 @@ it('확정 거절 뒤에도 같은 시작 키로만 재시도하며 성공 인�
 });
 
 it('409는 지정한 ID만 복원하고 처리 중인 대화만 후속 결과를 받으며 자정에 모두 중단한다', async () => {
-  const { flow, calls, options } = setup(async url => url.endsWith('/resume') ? json({ data: resumed })
+  const { flow, calls, options } = setup(async (url, init) => init.method === 'GET' ? new Promise<Response>(() => {})
+    : url.endsWith('/resume') ? json({ data: resumed })
     : error(409, 'ACTIVE_CONVERSATION_EXISTS', { activeConversationId: conversationId }));
   await flow.begin();
   expect(calls.mock.calls[1][0]).toContain('/' + conversationId + '/resume');
@@ -80,7 +81,9 @@ it('409는 지정한 ID만 복원하고 처리 중인 대화만 후속 결과를
   expect(flow.accepts(conversationId, turnId)).toBe(false);
   receivers.forEach(stop => expect(stop).toHaveBeenCalledTimes(1));
   expect(options.onHome).toHaveBeenCalledTimes(1);
-  expect(calls).toHaveBeenCalledTimes(2);
+  expect(calls.mock.calls.map(([, init]) => init.method)).toEqual(['POST', 'POST', 'GET']);
+  expect(calls.mock.calls[2][0]).toContain('/' + conversationId + '/turns/' + turnId);
+  expect(calls.mock.calls[2][1].signal?.aborted).toBe(true);
 });
 
 it.each(['transport', 'server', 'invalid'])('시작 결과 불명 %s에서 빈 홈 확인만으로 재전송하지 않고 다시 방문해 당일 활성 ID만 복원한다', async reason => {
@@ -1008,11 +1011,16 @@ function audioResponse() {
   return new Response(new Uint8Array([1, 2]).buffer, { headers: { 'Content-Type': 'audio/wav' } });
 }
 
+function manualScope(): ConversationScope {
+  const target = { childId: home.child.childId, conversationId, turnId, sequence: turn.sequence };
+  return { serviceDate, voice: { conversationId, recovery: { target, dialog: 'unknown' } } };
+}
+
 it.each([0, 250, 700, 2000])('수동 확인 팝업을 닫고 아이 문장을 실제로 %ims 표시한 만큼만 답변 대기에서 뺀다', async elapsed => {
   const play = jest.spyOn(player, 'playReply').mockResolvedValue('finished');
   const child = { ...turn, childTextVisibility: 'VISIBLE', childText: '이전 문장' };
   const { flow, calls } = setup(async url => url.endsWith('/resume') ? json({ data: resumed })
-    : url.endsWith('/audio') ? audioResponse() : json({ data: { turn: child } }), conversationId);
+    : url.endsWith('/audio') ? audioResponse() : json({ data: { turn: child } }), conversationId, manualScope());
   await flow.begin();
   flow.panelReady();
   function check() {
@@ -1060,7 +1068,7 @@ it.each(['전환 중', '전환 뒤', '비활성', '이탈'])('이어하기의 �
     if (url.endsWith('/audio')) return audioResponse();
     return json({ data: { turn: final, audio: finalAudio() } });
   }, conversationId, { serviceDate, voice: { conversationId, recovery: { target, nextAt } } });
-  const flow = createConversationController({ ...options, devMock: true });
+  const flow = createConversationController(options);
   await flow.begin();
   await jest.advanceTimersByTimeAsync(0);
   if (nextAt === 0) {
@@ -1101,7 +1109,7 @@ it('복원 발화는 진행 중 아이 대체문만 표시하고 같은 ID·순�
     return json({ data: { turn: { ...turn, childTextVisibility: 'REDACTED', childText: '대체문',
       replyTextVisibility: 'VISIBLE', replyText: '미완성' } } });
   }, conversationId);
-  const flow = createConversationController({ ...options, devMock: true });
+  const flow = createConversationController(options);
   await flow.begin();
   await jest.advanceTimersByTimeAsync(1000);
   expect(flow.getSnapshot()).toMatchObject({ recovery: { phase: 'resuming' }, canInput: false,
@@ -1122,7 +1130,7 @@ it.each(['지연', '잘못된 본문'])('상태 조회 409 %s에서 대화를 �
   if (mode === '지연') jest.spyOn(blocked, 'text').mockImplementation(() => new Promise<string>(() => {}));
   const refreshEntry = jest.fn(async () => {});
   const { options, calls } = setup(async url => url.endsWith('/resume') ? json({ data: resumed }) : blocked, conversationId);
-  const flow = createConversationController({ ...options, devMock: true, refreshEntry });
+  const flow = createConversationController({ ...options, refreshEntry });
   await flow.begin();
   flow.panelReady();
   expect(options.scope.presented).toBeDefined();
@@ -1144,7 +1152,7 @@ it('409 헤더 뒤 보호 화면에서 본문을 기다리던 시간은 아이 �
   let release!: () => void;
   jest.spyOn(blocked, 'text').mockImplementation(() => new Promise<string>(resolve => { release = () => resolve(body); }));
   const { flow, calls } = setup(async url => url.endsWith('/resume')
-    ? json({ data: { ...resumed, turns: [child] } }) : blocked, conversationId);
+    ? json({ data: { ...resumed, turns: [child] } }) : blocked, conversationId, manualScope());
   await flow.begin();
   flow.panelReady();
   function check() {
@@ -1169,7 +1177,7 @@ it('409 헤더 뒤 보호 화면에서 본문을 기다리던 시간은 아이 �
 
 it.each(['IDEMPOTENCY_CONFLICT', 'TURN_IN_PROGRESS'])('409 %s는 종료로 단정하지 않고 같은 발화의 수동 확인만 허용한다', async code => {
   const { options, calls } = setup(async url => url.endsWith('/resume') ? json({ data: resumed }) : error(409, code), conversationId);
-  const flow = createConversationController({ ...options, devMock: true });
+  const flow = createConversationController(options);
   await flow.begin();
   await jest.advanceTimersByTimeAsync(31000);
   const state = flow.getSnapshot();
@@ -1188,7 +1196,7 @@ it.each(['IDEMPOTENCY_CONFLICT', 'TURN_IN_PROGRESS'])('409 %s는 종료로 단�
 it('처리 중 아이 문구의 허용 범위가 바뀌면 이전 원문과 도담이 미완성 문구를 모두 제거한다', async () => {
   const { options, calls } = setup(async () => json({ data: { ...resumed, turns: [{ ...turn,
     childTextVisibility: 'VISIBLE', childText: '첫 문장', replyTextVisibility: 'VISIBLE', replyText: '미완성' }] } }), conversationId);
-  const flow = createConversationController({ ...options, devMock: true });
+  const flow = createConversationController(options);
   await flow.begin();
   expect(flow.getSnapshot()).toMatchObject({ turns: [{ messages: [{ text: '첫 문장' }] }] });
   calls.mockResolvedValueOnce(json({ data: { turn: { ...turn, childTextVisibility: 'REDACTED', childText: '대체' } } }));
@@ -1218,11 +1226,11 @@ it.each(['일치', '기한', '다른 키', '다른 순번'])('두 번째 복원�
     if (mode === '기한') return json({ data: { turn } });
     return json({ data: { turn: { ...turn, status: 'SUCCEEDED' }, audio: null } });
   }, conversationId);
-  const first = createConversationController({ ...options, devMock: true });
+  const first = createConversationController(options);
   await first.begin();
   await jest.advanceTimersByTimeAsync(1000);
   first.stop();
-  const next = createConversationController({ ...options, devMock: true });
+  const next = createConversationController(options);
   await next.begin();
   const ticket = options.scope.voice?.recovery;
   expect(ticket?.until).toBe(30000);
@@ -1408,7 +1416,7 @@ describe('SCRUM-141 사용자 종료와 대화 보호', () => {
       if (++count === 1) return json({ data: closing }, 202, { 'Retry-After': '2' });
       return json({ data: ended });
     }, conversationId);
-    const flow = createConversationController({ ...options, devMock: true });
+    const flow = createConversationController(options);
     await flow.begin();
     flow.panelReady();
     expect(options.scope.presented).toBeDefined();
@@ -1726,7 +1734,7 @@ describe('SCRUM-141 사용자 종료와 대화 보호', () => {
   it('발화 복구 안내에서 마치기를 취소하면 원래 기한과 직접 확인 동작을 유지한다', async () => {
     const { options, calls } = setup(async url => url.endsWith('/resume') ? json({ data: resumed })
       : error(429, 'RATE_LIMITED', {}, { 'Retry-After': '4' }), conversationId);
-    const flow = createConversationController({ ...options, devMock: true });
+    const flow = createConversationController(options);
     await flow.begin();
     await jest.advanceTimersByTimeAsync(1000);
     const active = flow.getSnapshot();

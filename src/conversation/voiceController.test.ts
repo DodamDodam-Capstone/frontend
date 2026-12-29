@@ -585,7 +585,7 @@ it.each(['아이 생략', '도담이 생략', '양쪽 대체'])('키 조회가 �
   await flow.record();
   flow.voice.stop();
   const { client, receiveProtectedAuthResult } = flow.options;
-  const entry = createConversationController({ client, receiveProtectedAuthResult, devMock: true,
+  const entry = createConversationController({ client, receiveProtectedAuthResult,
     home, scope: { serviceDate, voice: flow.scope }, current: () => true,
     deadline: 5000, onHome: jest.fn(), rememberHomeRetry: jest.fn() });
   await entry.begin();

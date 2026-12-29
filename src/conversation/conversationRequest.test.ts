@@ -44,7 +44,7 @@ it.each([200, 201])('시작 %d에서 같은 키와 세션을 전송하고 이어
 
 it('Mock은 같은 키를 재사용하고 다른 키 충돌과 홈·복원에서 같은 ID를 돌려준다', async () => {
   jest.useFakeTimers({ now: Date.parse(startedAt) });
-  const client = createApiClient({ ...config, apiMode: 'mock' }, { scenario: 'childRegistered' });
+  const client = createApiClient({ ...config, appEnv: 'development', apiMode: 'mock' }, { scenario: 'childRegistered' });
   if (!client.ok) throw new Error('configuration');
   const api = client.value;
   const first = await requestConversation(api, day, { kind: 'start', key }, controls);
