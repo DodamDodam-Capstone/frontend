@@ -53,6 +53,15 @@ export function parseRetryAfter(raw: string | null): RetryAfterResult {
     ? { kind: 'valid', seconds } : { kind: 'invalid' };
 }
 
+// 본문 판독 중 화면이 사라져도 이미 받은 요청 제한의 기한만 보존한다.
+export function retryDeadlineFromHeaders(response: Response, receivedAt: number): number | undefined {
+  if (response.status !== 429) return;
+  const after = parseRetryAfter(response.headers.get('Retry-After'));
+  if (after.kind !== 'valid') return;
+  const until = receivedAt + after.seconds * 1000;
+  return Number.isSafeInteger(until) ? until : undefined;
+}
+
 function isEndPending(data: unknown): boolean {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
   const value = data as Record<string, unknown>;

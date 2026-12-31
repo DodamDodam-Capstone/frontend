@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, jest, test } from '@jest/globals';
 import { AccessibilityInfo, Animated } from 'react-native';
 
 import { createApiClient, type ApiFetch } from '../api/client';
+import { createGuardianSetup } from '../guardian/guardianSetup';
 import { EntrySessionContext } from '../navigation/entrySession';
 import { HomeEntry } from './HomeEntry';
 import { createHomeFixture, MOCK_CHILD_ID } from './homeFixture';
@@ -146,22 +147,38 @@ test.each([undefined, '0', '1.5', 'invalid'])('홈 제한 시간이 %s이면 임
   }
 });
 
-test.each(['홈', '조회 실패', '하위 화면'])('%s 로그아웃 팝업은 배경 조작을 차단하고 닫은 뒤에만 원래 동작을 허용한다', async origin => {
+test.each(['홈', '조회 실패', '보호자 인증 닫은 뒤'])('%s 로그아웃 팝업은 배경 조작을 차단하고 닫은 뒤에만 원래 동작을 허용한다', async origin => {
   const fetchHome = jest.fn<ApiFetch>().mockImplementation(async () => homeResponse());
   if (origin === '조회 실패') fetchHome.mockRejectedValueOnce(new TypeError('Offline'));
   jest.useFakeTimers();
   const focus = jest.spyOn(AccessibilityInfo, 'sendAccessibilityEvent').mockImplementation(() => {});
   const submitLogout = jest.fn(async () => {});
   const dismissLogoutFeedback = jest.fn();
-  const session = { ...homeSession(fetchHome), submitLogout, dismissLogoutFeedback };
+  const base = homeSession(fetchHome);
+  const guardian = createGuardianSetup(base.client, {
+    email: 'pi••••@example.test', hasPin: false, current: () => true,
+    receiveProtectedAuthResult: base.receiveProtectedAuthResult, refresh: base.refreshEntry,
+  });
+  const session = { ...base, getGuardianSetup: () => guardian, submitLogout, dismissLogoutFeedback };
   const visit = (phase?: 'pending' | 'rejected') => <EntrySessionContext.Provider value={session}>
     <HomeEntry visit={1} childId={MOCK_CHILD_ID} reduceMotion logoutPending={phase === 'pending'}
       logoutFailure={phase === 'rejected' ? 'failed' : undefined}
       logoutFeedback={phase === 'rejected' ? '로그아웃 요청을 처리할 수 없어요.' : undefined} />
   </EntrySessionContext.Provider>;
   await render(visit());
-  if (origin === '하위 화면') await fireEvent.press(await screen.findByRole('button', { name: '보호자 모드' }));
-  const action = origin === '홈' ? '다시 확인' : origin === '조회 실패' ? '다시 시도하기' : '홈으로 돌아가기';
+  if (origin === '보호자 인증 닫은 뒤') {
+    await fireEvent.press(await screen.findByRole('button', { name: '보호자 모드' }));
+    expect(screen.getByRole('button', { name: '인증번호 받기' })).toBeEnabled();
+    for (const name of ['로그아웃', '다시 확인']) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+      await fireEvent.press(screen.getByRole('button', { name, includeHiddenElements: true }));
+    }
+    expect(submitLogout).not.toHaveBeenCalled();
+    expect(fetchHome).toHaveBeenCalledTimes(1);
+    await fireEvent.press(screen.getByRole('button', { name: /닫기/ }));
+  }
+  const action = origin === '조회 실패' ? '다시 시도하기' : '다시 확인';
+  const reads = origin === '보호자 인증 닫은 뒤' ? 2 : 1;
   expect(await screen.findByRole('button', { name: action })).toBeEnabled();
   await fireEvent.press(screen.getByRole('button', { name: '로그아웃' }));
   expect(submitLogout).toHaveBeenCalledTimes(1);
@@ -177,7 +194,7 @@ test.each(['홈', '조회 실패', '하위 화면'])('%s 로그아웃 팝업은 
     await fireEvent.press(screen.getByRole('button', { name, includeHiddenElements: true }));
   }
   expect(submitLogout).toHaveBeenCalledTimes(1);
-  expect(fetchHome).toHaveBeenCalledTimes(1);
+  expect(fetchHome).toHaveBeenCalledTimes(reads);
   await act(() => { jest.advanceTimersByTime(32); });
   focus.mockClear();
   await fireEvent.press(confirm);
@@ -191,10 +208,10 @@ test.each(['홈', '조회 실패', '하위 화면'])('%s 로그아웃 팝업은 
   }), 'focus');
   expect(screen.queryByText('로그아웃하지 못했어요')).not.toBeOnTheScreen();
   expect(screen.getByRole('button', { name: '로그아웃' })).toBeEnabled();
-  expect(fetchHome).toHaveBeenCalledTimes(1);
+  expect(fetchHome).toHaveBeenCalledTimes(reads);
   await fireEvent.press(screen.getByRole('button', { name: action }));
   expect(await screen.findByText('함께한 시간')).toBeVisible();
-  expect(fetchHome).toHaveBeenCalledTimes(2);
+  expect(fetchHome).toHaveBeenCalledTimes(reads + 1);
   expect(screen.queryByRole('button', { name: '확인' })).not.toBeOnTheScreen();
 });
 

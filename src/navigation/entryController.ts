@@ -10,6 +10,7 @@ import { validateChildDraft, type ChildCharacter, type ChildDraft, type ChildFie
 import { requestChildRegistration, requestRegisteredChild } from '../childRegistration/childRegistrationRequest';
 import { checkPendingVoicePermission, clearVoice } from '../conversation/voiceController';
 import { retainPendingLimit, type ConversationReturn, type ConversationScope, type ConversationVisit } from '../conversation/conversationController';
+import { createGuardianSetup, maskedEmail, type GuardianReturn, type GuardianSetup } from '../guardian/guardianSetup';
 import { ROUTES, type RoutePath } from './routes';
 
 type EntryError = {
@@ -27,7 +28,8 @@ type RegistrationWrite = {
   mayConfirmEmpty: boolean;
   rejection?: RegistrationFeedback & { retryAt?: number };
 };
-type EntryRoute = { kind: 'route'; route: RoutePath; child?: HomeIdentity; accountId?: string };
+type EntryRoute = { kind: 'route'; route: RoutePath; child?: HomeIdentity; accountId?: string;
+  guardian?: { email: string; hasPin: boolean } };
 type RegistrationCheck = {
   accountId: string;
   phase: RegistrationPhase;
@@ -46,7 +48,7 @@ type EntryAttempt = {
   expired?: boolean;
 };
 
-type EntryVisit = Omit<EntryRoute, 'child' | 'accountId'> & {
+type EntryVisit = Omit<EntryRoute, 'child' | 'accountId' | 'guardian'> & {
   childId?: string;
   visit: number;
   generation: number;
@@ -71,7 +73,8 @@ function routeForAccount(value: unknown): EntryRoute | undefined {
   if (!isAccountView(value)) return;
   const accountId = value.accountId.toLowerCase();
   if (value.childId === null) return { kind: 'route', route: ROUTES.childRegistration, accountId };
-  return { kind: 'route', route: ROUTES.home, accountId, child: { accountId, childId: value.childId.toLowerCase() } };
+  return { kind: 'route', route: ROUTES.home, accountId, child: { accountId, childId: value.childId.toLowerCase() },
+    guardian: { email: maskedEmail(value.email), hasPin: value.hasPin } };
 }
 
 function rateLimit(decision: RecoveryDecision, receivedAt: number): EntryError | undefined {
@@ -115,6 +118,8 @@ export function createEntryController(
   let retryAt = 0;
   let conversation: (HomeIdentity & ConversationScope & { returnIntent?: ConversationReturn }) | undefined;
   let homeIdentity: HomeIdentity | undefined;
+  let guardian: GuardianSetup | undefined;
+  let guardianReturn: (HomeIdentity & GuardianReturn) | undefined;
   let homeRetry: (HomeIdentity & { retryAt: number | null }) | undefined;
   let loginPending = false;
   let loginRetryAt = 0;
@@ -269,7 +274,23 @@ export function createEntryController(
       clearVoice(conversation.voice);
       conversation = undefined;
     }
+    if (guardian && homeIdentity) {
+      const checkpoint = guardian.detach();
+      // 로그아웃 시도만으로 제한을 지우지 않는다. 성공·만료는 confirmSignedOut에서 폐기한다.
+      guardianReturn = mounted ? { ...homeIdentity, ...checkpoint } : undefined;
+      guardian = undefined;
+    }
     homeIdentity = next.kind === 'route' ? next.child : undefined;
+    if (next.kind === 'route') {
+      if (homeIdentity && next.guardian) {
+        const owner = visit + 1;
+        const previous = guardianReturn?.accountId === homeIdentity.accountId
+          && guardianReturn.childId === homeIdentity.childId ? guardianReturn : undefined;
+        guardian = createGuardianSetup(client, { ...next.guardian, previous, current: () => isHomeVisitCurrent(owner),
+          receiveProtectedAuthResult, refresh });
+      }
+      guardianReturn = undefined;
+    }
     const controls = next.kind === 'route' ? loginState ?? logoutControls() : undefined;
     setSnapshot(next.kind === 'route' ? {
       kind: 'route', route: next.route, ...(homeIdentity ? { childId: homeIdentity.childId } : {}),
@@ -345,6 +366,7 @@ export function createEntryController(
   }
 
   function confirmSignedOut() {
+    discardGuardian();
     entryMode = 'public';
     cancelAttempt();
     clearRegistration();
@@ -478,13 +500,14 @@ export function createEntryController(
       if (!isCurrentAttempt(attempt)) return;
       const csrf = prepareCsrf(client).then(async (result) => {
         if (result.kind === 'deferred') {
-          // 대화에서 받은 발급 제한은 /me의 만료·계정 변경 판정을 막거나 로그인에 이월하지 않는다.
+          // 보호 화면에서 받은 발급 제한은 /me의 만료·계정 변경 판정을 막거나 로그인에 이월하지 않는다.
           await attempt.accountCheck;
           if (!isCurrentAttempt(attempt)) {
             if (entryCsrf === csrf) entryCsrf = undefined;
             return;
           }
-          if (attempt.account?.kind === 'route' && conversation && attempt.account.accountId !== conversation.accountId) {
+          const owner = guardianReturn?.accountId ?? conversation?.accountId;
+          if (attempt.account?.kind === 'route' && owner && attempt.account.accountId !== owner) {
             client.clearCsrfLimit(attempt.context);
             result = await prepareCsrf(client);
           }
@@ -624,7 +647,7 @@ export function createEntryController(
   }
 
   async function submitLogout(): Promise<void> {
-    if (!mounted || suspended || logoutPending || loginPending || !isForegroundGeneration()
+    if (!mounted || suspended || logoutPending || loginPending || guardian?.getSnapshot() || !isForegroundGeneration()
       || snapshot.kind !== 'route' || snapshot.route === ROUTES.login || logoutRetryAt > Date.now()) return;
     const submittedVisit = snapshot.visit;
     const submittedMount = mountId;
@@ -702,6 +725,7 @@ export function createEntryController(
 
   function stop() {
     mounted = false;
+    discardGuardian();
     discardSignup();
     clearRegistration();
     suspended = false;
@@ -715,6 +739,16 @@ export function createEntryController(
     clearVoice(conversation?.voice);
     conversation = undefined;
     discardAttempt();
+  }
+
+  function discardGuardian() {
+    guardian?.detach();
+    guardian = undefined;
+    guardianReturn = undefined;
+  }
+
+  function getGuardianSetup(visit: number) {
+    if (isHomeVisitCurrent(visit)) return guardian;
   }
 
   function isHomeVisitCurrent(visit: number): boolean {
@@ -917,7 +951,7 @@ export function createEntryController(
     },
     start, completeOnboarding, suspend, resume, reenterTask, refresh, retry, stop, receiveProtectedAuthResult, submitLogin, submitLogout, dismissLogoutFeedback, retryLogoutCsrf,
     registration: { readRegistrationDraft, saveRegistrationDraft, continueRegistration, dismissLogoutFeedback },
-    openSignup, closeSignup, isHomeVisitCurrent, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
+    openSignup, closeSignup, isHomeVisitCurrent, getGuardianSetup, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
   };
 }
 
