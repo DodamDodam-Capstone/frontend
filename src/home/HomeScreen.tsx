@@ -28,6 +28,7 @@ type HomeScreenProps = {
   logoutDisabled: boolean;
   logoutRetryAt?: number;
   logoutButtonRef?: RefObject<View | null>;
+  guardianButtonRef?: RefObject<View | null>;
   animateRegistrationEntry?: boolean;
   refreshing?: boolean;
   reduceMotion: boolean;
@@ -323,7 +324,7 @@ function HomeTime({ data, scale, openAttendance, attendanceAnchor, attendanceOpe
 }
 
 export function HomeScreen({
-  data, talkState, fallback, onTalk, onGuardian, onLogout, onRefresh, logoutDisabled, logoutButtonRef, logoutRetryAt,
+  data, talkState, fallback, onTalk, onGuardian, onLogout, onRefresh, logoutDisabled, logoutButtonRef, guardianButtonRef, logoutRetryAt,
   animateRegistrationEntry = false, refreshing = false, reduceMotion, renderConversation, onReturnComplete,
   returningFromFarewell = false, waitingForHome = false,
 }: HomeScreenProps) {
@@ -487,7 +488,8 @@ export function HomeScreen({
             <View style={[styles.guardianActions, { maxWidth: sceneWidth - (64 + 332 + 16) * scale }]}>
               <HomeButton buttonRef={logoutButtonRef} label={logoutSeconds ? logoutSeconds + '초 후 로그아웃 가능' : '로그아웃'}
                 scale={scale} disabled={logoutDisabled || logoutSeconds > 0} blocked={attendanceOpen} onPress={onLogout} />
-              <HomeButton label="보호자 모드" scale={scale} disabled={refreshing} blocked={attendanceOpen} onPress={onGuardian} />
+              <HomeButton label="보호자 모드" buttonRef={hidden || refreshing ? undefined : guardianButtonRef}
+                scale={scale} disabled={refreshing} blocked={attendanceOpen} onPress={onGuardian} />
             </View>
           </View>
           {renderRoom(data, talkState)}
