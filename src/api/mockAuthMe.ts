@@ -43,6 +43,8 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
   const endedStartKeys = new Set<string>();
   const endings = new Map<string, { endedAt: number; summaryStatus: 'EMPTY' | 'PENDING'; pendingStartKey?: string }>();
   let signedIn = scenario !== 'signedOut';
+  let hasPin = false;
+  let verification: { id: string; expiresAt: number; mistakes: number; token?: string } | undefined;
   let registered: MockChild | undefined = scenario === 'childRegistered' ? {
     childId: MOCK_CHILD_ID, name: '도담친구', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE',
     characterId: CHILD_CHARACTERS[0].id, interests: [], createdAt: '2026-10-02T09:00:00+09:00',
@@ -63,9 +65,61 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
     if (method === 'POST' && path === '/auth/logout') {
       if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
       signedIn = false;
+      verification = undefined;
       active = undefined;
       endings.clear();
       endedStartKeys.clear();
+      return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Request-ID': requestId } });
+    }
+    if (method === 'POST' && (path === '/auth/email-verifications' || path === '/auth/email-verifications/verify'
+      || path === '/guardian/pin')) {
+      if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
+      const invalid = () => error(400, 'VALIDATION_FAILED');
+      let input: Record<string, unknown>;
+      try {
+        if (typeof body !== 'string') return invalid();
+        input = JSON.parse(body);
+        if (!input || typeof input !== 'object' || Array.isArray(input)) return invalid();
+      } catch { return invalid(); }
+      // 합성 발급 건과 설정 여부만 보관한다. 검증용 시간은 실제 응답 기한과 무관하다.
+      const now = Date.now();
+      const until = now + 5 * 60_000;
+      const deadline = new Date(until + 9 * 3600_000).toISOString().replace('Z', '+09:00');
+      if (path === '/auth/email-verifications') {
+        if (input.purpose !== 'PIN_SETUP' || Object.keys(input).length !== 1) return invalid();
+        if (hasPin) return error(409, 'PIN_ALREADY_SET');
+        verification = { id: uuid.v4(), expiresAt: until, mistakes: 0 };
+        return json(200, { data: { challengeId: verification.id, expiresAt: deadline } });
+      }
+      if (path === '/auth/email-verifications/verify') {
+        if (Object.keys(input).length !== 2 || !isUuid(input.challengeId) || typeof input.code !== 'string'
+          || !/^[0-9]{6}$/.test(input.code)) return invalid();
+        if (hasPin) return error(409, 'PIN_ALREADY_SET');
+        if (!verification || verification.token || verification.expiresAt <= now
+          || input.challengeId !== verification.id) return error(400, 'VERIFICATION_INVALID');
+        if (input.code !== '012345') {
+          // DEV Mock에서만 확인 제한과 즉시 재발급을 체험하는 합성 사례다.
+          verification.mistakes += 1;
+          if (verification.mistakes < 5) return error(400, 'VERIFICATION_INVALID');
+          verification = undefined;
+          return json(429, { error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED', requestId, fields: [] } }, { 'Retry-After': '1' });
+        }
+        const token = verification.id + '.' + 'm'.repeat(43);
+        verification = { ...verification, token, expiresAt: until };
+        return json(200, { data: { verificationToken: token, tokenExpiresAt: deadline } });
+      }
+      if (typeof input.pin !== 'string' || !/^[0-9]{4}$/.test(input.pin)
+        || Object.keys(input).some(key => key !== 'pin' && key !== 'verificationToken')) return invalid();
+      const token = input.verificationToken;
+      if (Object.hasOwn(input, 'verificationToken') && (typeof token !== 'string' || token.length !== 80
+        || !isUuid(token.slice(0, 36)) || !/^\.[A-Za-z0-9_-]{43}$/.test(token.slice(36)))) return invalid();
+      if (hasPin) return error(409, 'PIN_ALREADY_SET');
+      if (token === undefined) return error(403, 'PIN_SETUP_AUTHORIZATION_REQUIRED');
+      if (!verification?.token || verification.expiresAt <= now || input.verificationToken !== verification.token) {
+        return error(400, 'VERIFICATION_INVALID');
+      }
+      verification = undefined;
+      hasPin = true;
       return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Request-ID': requestId } });
     }
     if (method === 'POST' && path === '/children') {
@@ -248,7 +302,7 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
         accountId: '11111111-1111-4111-8111-111111111111',
         email: 'guardian@example.com',
         childId: registered?.childId ?? null,
-        hasPin: false,
+        hasPin,
         guardianUnlockedUntil: null,
       } }
       : { error: { code: 'AUTHENTICATION_REQUIRED', message: 'Authentication required', requestId, fields: [] } };

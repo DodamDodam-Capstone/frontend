@@ -9,7 +9,6 @@ import App from './App';
 import type { ExampleRequest } from './src/api/exampleTransport';
 import * as mockApi from './src/api/mockAuthMe';
 import { createHomeFixture } from './src/home/homeFixture';
-import type { HomeDestination } from './src/navigation/routes';
 import * as entry from './src/navigation/entryController';
 import { readForegroundGeneration, subscribeToTaskReentry } from './src/navigation/entryPrivacy';
 
@@ -74,18 +73,6 @@ jest.mock('./src/navigation/EntryDestination', () => {
   };
 });
 
-jest.mock('./src/home/HomeDestinationPreview', () => {
-  const { HomeDestinationPreview } = jest.requireActual<typeof import('./src/home/HomeDestinationPreview')>('./src/home/HomeDestinationPreview');
-  return {
-    HomeDestinationPreview: function TestHomeDestination(props: Parameters<typeof HomeDestinationPreview>[0]) {
-      mockHomeDestination(props.destination);
-      return <HomeDestinationPreview {...props} />;
-    },
-  };
-});
-
-const mockHomeDestination = jest.fn<(destination: HomeDestination) => void>();
-
 const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL'] as const;
 const saved = keys.map(key => process.env[key]);
 const originalAppState = AppState.currentState;
@@ -116,7 +103,6 @@ beforeEach(() => {
   process.env.EXPO_PUBLIC_API_MODE = 'real';
   process.env.EXPO_PUBLIC_API_BASE_URL = 'https://api.example.invalid/api/v1';
   markers.clear();
-  mockHomeDestination.mockClear();
   mockAccountLabel = undefined;
   mockAfterChildrenParse = undefined;
   mockAccountWrites.length = 0;
@@ -1818,7 +1804,7 @@ test.each<[string, string | null]>([
   server.mockResolvedValueOnce(authError(400, 'VALIDATION_FAILED'));
   await fireEvent.press(button);
   await fireEvent.press(button);
-  expect(mockHomeDestination).not.toHaveBeenCalled();
+  expect(screen.queryByText('대화 화면을 준비하고 있어요.', { includeHiddenElements: true })).toBeNull();
   const path = '/api/v1/children/' + account.childId + '/conversations' + (activeConversationId ? '/' + activeConversationId + '/resume' : '');
   expect(await screen.findByRole('header', {
     name: activeConversationId ? '이야기를 불러오지 못했어요' : '이야기를 시작하지 못했어요',
@@ -1831,7 +1817,7 @@ test.each<[string, string | null]>([
   ]);
 });
 
-test('보호자 모드 탭의 값을 목적지에서 받고 뒤로 돌아오면 홈만 다시 조회한다', async () => {
+test('이용 시간 밖에도 보호자 모드를 열 수 있고 인증번호를 요청하기 전에 닫으면 메일을 보내지 않는다', async () => {
   markers.set(marker, 'true');
   const data = createHomeFixture({ serverTime: '2026-11-24T02:00:00+09:00' });
   const home = jest.fn(() => response(200, { data }));
@@ -1841,8 +1827,11 @@ test('보호자 모드 탭의 값을 목적지에서 받고 뒤로 돌아오면 
   const button = await screen.findByRole('button', { name: '보호자 모드' });
   await fireEvent.press(button);
   await fireEvent.press(button);
-  expect(mockHomeDestination.mock.calls).toEqual([[{ route: '/guardian', childId: account.childId }]]);
-  await fireEvent.press(screen.getByRole('button', { name: '홈으로 돌아가기' }));
+  expect(screen.getByRole('button', { name: '인증번호 받기' })).toBeEnabled();
+  expect(screen.queryByText('보호자 모드를 준비하고 있어요.')).toBeNull();
+  expect(screen.queryByRole('button', { name: '로그아웃' })).toBeNull();
+  expect(screen.queryByText(account.email, { includeHiddenElements: true })).toBeNull();
+  await fireEvent.press(screen.getByRole('button', { name: /닫기/ }));
   expect(await screen.findByText('함께한 시간')).toBeVisible();
   expect(home).toHaveBeenCalledTimes(2);
   expect(server.mock.calls.filter(([, init]) => init?.method !== 'GET')).toHaveLength(0);
@@ -1946,23 +1935,30 @@ async function expectLogoutDialog(kind: keyof typeof logoutDialogCopy) {
   return confirm;
 }
 
-test.each(['홈', '홈 조회 실패', '보호자 모드', '대화 실패 후 홈'])('%s에서 로그아웃 거절을 닫으면 재조회 없이 같은 화면을 유지한다', async origin => {
+async function closeGuardianSetup() {
+  await fireEvent.press(await screen.findByRole('button', { name: '보호자 모드' }));
+  expect(screen.getByRole('button', { name: '인증번호 받기' })).toBeEnabled();
+  expect(screen.queryByRole('button', { name: '로그아웃' })).toBeNull();
+  await fireEvent.press(screen.getByRole('button', { name: /닫기/ }));
+  expect(await screen.findByText('함께한 시간')).toBeVisible();
+}
+
+test.each(['홈', '홈 조회 실패', '보호자 인증 취소 후 홈', '대화 실패 후 홈'])('%s에서 로그아웃 거절을 닫으면 재조회 없이 같은 화면을 유지한다', async origin => {
   markers.set(marker, 'true');
   if (origin === '대화 실패 후 홈') Object.assign(AppState, { currentState: 'active' });
   const failedHome = origin === '홈 조회 실패';
   const server = homeServer(() => failedHome ? authError(404, 'RESOURCE_NOT_FOUND') : response(200, { data: homeAtNoon }));
   await render(<App />);
   await finishSplash();
-  if (origin === '보호자 모드') {
-    await fireEvent.press(await screen.findByRole('button', { name: origin }));
+  if (origin === '보호자 인증 취소 후 홈') {
+    await closeGuardianSetup();
   } else if (origin === '대화 실패 후 홈') {
     const talk = await screen.findByRole('button', { name: '대화하기' });
     server.mockResolvedValueOnce(authError(400, 'VALIDATION_FAILED'));
     await fireEvent.press(talk);
     await fireEvent.press(await screen.findByRole('button', { name: '홈으로' }));
   }
-  const previous = failedHome ? '아이의 홈 정보를 확인할 수 없어요'
-    : origin === '보호자 모드' ? '보호자 모드를 준비하고 있어요.' : '함께한 시간';
+  const previous = failedHome ? '아이의 홈 정보를 확인할 수 없어요' : '함께한 시간';
   expect(await screen.findByText(previous)).toBeVisible();
   const before = server.mock.calls.length;
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -2006,14 +2002,14 @@ test('홈에서 로그아웃만 제한되면 다른 동작을 허용하고 기�
   expect(new Headers(posts[0][1]?.headers).has('X-XSRF-TOKEN')).toBe(true);
 });
 
-test.each(['홈 조회 실패', '보호자 모드'])('%s 로그아웃 제한은 닫은 뒤 해당 버튼에만 남고 만료돼도 팝업을 다시 열지 않는다', async origin => {
+test.each(['홈 조회 실패', '보호자 인증 취소 후 홈'])('%s 로그아웃 제한은 닫은 뒤 해당 버튼에만 남고 만료돼도 팝업을 다시 열지 않는다', async origin => {
   jest.useFakeTimers();
   markers.set(marker, 'true');
   const failedHome = origin === '홈 조회 실패';
   const server = homeServer(() => failedHome ? authError(404, 'RESOURCE_NOT_FOUND') : response(200, { data: homeAtNoon }));
   await render(<App />);
   await finishSplash();
-  if (!failedHome) await fireEvent.press(await screen.findByRole('button', { name: '보호자 모드' }));
+  if (!failedHome) await closeGuardianSetup();
   const logout = await screen.findByRole('button', { name: '로그아웃' });
   server.mockResolvedValueOnce(authError(429, 'RATE_LIMITED', { 'Retry-After': '2' }));
   await fireEvent.press(logout);
@@ -2021,12 +2017,13 @@ test.each(['홈 조회 실패', '보호자 모드'])('%s 로그아웃 제한은 
   const blocked = screen.getByRole('button', { name: '2초 후 로그아웃 가능' });
   expect(blocked).toBeDisabled();
   await fireEvent.press(blocked);
-  expect(screen.getByRole('button', { name: failedHome ? '다시 시도하기' : '홈으로 돌아가기' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: failedHome ? '다시 시도하기' : '보호자 모드' })).toBeEnabled();
   await act(() => { jest.advanceTimersByTime(2_000); });
   expect(screen.getByRole('button', { name: '로그아웃' })).toBeEnabled();
   expect(screen.queryByText('요청이 많아요')).not.toBeOnTheScreen();
   expect(server.mock.calls.map(([url, init]) => [init?.method, new URL(String(url)).pathname])).toEqual([
-    ['GET', '/api/v1/auth/csrf'], ['GET', '/api/v1/auth/me'], ['GET', homePath], ['POST', '/api/v1/auth/logout'],
+    ['GET', '/api/v1/auth/csrf'], ['GET', '/api/v1/auth/me'], ['GET', homePath],
+    ...(failedHome ? [] : [['GET', homePath]]), ['POST', '/api/v1/auth/logout'],
   ]);
 });
 
@@ -2191,6 +2188,7 @@ test('홈 재확인에서 401 본문을 기다리는 중에는 이전 아이의 
 });
 
 test.each([200, 401])('로그아웃 전 홈 %s 본문이 늦어도 새 계정 홈만 표시한다', async status => {
+  const changeAppState = observeAppState();
   const createController = jest.spyOn(entry, 'createEntryController');
   const serverTime = homeAtNoon.availability.serverTime;
   const first = createHomeFixture({ nickname: '이전아이', serverTime, joinedAt: '2026-11-21T09:00:00+09:00' });
@@ -2209,8 +2207,8 @@ test.each([200, 401])('로그아웃 전 홈 %s 본문이 늦어도 새 계정 �
   await openLoginForm(accountA.email);
   await fireEvent.press(screen.getByRole('button', { name: '로그인' }));
   expect(await screen.findByText(firstDays)).toBeVisible();
-  await fireEvent.press(screen.getByRole('button', { name: '보호자 모드' }));
-  await fireEvent.press(screen.getByRole('button', { name: '홈으로 돌아가기' }));
+  await changeAppState('background');
+  await changeAppState('active');
   await waitFor(() => expect(body.wait).toHaveBeenCalledTimes(1));
 
   // 새 로딩 화면에는 버튼이 없다. 같은 컨트롤러에 로그아웃이 들어오는 경합을 재현한다.

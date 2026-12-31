@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AccessibilityInfo, type Animated, BackHandler, Platform, ScrollView, StyleSheet, View } from 'react-native';
 
 import { classifyRecovery } from '../api/recovery';
@@ -10,6 +10,7 @@ import { useRetrySeconds } from '../components/useRetrySeconds';
 import type { ConversationVisit } from '../conversation/conversationController';
 import { ConversationEntry } from '../conversation/ConversationEntry';
 import type { ConversationLayout } from '../conversation/ui/useConversationEntrance';
+import { GuardianSetupView } from '../guardian/ui/GuardianSetupView';
 import { useEntrySession } from '../navigation/entrySession';
 import { HOME_DESTINATIONS, type HomeDestination } from '../navigation/routes';
 import { colors, typography } from '../theme/tokens';
@@ -34,6 +35,8 @@ type HomeState =
 
 const loading: HomeState = { kind: 'loading' };
 const monotonicNow = () => performance.now();
+const noSetup = () => null;
+const noSubscription = () => () => {};
 
 type HomeEntryProps = {
   visit: number;
@@ -50,6 +53,7 @@ export function HomeEntry({
   visit, childId, animateRegistrationEntry = false, reduceMotion, logoutRetryAt, logoutFeedback, logoutFailure, logoutPending,
 }: HomeEntryProps) {
   const {
+    getGuardianSetup,
     client, receiveProtectedAuthResult, submitLogout, dismissLogoutFeedback, isHomeVisitCurrent, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry,
   } = useEntrySession();
   const [state, setState] = useState<HomeState>(loading);
@@ -65,27 +69,46 @@ export function HomeEntry({
   const registrationEntrancePending = useRef(animateRegistrationEntry);
   const logoutSeconds = useRetrySeconds(logoutRetryAt);
   const logoutButtonRef = useRef<View>(null);
+  const guardianButtonRef = useRef<View>(null);
   const [dismissed, setDismissed] = useState(false);
   const dialogOpen = !!logoutFeedback && !dismissed;
-  const blocked = !!logoutPending || dialogOpen;
-  const restoreFocusVisit = useRef<number | undefined>(undefined);
+  const guardian = getGuardianSetup?.(visit);
+  const setup = useSyncExternalStore(guardian?.subscribe ?? noSubscription, guardian?.getSnapshot ?? noSetup);
+  const blocked = !!logoutPending || dialogOpen || !!setup;
+  const restoreFocus = useRef<{ visit: number; button: 'logout' | 'guardian' } | null>(null);
 
-  // 복귀 후 홈 조회 중에는 버튼이 없다. 실제로 초점을 전달할 때까지 해당 방문의 요청을 유지한다.
+  useEffect(() => {
+    if (!guardian || !setup?.expiresAt || setup.busy || setup.issue === 'codeExpired') return;
+    const timer = setTimeout(guardian.syncTime, Math.max(0, setup.expiresAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [guardian, setup?.busy, setup?.expiresAt, setup?.issue]);
+
+  // 홈 재조회 동안에는 버튼이 없다. 같은 방문에서 마지막으로 닫은 창의 진입점만 복원한다.
   useLayoutEffect(() => {
-    const target = logoutButtonRef.current;
-    if (blocked || restoreFocusVisit.current !== visit || !target || !isHomeVisitCurrent(visit)) return;
+    const pending = restoreFocus.current;
+    if (!pending) return;
+    const guardianFocus = pending.button === 'guardian';
+    if (blocked || pending.visit !== visit || !isHomeVisitCurrent(visit)
+      || (guardianFocus && (destination || returnPhase || !childId))) {
+      restoreFocus.current = null;
+      return;
+    }
+    const button = guardianFocus ? guardianButtonRef : logoutButtonRef;
+    const target = button.current;
+    if (!target) return;
     const frame = requestAnimationFrame(() => {
-      if (logoutButtonRef.current !== target || !isHomeVisitCurrent(visit)) return;
-      target.focus?.();
+      if (restoreFocus.current !== pending) return;
+      restoreFocus.current = null;
+      if (button.current !== target || !isHomeVisitCurrent(visit) || guardian?.getSnapshot()) return;
+      if (!guardianFocus) target.focus?.();
       AccessibilityInfo.sendAccessibilityEvent(target, 'focus');
-      restoreFocusVisit.current = undefined;
     });
     return () => cancelAnimationFrame(frame);
   });
 
   function dismiss() {
     if (!dialogOpen || !isHomeVisitCurrent(visit)) return;
-    restoreFocusVisit.current = visit;
+    restoreFocus.current = { visit, button: 'logout' };
     setDismissed(true);
     // 로그아웃으로 중단된 홈 조회만 정리한다. 복귀하면서 새로 시작한 조회는 보존한다.
     if (!request.current) {
@@ -238,12 +261,14 @@ export function HomeEntry({
   }, [backToHome, blocked, conversation, destination, returnPhase]);
 
   function open(next: HomeDestination) {
-    if (blocked || returnPhase || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
+    if (blocked || guardian?.getSnapshot() || returnPhase || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
+    restoreFocus.current = null;
     opened.current = true;
     setDestination(next);
   }
 
   function openConversation() {
+    if (guardian?.getSnapshot()) return;
     if (!childId || state.kind !== 'ready' || state.talkUntil === undefined || monotonicNow() >= state.talkUntil) return;
     if (blocked || returnPhase || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
     if (getConversationScope) {
@@ -257,8 +282,19 @@ export function HomeEntry({
       : { route: HOME_DESTINATIONS.conversation, childId, intent: 'start' });
   }
 
+  function closeGuardian(confirm = false) {
+    if (!guardian || !setup || guardian.getSnapshot() !== setup) return;
+    if (confirm) guardian.confirm();
+    else guardian.close();
+    if (!guardian.getSnapshot() && isHomeVisitCurrent(visit)) {
+      restoreFocus.current = { visit, button: 'guardian' };
+      void load();
+    }
+  }
+
   function logout() {
     if (blocked || returnPhase || logoutSeconds || !isHomeVisitCurrent(visit)) return;
+    restoreFocus.current = null;
     setDismissed(false);
     void submitLogout();
   }
@@ -287,8 +323,8 @@ export function HomeEntry({
   };
 
   return <View style={styles.screen}>
-    <View style={styles.screen} pointerEvents={dialogOpen ? 'none' : 'auto'} accessibilityElementsHidden={dialogOpen}
-      importantForAccessibility={dialogOpen ? 'no-hide-descendants' : 'auto'}>
+    <View style={styles.screen} pointerEvents={blocked ? 'none' : 'auto'} accessibilityElementsHidden={blocked}
+      importantForAccessibility={blocked ? 'no-hide-descendants' : 'auto'}>
       {(destination && !renderConversation) || !childId
         ? <ScrollView bounces={false} style={styles.screen} contentContainerStyle={styles.container}>
           {destination ? <HomeDestinationPreview destination={destination} onBack={() => backToHome()} /> : <>
@@ -301,10 +337,17 @@ export function HomeEntry({
         : <HomeScreen renderConversation={renderConversation} {...display} {...logoutProps} reduceMotion={reduceMotion} onTalk={openConversation}
           onReturnComplete={returnPhase === 'manual' || returnPhase === 'farewell' ? finishReturn : undefined}
           returningFromFarewell={returnPhase === 'farewell'} waitingForHome={returnPhase === 'waiting'}
-          onGuardian={() => open({ route: HOME_DESTINATIONS.guardian, childId })}
+          guardianButtonRef={guardianButtonRef} onGuardian={() => {
+            if (blocked || opened.current || returnPhase || request.current) return;
+            restoreFocus.current = null;
+            guardian?.open();
+          }}
           onRefresh={() => { if (!blocked && !returnPhase) void load('refresh'); }} />}
     </View>
     {dialogOpen && <HomeLogoutDialog kind={logoutFailure ?? 'failed'} onDismiss={dismiss} />}
+    {guardian && setup && !dialogOpen && <GuardianSetupView {...setup} issue={setup.issue}
+      onCodeChange={guardian.changeCode} onIssue={guardian.issue} onVerify={guardian.verify}
+      onSave={guardian.save} onClose={() => closeGuardian()} onConfirm={() => closeGuardian(true)} />}
   </View>;
 }
 
