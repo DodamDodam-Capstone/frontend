@@ -48,7 +48,9 @@ export function isKstDateTime(value: unknown): value is string {
   return Number.isFinite(time) && new Date(time).toISOString() === localTime;
 }
 
-export function isAccountView(value: unknown): value is { accountId: string; childId: string | null; email: string; hasPin: boolean } {
+export function isAccountView(value: unknown): value is {
+  accountId: string; childId: string | null; email: string; hasPin: boolean; guardianUnlockedUntil: string | null;
+} {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const { accountId, email: address, childId, hasPin, guardianUnlockedUntil } = value as Record<string, unknown>;
   return Object.keys(value).length === 5 && isUuid(accountId) && isAccountEmail(address) && typeof hasPin === 'boolean'

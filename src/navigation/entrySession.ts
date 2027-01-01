@@ -5,6 +5,7 @@ import type { LoginFeedback } from '../auth/emailLogin';
 import type { ChildCharacter, ChildDraft } from '../childRegistration/childRegistrationData';
 import type { ConversationScope, ConversationVisit } from '../conversation/conversationController';
 import type { GuardianSetup } from '../guardian/guardianSetup';
+import type { GuardianAccess } from '../guardian/guardianAccess';
 import type { RegistrationFeedback } from './entryController';
 
 type EntrySession = {
@@ -14,6 +15,7 @@ type EntrySession = {
   takeConversationReturn?: (visit: number) => ConversationVisit | undefined;
   isHomeVisitCurrent: (visit: number) => boolean;
   getGuardianSetup?: (visit: number) => GuardianSetup | undefined;
+  getGuardianAccess?: (visit: number, childId: string) => GuardianAccess | undefined;
   // undefined는 정상 진입, null은 기한을 받지 못한 429다.
   getHomeRetryAt: (visit: number) => number | null | undefined;
   rememberHomeRetry: (visit: number, retryAt: number | null | undefined) => void;

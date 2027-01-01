@@ -212,6 +212,14 @@ export function createGuardianSetup(client: ApiClient, options: Options) {
   }
 
   return {
+    hasPin: () => hasPin,
+    clearAuthorization() {
+      const saved = limits();
+      revision++;
+      flow.reset();
+      applyLimits(saved);
+      update(null);
+    },
     getSnapshot: () => state,
     subscribe(listener: () => void) {
       listeners.add(listener);

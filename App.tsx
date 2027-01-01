@@ -84,6 +84,7 @@ export default function App() {
         receiveProtectedAuthResult: controller.receiveProtectedAuthResult,
         isHomeVisitCurrent: controller.isHomeVisitCurrent,
         getGuardianSetup: controller.getGuardianSetup,
+        getGuardianAccess: controller.getGuardianAccess,
         getConversationScope: controller.getConversationScope,
         takeConversationReturn: controller.takeConversationReturn,
         getHomeRetryAt: controller.getHomeRetryAt,
