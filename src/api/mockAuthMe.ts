@@ -22,6 +22,8 @@ function turnPreview(index: number): TurnPreview | undefined {
 }
 
 type MockChild = ChildRegistrationInput & { childId: string; createdAt: string };
+const guardianWindow = 15 * 60_000;
+const kstSeconds = (epoch: number) => new Date(epoch + 9 * 3600_000).toISOString().slice(0, 19) + '+09:00';
 
 function readProfile(body: BodyInit | undefined) {
   try {
@@ -36,20 +38,45 @@ function readProfile(body: BodyInit | undefined) {
   }
 }
 
-export function registerExampleHandlers(scenario: ExampleScenario): ExampleTransport {
+// 세션별 권한과 별개로 같은 합성 계정에서만 재사용한다. 운영 검증과 제한 판정은 서버가 맡는다.
+export function createMockGuardianAccount() {
+  let verifier: { namespace: string; value: string } | undefined;
+  let mistakes: number[] = [];
+  let blockedUntil = 0;
+  return {
+    hasPin: () => !!verifier,
+    set(pin: string) {
+      const namespace = uuid.v4();
+      verifier = { namespace, value: uuid.v5(pin, namespace) };
+    },
+    check(pin: string, now: number) {
+      if (!verifier) return 'missing';
+      if (now < blockedUntil) return Math.ceil((blockedUntil - now) / 1000);
+      if (uuid.v5(pin, verifier.namespace) === verifier.value) return 'accepted';
+      mistakes = mistakes.filter(at => at > now - guardianWindow);
+      mistakes.push(now);
+      if (mistakes.length < 5) return 'invalid';
+      blockedUntil = now + guardianWindow;
+      return guardianWindow / 1000;
+    },
+  };
+}
+
+export function registerExampleHandlers(scenario: ExampleScenario, guardian = createMockGuardianAccount()): ExampleTransport {
   let active: { key: string; turns: MockTurn[]; data: { conversationId: string; status: 'ACTIVE'; serviceDate: string;
     startedAt: string; scheduledEndAt: string } } | undefined;
   // 종료 영수증이 만료돼도 이 Mock 세션에서는 시작 UUID의 재사용을 막는다. 발화·파일은 보관하지 않는다.
   const endedStartKeys = new Set<string>();
   const endings = new Map<string, { endedAt: number; summaryStatus: 'EMPTY' | 'PENDING'; pendingStartKey?: string }>();
   let signedIn = scenario !== 'signedOut';
-  let hasPin = false;
+  let unlockedUntil = 0;
   let verification: { id: string; expiresAt: number; mistakes: number; token?: string } | undefined;
   let registered: MockChild | undefined = scenario === 'childRegistered' ? {
     childId: MOCK_CHILD_ID, name: '도담친구', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE',
     characterId: CHILD_CHARACTERS[0].id, interests: [], createdAt: '2026-10-02T09:00:00+09:00',
   } : undefined;
   return async ({ method, path, body }) => {
+    const hasPin = guardian.hasPin();
     const requestId = '22222222-2222-4222-8222-222222222222';
     const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Request-ID': requestId };
     const json = (status: number, value: unknown, extra?: Record<string, string>) => new Response(JSON.stringify(value), {
@@ -65,13 +92,22 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
     if (method === 'POST' && path === '/auth/logout') {
       if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
       signedIn = false;
+      unlockedUntil = 0;
       verification = undefined;
       active = undefined;
       endings.clear();
       endedStartKeys.clear();
       return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Request-ID': requestId } });
     }
+    if (method === 'POST' && path === '/guardian/lock') {
+      if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
+      if (body !== undefined) return error(400, 'VALIDATION_FAILED');
+      unlockedUntil = 0;
+      verification = undefined;
+      return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Request-ID': requestId } });
+    }
     if (method === 'POST' && (path === '/auth/email-verifications' || path === '/auth/email-verifications/verify'
+      || path === '/guardian/unlock'
       || path === '/guardian/pin')) {
       if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
       const invalid = () => error(400, 'VALIDATION_FAILED');
@@ -83,6 +119,16 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
       } catch { return invalid(); }
       // 합성 발급 건과 설정 여부만 보관한다. 검증용 시간은 실제 응답 기한과 무관하다.
       const now = Date.now();
+      if (path === '/guardian/unlock') {
+        if (Object.keys(input).length !== 1 || typeof input.pin !== 'string' || !/^[0-9]{4}$/.test(input.pin)) return invalid();
+        const result = guardian.check(input.pin, now);
+        if (result === 'missing') return error(409, 'PIN_NOT_SET');
+        if (result === 'invalid') return error(400, 'PIN_INVALID');
+        if (typeof result === 'number') return json(429,
+          { error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED', requestId, fields: [] } }, { 'Retry-After': String(result) });
+        unlockedUntil = Math.floor(now / 1000) * 1000 + 30 * 60_000;
+        return json(200, { data: { guardianUnlockedUntil: kstSeconds(unlockedUntil) } });
+      }
       const until = now + 5 * 60_000;
       const deadline = new Date(until + 9 * 3600_000).toISOString().replace('Z', '+09:00');
       if (path === '/auth/email-verifications') {
@@ -119,7 +165,7 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
         return error(400, 'VERIFICATION_INVALID');
       }
       verification = undefined;
-      hasPin = true;
+      guardian.set(input.pin);
       return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Request-ID': requestId } });
     }
     if (method === 'POST' && path === '/children') {
@@ -303,7 +349,7 @@ export function registerExampleHandlers(scenario: ExampleScenario): ExampleTrans
         email: 'guardian@example.com',
         childId: registered?.childId ?? null,
         hasPin,
-        guardianUnlockedUntil: null,
+        guardianUnlockedUntil: unlockedUntil > Date.now() ? kstSeconds(unlockedUntil) : null,
       } }
       : { error: { code: 'AUTHENTICATION_REQUIRED', message: 'Authentication required', requestId, fields: [] } };
 

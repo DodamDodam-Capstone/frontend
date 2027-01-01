@@ -11,6 +11,7 @@ import type { ConversationVisit } from '../conversation/conversationController';
 import { ConversationEntry } from '../conversation/ConversationEntry';
 import type { ConversationLayout } from '../conversation/ui/useConversationEntrance';
 import { GuardianSetupView } from '../guardian/ui/GuardianSetupView';
+import { GuardianAccessView } from '../guardian/ui/GuardianAccessView';
 import { useEntrySession } from '../navigation/entrySession';
 import { HOME_DESTINATIONS, type HomeDestination } from '../navigation/routes';
 import { colors, typography } from '../theme/tokens';
@@ -41,6 +42,7 @@ const noSubscription = () => () => {};
 type HomeEntryProps = {
   visit: number;
   childId?: string;
+  openGuardianOnEntry?: boolean;
   animateRegistrationEntry?: boolean;
   reduceMotion: boolean;
   logoutRetryAt?: number;
@@ -50,10 +52,10 @@ type HomeEntryProps = {
 };
 
 export function HomeEntry({
-  visit, childId, animateRegistrationEntry = false, reduceMotion, logoutRetryAt, logoutFeedback, logoutFailure, logoutPending,
+  visit, childId, openGuardianOnEntry, animateRegistrationEntry = false, reduceMotion, logoutRetryAt, logoutFeedback, logoutFailure, logoutPending,
 }: HomeEntryProps) {
   const {
-    getGuardianSetup,
+    getGuardianSetup, getGuardianAccess,
     client, receiveProtectedAuthResult, submitLogout, dismissLogoutFeedback, isHomeVisitCurrent, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry,
   } = useEntrySession();
   const [state, setState] = useState<HomeState>(loading);
@@ -74,8 +76,14 @@ export function HomeEntry({
   const dialogOpen = !!logoutFeedback && !dismissed;
   const guardian = getGuardianSetup?.(visit);
   const setup = useSyncExternalStore(guardian?.subscribe ?? noSubscription, guardian?.getSnapshot ?? noSetup);
-  const blocked = !!logoutPending || dialogOpen || !!setup;
+  const access = childId ? getGuardianAccess?.(visit, childId) : undefined;
+  const gate = useSyncExternalStore(access?.subscribe ?? noSubscription, access?.getSnapshot ?? noSetup);
+  const blocked = !!logoutPending || dialogOpen || !!setup || !!gate;
   const restoreFocus = useRef<{ visit: number; button: 'logout' | 'guardian' } | null>(null);
+
+  useLayoutEffect(() => {
+    if (openGuardianOnEntry && !dialogOpen) access?.open();
+  }, [openGuardianOnEntry, access, dialogOpen]);
 
   useEffect(() => {
     if (!guardian || !setup?.expiresAt || setup.busy || setup.issue === 'codeExpired') return;
@@ -99,7 +107,7 @@ export function HomeEntry({
     const frame = requestAnimationFrame(() => {
       if (restoreFocus.current !== pending) return;
       restoreFocus.current = null;
-      if (button.current !== target || !isHomeVisitCurrent(visit) || guardian?.getSnapshot()) return;
+      if (button.current !== target || !isHomeVisitCurrent(visit) || guardian?.getSnapshot() || access?.getSnapshot()) return;
       if (!guardianFocus) target.focus?.();
       AccessibilityInfo.sendAccessibilityEvent(target, 'focus');
     });
@@ -261,14 +269,19 @@ export function HomeEntry({
   }, [backToHome, blocked, conversation, destination, returnPhase]);
 
   function open(next: HomeDestination) {
-    if (blocked || guardian?.getSnapshot() || returnPhase || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
+    if (blocked || guardian?.getSnapshot() || access?.getSnapshot() || returnPhase || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
     restoreFocus.current = null;
+    if (next.route === HOME_DESTINATIONS.guardian) {
+      if (access) access.open();
+      else if (!getGuardianAccess) guardian?.open();
+      return;
+    }
     opened.current = true;
     setDestination(next);
   }
 
   function openConversation() {
-    if (guardian?.getSnapshot()) return;
+    if (guardian?.getSnapshot() || access?.getSnapshot()) return;
     if (!childId || state.kind !== 'ready' || state.talkUntil === undefined || monotonicNow() >= state.talkUntil) return;
     if (blocked || returnPhase || opened.current || request.current || !isHomeVisitCurrent(visit)) return;
     if (getConversationScope) {
@@ -287,6 +300,15 @@ export function HomeEntry({
     if (confirm) guardian.confirm();
     else guardian.close();
     if (!guardian.getSnapshot() && isHomeVisitCurrent(visit)) {
+      restoreFocus.current = { visit, button: 'guardian' };
+      void load();
+    }
+  }
+
+  async function accessAction(action: () => void | Promise<void>) {
+    if (!access || !gate || access.getSnapshot() !== gate) return;
+    await action();
+    if (!access.getSnapshot() && !guardian?.getSnapshot() && isHomeVisitCurrent(visit)) {
       restoreFocus.current = { visit, button: 'guardian' };
       void load();
     }
@@ -337,17 +359,17 @@ export function HomeEntry({
         : <HomeScreen renderConversation={renderConversation} {...display} {...logoutProps} reduceMotion={reduceMotion} onTalk={openConversation}
           onReturnComplete={returnPhase === 'manual' || returnPhase === 'farewell' ? finishReturn : undefined}
           returningFromFarewell={returnPhase === 'farewell'} waitingForHome={returnPhase === 'waiting'}
-          guardianButtonRef={guardianButtonRef} onGuardian={() => {
-            if (blocked || opened.current || returnPhase || request.current) return;
-            restoreFocus.current = null;
-            guardian?.open();
-          }}
+          guardianButtonRef={guardianButtonRef} onGuardian={() => open({ route: HOME_DESTINATIONS.guardian, childId })}
           onRefresh={() => { if (!blocked && !returnPhase) void load('refresh'); }} />}
     </View>
     {dialogOpen && <HomeLogoutDialog kind={logoutFailure ?? 'failed'} onDismiss={dismiss} />}
     {guardian && setup && !dialogOpen && <GuardianSetupView {...setup} issue={setup.issue}
       onCodeChange={guardian.changeCode} onIssue={guardian.issue} onVerify={guardian.verify}
       onSave={guardian.save} onClose={() => closeGuardian()} onConfirm={() => closeGuardian(true)} />}
+    {access && gate && !dialogOpen && <GuardianAccessView {...gate}
+      onSubmit={pin => { void accessAction(() => access.submit(pin)); }}
+      onClose={() => { void accessAction(access.close); }} onConfirm={() => { void accessAction(access.confirm); }}
+      onLock={() => { void accessAction(access.lock); }} />}
   </View>;
 }
 

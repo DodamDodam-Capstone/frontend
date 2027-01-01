@@ -41,6 +41,7 @@ const verify = issue + '/verify';
 const save = '/guardian/pin';
 const logout = '/auth/logout';
 const success = '보호자 PIN을 설정했어요';
+const checkPin = '보호자 PIN을 입력해 주세요';
 const alreadySet = '보호자 PIN이 이미 설정되어 있어요';
 const inboxHint = /스팸함/;
 const reissueHint = /인증번호 재전송.*눌러/;
@@ -225,9 +226,10 @@ test('메일 앱 복귀 후 같은 세션에서 선행 0을 보존하고 불일�
   await tap('확인');
   expect(screen.getByText('함께한 시간')).toBeVisible();
   await tap('보호자 모드');
-  expect(screen.getByText(alreadySet)).toBeVisible();
+  expect(screen.getByText(checkPin)).toBeVisible();
   expect(screen.queryByRole('button', { name: '인증번호 받기', ...hidden })).toBeNull();
-  expect(screen.queryByRole('button', { name: '0', ...hidden })).toBeNull();
+  expect(button('0')).toBeEnabled();
+  expect(screen.queryByText('대화 기록', hidden)).toBeNull();
   api.expectRequests(issue, verify, save);
 });
 
@@ -519,7 +521,7 @@ test.each(['계정 교체', '로그인 만료', '이미 설정됨'])('메일 앱
   if (mode === '로그인 만료') expect(screen.getByRole('header', { name: '보호자 로그인' })).toBeVisible();
   else {
     await tap('보호자 모드');
-    if (mode === '이미 설정됨') expect(screen.getByText(alreadySet)).toBeVisible();
+    if (mode === '이미 설정됨') expect(screen.getByText(checkPin)).toBeVisible();
     else expect(button('인증번호 받기')).toBeEnabled();
   }
   api.expectRequests(issue);
@@ -580,9 +582,10 @@ test('저장 응답 유실 후 홈에서 다시 확인한 설정 상태를 따�
   await tap('홈으로');
   expect(api.me).toHaveBeenCalledTimes(2);
   await tap('보호자 모드');
-  expect(screen.getByText(alreadySet)).toBeVisible();
+  expect(screen.getByText(checkPin)).toBeVisible();
   expect(screen.queryByRole('button', { name: '인증번호 받기', ...hidden })).toBeNull();
-  expect(screen.queryByRole('button', { name: '0', ...hidden })).toBeNull();
+  expect(button('0')).toBeEnabled();
+  expect(screen.queryByText('대화 기록', hidden)).toBeNull();
   api.expectRequests(issue, verify, save);
 });
 
@@ -599,7 +602,7 @@ test.each([401, 409])('저장 시 %s 응답은 PIN 입력을 폐기하고 잠금
     api.me.mockResolvedValueOnce(json({ data: { ...account, hasPin: true } }));
     await tap('확인');
     await tap('보호자 모드');
-    expect(screen.getByText(alreadySet)).toBeVisible();
+    expect(screen.getByText(checkPin)).toBeVisible();
   }
   api.expectRequests(issue, verify, save);
 });
@@ -640,9 +643,10 @@ test('DEV Mock의 합성 메일 번호로 설정한 후 홈과 앱에 다시 진
   await change('background');
   await change('active');
   await tap('보호자 모드');
-  expect(screen.getByText(alreadySet)).toBeVisible();
+  expect(screen.getByText(checkPin)).toBeVisible();
   expect(screen.queryByRole('button', { name: '인증번호 받기', ...hidden })).toBeNull();
-  expect(screen.queryByRole('button', { name: '0', ...hidden })).toBeNull();
+  expect(button('0')).toBeEnabled();
+  expect(screen.queryByText('대화 기록', hidden)).toBeNull();
   expect(posts).toEqual([issue, verify, save]);
   expect(fetch).not.toHaveBeenCalled();
   expect(AsyncStorage.setItem).not.toHaveBeenCalled();

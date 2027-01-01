@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { AccessibilityInfo, Pressable, ScrollView, StyleSheet, type Text, useWindowDimensions, View } from 'react-native';
 
 import { AppText } from '../../components/AppText';
+import { LoadingDots } from '../../components/AuthMotion';
 import { colors, fonts } from '../../theme/tokens';
 
 type PinFormProps = {
@@ -11,6 +12,7 @@ type PinFormProps = {
   error?: string;
   onEdit?: () => void;
   busy: boolean;
+  access?: 'input' | 'checking' | 'limited';
   onClose: () => void;
   onComplete: (pin: string) => void;
 };
@@ -18,7 +20,7 @@ type PinFormProps = {
 const rows = [['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9'], ['', '0', 'delete']];
 
 // 입력 값은 폼 안에서만 조합하고, 표시·접근성에는 자릿수만 전달한다.
-export function GuardianPinForm({ title, description, error, busy, onClose, onComplete, onEdit }: PinFormProps) {
+export function GuardianPinForm({ title, description, error, busy, access, onClose, onComplete, onEdit }: PinFormProps) {
   const draft = useRef('');
   const [count, setCount] = useState(0);
   const header = useRef<Text>(null);
@@ -26,17 +28,21 @@ export function GuardianPinForm({ title, description, error, busy, onClose, onCo
   const scroll = useRef<ScrollView>(null);
   const { fontScale, width } = useWindowDimensions();
   const large = fontScale > 1.3 || width < 430;
+  const checking = access === 'checking';
+  // 확인 중에는 원문을 비운 뒤에도 네 점만 유지한다.
+  const filled = checking ? 4 : count;
+  const hasError = !!error;
 
   useLayoutEffect(() => () => { draft.current = ''; }, []);
   useLayoutEffect(() => {
-    if (!error && draft.current) return;
+    if (!hasError && draft.current) return;
     scroll.current?.scrollTo({ y: 0, animated: false });
     const frame = requestAnimationFrame(() => {
-      const target = error ? warning.current : header.current;
+      const target = hasError || checking ? warning.current : header.current;
       if (target) AccessibilityInfo.sendAccessibilityEvent(target, 'focus');
     });
     return () => cancelAnimationFrame(frame);
-  }, [title, error]);
+  }, [title, hasError, checking]);
 
   function enter(key: string) {
     if (busy) return;
@@ -52,23 +58,27 @@ export function GuardianPinForm({ title, description, error, busy, onClose, onCo
     }
   }
 
-  const invalid = !!error && count === 0;
+  const invalid = hasError && count === 0;
   return <ScrollView ref={scroll} bounces={false} style={styles.card} contentContainerStyle={styles.body}>
     <Image source={require('./assets/pin-lock.svg')} accessible={false} style={styles.lock} />
-    <AppText ref={header} accessibilityRole="header" style={styles.title}>{title}</AppText>
+    <AppText ref={header} accessibilityRole="header" style={[styles.title, access && large && styles.largeTitle]}>{title}</AppText>
     <View style={[styles.description, large && styles.largeDescription]}>
+      {checking && <View aria-hidden style={styles.checking}><LoadingDots /></View>}
       {invalid && <Image source={require('./assets/pin-error.svg')} accessible={false} style={styles.icon} />}
-      <AppText ref={warning} accessibilityRole={invalid ? 'alert' : undefined}
+      <AppText ref={warning} accessibilityRole={checking ? 'progressbar' : invalid && !busy ? 'alert' : undefined}
+        accessibilityState={{ busy: checking }}
         style={[styles.subtitle, invalid && styles.error]}>{invalid ? error : description}</AppText>
     </View>
-    <View accessible accessibilityLabel={`PIN 4자리 중 ${count}자리 입력`} accessibilityLiveRegion="polite" style={styles.dots}>
-      {[0, 1, 2, 3].map(i => <View key={i} style={[styles.dot, i < count && styles.filled, invalid && styles.invalid]} />)}
+    <View accessible accessibilityLabel={`PIN 4자리 중 ${filled}자리 입력`} accessibilityLiveRegion="polite"
+      style={[styles.dots, large && access && styles.largeDots]}>
+      {[0, 1, 2, 3].map(i => <View key={i} style={[styles.dot, i < filled && styles.filled,
+        invalid && access !== 'limited' && styles.invalid]} />)}
     </View>
-    <Pressable accessibilityRole="button" accessibilityLabel="닫기" disabled={busy} onPress={onClose}
+    <Pressable accessibilityRole="button" accessibilityLabel="닫기" disabled={busy && !access} onPress={onClose}
       style={({ pressed }) => [styles.close, pressed && styles.pressed]}>
       <Image source={require('./assets/close.svg')} accessible={false} style={styles.closeIcon} />
     </Pressable>
-    <View style={styles.pad}>
+    <View style={[styles.pad, busy && access && styles.dimmed]}>
       {rows.map(row => <View key={row[1]} style={styles.row}>
         {row.map(key => !key ? <View key="blank" style={styles.key} /> :
           <Pressable key={key} accessibilityRole="button" accessibilityLabel={key === 'delete' ? '한 자리 지우기' : key}
@@ -117,6 +127,10 @@ const styles = StyleSheet.create({
     fontSize: 26, lineHeight: 36, letterSpacing: -0.98, textAlign: 'center' },
   description: { marginTop: 7, paddingHorizontal: 16, flexDirection: 'row', gap: 6, alignItems: 'center', justifyContent: 'center' },
   largeDescription: { minHeight: 72 },
+  largeTitle: { maxWidth: 350 },
+  largeDots: { marginTop: 24 },
+  checking: { width: 30, alignItems: 'center', transform: [{ scale: 0.44 }] },
+  dimmed: { opacity: 0.44 },
   subtitle: { flexShrink: 1, color: '#75604C', fontFamily: fonts.bold, fontSize: 16,
     lineHeight: 24, letterSpacing: -0.28, textAlign: 'center' },
   icon: { width: 16, height: 16 },

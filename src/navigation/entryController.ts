@@ -11,6 +11,9 @@ import { requestChildRegistration, requestRegisteredChild } from '../childRegist
 import { checkPendingVoicePermission, clearVoice } from '../conversation/voiceController';
 import { retainPendingLimit, type ConversationReturn, type ConversationScope, type ConversationVisit } from '../conversation/conversationController';
 import { createGuardianSetup, maskedEmail, type GuardianReturn, type GuardianSetup } from '../guardian/guardianSetup';
+import { guardianDeadline } from '../guardian/accessRequest';
+import { guardianLockPending } from '../guardian/guardianLock';
+import { createGuardianAccess, type AccessReturn, type GuardianAccess } from '../guardian/guardianAccess';
 import { ROUTES, type RoutePath } from './routes';
 
 type EntryError = {
@@ -29,7 +32,7 @@ type RegistrationWrite = {
   rejection?: RegistrationFeedback & { retryAt?: number };
 };
 type EntryRoute = { kind: 'route'; route: RoutePath; child?: HomeIdentity; accountId?: string;
-  guardian?: { email: string; hasPin: boolean } };
+  guardian?: { email: string; hasPin: boolean; unlockedUntil?: number } };
 type RegistrationCheck = {
   accountId: string;
   phase: RegistrationPhase;
@@ -69,12 +72,12 @@ export type EntrySnapshot = { kind: 'loading' } | EntryVisit | EntryError;
 
 const loading = { kind: 'loading' } as const;
 const jsonResponse = { kind: 'json', statuses: [200] } as const;
-function routeForAccount(value: unknown): EntryRoute | undefined {
+function routeForAccount(value: unknown, receivedAt: number, date: string | null, sentAt: number): EntryRoute | undefined {
   if (!isAccountView(value)) return;
   const accountId = value.accountId.toLowerCase();
   if (value.childId === null) return { kind: 'route', route: ROUTES.childRegistration, accountId };
   return { kind: 'route', route: ROUTES.home, accountId, child: { accountId, childId: value.childId.toLowerCase() },
-    guardian: { email: maskedEmail(value.email), hasPin: value.hasPin } };
+    guardian: { email: maskedEmail(value.email), hasPin: value.hasPin, unlockedUntil: guardianDeadline(value.guardianUnlockedUntil, receivedAt, date, sentAt) } };
 }
 
 function rateLimit(decision: RecoveryDecision, receivedAt: number): EntryError | undefined {
@@ -119,7 +122,8 @@ export function createEntryController(
   let conversation: (HomeIdentity & ConversationScope & { returnIntent?: ConversationReturn }) | undefined;
   let homeIdentity: HomeIdentity | undefined;
   let guardian: GuardianSetup | undefined;
-  let guardianReturn: (HomeIdentity & GuardianReturn) | undefined;
+  let access: GuardianAccess | undefined;
+  let guardianReturn: (HomeIdentity & GuardianReturn & { access?: AccessReturn }) | undefined;
   let homeRetry: (HomeIdentity & { retryAt: number | null }) | undefined;
   let loginPending = false;
   let loginRetryAt = 0;
@@ -277,7 +281,9 @@ export function createEntryController(
     if (guardian && homeIdentity) {
       const checkpoint = guardian.detach();
       // 로그아웃 시도만으로 제한을 지우지 않는다. 성공·만료는 confirmSignedOut에서 폐기한다.
-      guardianReturn = mounted ? { ...homeIdentity, ...checkpoint } : undefined;
+      const returning = access?.detach();
+      guardianReturn = mounted ? { ...homeIdentity, ...checkpoint, access: returning } : undefined;
+      access = undefined;
       guardian = undefined;
     }
     homeIdentity = next.kind === 'route' ? next.child : undefined;
@@ -286,8 +292,10 @@ export function createEntryController(
         const owner = visit + 1;
         const previous = guardianReturn?.accountId === homeIdentity.accountId
           && guardianReturn.childId === homeIdentity.childId ? guardianReturn : undefined;
-        guardian = createGuardianSetup(client, { ...next.guardian, previous, current: () => isHomeVisitCurrent(owner),
-          receiveProtectedAuthResult, refresh });
+        const controls = { current: () => isHomeVisitCurrent(owner), receiveProtectedAuthResult, refresh };
+        guardian = createGuardianSetup(client, { ...next.guardian, previous, ...controls });
+        access = createGuardianAccess(client, { ...controls, setup: guardian, previous: previous?.access,
+          unlockedUntil: next.guardian.unlockedUntil });
       }
       guardianReturn = undefined;
     }
@@ -302,7 +310,9 @@ export function createEntryController(
 
   function setSnapshot(next: EntrySnapshot) {
     if (snapshot === next) return;
+    const entering = next.kind === 'route' && (snapshot.kind !== 'route' || next.visit !== snapshot.visit);
     snapshot = next;
+    if (entering) access?.restore();
     for (const listener of listeners) listener();
   }
 
@@ -411,6 +421,7 @@ export function createEntryController(
   }
 
   async function checkAccount(attempt: EntryAttempt) {
+    const sentAt = Date.now();
     const result = await client.request({ method: 'GET', path: '/auth/me', signal: attempt.aborter.signal });
     if (!isCurrentAttempt(attempt)) return;
     if (result.kind === 'stale_response' || (result.kind === 'not_sent' && result.reason !== 'invalid_request')) {
@@ -432,7 +443,13 @@ export function createEntryController(
           attempt.expired = receiveExpiry(result.context);
           return;
         }
-        const route = parsed.kind === 'json' ? routeForAccount(parsed.data) : undefined;
+        const route = parsed.kind === 'json' ? routeForAccount(parsed.data, receivedAt, result.response.headers.get('Date'), sentAt) : undefined;
+        if (route?.guardian?.hasPin && route.guardian.unlockedUntil !== undefined && route.guardian.unlockedUntil > Date.now()) {
+          const returning = guardianReturn?.accountId === route.accountId && guardianReturn?.childId === route.child?.childId
+            && guardianReturn?.access?.resume === 'records';
+          if (!returning && await guardianLockPending()) route.guardian.unlockedUntil = undefined;
+          if (!isCurrentAttempt(attempt)) return;
+        }
         if (route && attempt.registrationAccountId && route.accountId !== attempt.registrationAccountId) {
           registrationDraft = undefined;
           if (registrationCheck) registrationCheck.write = undefined;
@@ -647,7 +664,7 @@ export function createEntryController(
   }
 
   async function submitLogout(): Promise<void> {
-    if (!mounted || suspended || logoutPending || loginPending || guardian?.getSnapshot() || !isForegroundGeneration()
+    if (!mounted || suspended || logoutPending || loginPending || guardian?.getSnapshot() || access?.getSnapshot() || !isForegroundGeneration()
       || snapshot.kind !== 'route' || snapshot.route === ROUTES.login || logoutRetryAt > Date.now()) return;
     const submittedVisit = snapshot.visit;
     const submittedMount = mountId;
@@ -742,6 +759,8 @@ export function createEntryController(
   }
 
   function discardGuardian() {
+    access?.detach();
+    access = undefined;
     guardian?.detach();
     guardian = undefined;
     guardianReturn = undefined;
@@ -749,6 +768,10 @@ export function createEntryController(
 
   function getGuardianSetup(visit: number) {
     if (isHomeVisitCurrent(visit)) return guardian;
+  }
+
+  function getGuardianAccess(visit: number, childId: string) {
+    if (isHomeVisitCurrent(visit) && homeIdentity?.childId === childId.toLowerCase()) return access;
   }
 
   function isHomeVisitCurrent(visit: number): boolean {
@@ -951,7 +974,7 @@ export function createEntryController(
     },
     start, completeOnboarding, suspend, resume, reenterTask, refresh, retry, stop, receiveProtectedAuthResult, submitLogin, submitLogout, dismissLogoutFeedback, retryLogoutCsrf,
     registration: { readRegistrationDraft, saveRegistrationDraft, continueRegistration, dismissLogoutFeedback },
-    openSignup, closeSignup, isHomeVisitCurrent, getGuardianSetup, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
+    openSignup, closeSignup, isHomeVisitCurrent, getGuardianSetup, getGuardianAccess, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
   };
 }
 

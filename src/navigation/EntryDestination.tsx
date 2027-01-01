@@ -6,13 +6,13 @@ import { HomeEntry } from '../home/HomeEntry';
 import { useRetryWaiting } from '../components/useRetryWaiting';
 import type { RegistrationActions, RegistrationPhase } from './entryController';
 import { useEntrySession } from './entrySession';
-import { ROUTES, type RoutePath } from './routes';
+import { HOME_DESTINATIONS, ROUTES, type RoutePath } from './routes';
 
 export function EntryDestination({
   route, visit, childId, loginRetryAt, loginFeedback, loginBlocked, loginCsrfRecovery,
   logoutPending, logoutFailure, logoutRetryAt, logoutFeedback, registration, registrationCheck, registrationRetryAt, animateRegistrationEntry, reduceMotion, openSignup,
 }: {
-  route: RoutePath;
+  route: RoutePath | typeof HOME_DESTINATIONS.guardian;
   visit: number;
   childId?: string;
   loginRetryAt?: number;
@@ -42,7 +42,8 @@ export function EntryDestination({
       logoutDisabled={waiting} logoutFeedback={logoutFeedback} />;
   }
 
-  return <HomeEntry visit={visit} childId={childId} logoutPending={logoutPending} logoutFailure={logoutFailure}
+  return <HomeEntry visit={visit} childId={childId} openGuardianOnEntry={route === HOME_DESTINATIONS.guardian}
+    logoutPending={logoutPending} logoutFailure={logoutFailure}
     logoutRetryAt={logoutRetryAt} logoutFeedback={logoutFeedback}
     animateRegistrationEntry={animateRegistrationEntry} reduceMotion={reduceMotion} />;
 }

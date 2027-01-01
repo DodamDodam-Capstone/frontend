@@ -1,8 +1,8 @@
 import { afterEach, expect, it, jest } from '@jest/globals';
-import { registerExampleHandlers } from './mockAuthMe';
+import { createMockGuardianAccount, registerExampleHandlers } from './mockAuthMe';
 
-function fixture() {
-  const api = registerExampleHandlers('childRegistered');
+function fixture(account = createMockGuardianAccount()) {
+  const api = registerExampleHandlers('childRegistered', account);
   const post = (path: string, value: unknown) => api({ method: 'POST', path, body: JSON.stringify(value) });
   const save = (value: unknown) => post('/guardian/pin', value);
   async function issue() {
@@ -14,7 +14,10 @@ function fixture() {
     const verified = await verify(await issue(), '012345');
     return (await verified.json()).data.verificationToken as string;
   }
-  return { save, token, api, issue, verify };
+  const unlock = (pin: unknown) => post('/guardian/unlock', { pin });
+  const lock = () => api({ method: 'POST', path: '/guardian/lock' });
+  const me = async () => (await (await api({ method: 'GET', path: '/auth/me' })).json()).data;
+  return { save, token, api, issue, verify, unlock, lock, me };
 }
 
 async function rejected(response: Response, status: number, code: string) {
@@ -23,6 +26,66 @@ async function rejected(response: Response, status: number, code: string) {
 }
 
 afterEach(() => { jest.useRealTimers(); });
+
+it('설정한 PIN으로만 해제하며 30분·명시적 잠금·인증 철회를 구분한다', async () => {
+  jest.useFakeTimers();
+  jest.setSystemTime(new Date('2026-12-31T08:00:00+09:00'));
+  const { api, save, token, unlock, lock, me } = fixture();
+  await rejected(await unlock('0000'), 409, 'PIN_NOT_SET');
+  const revoked = await token();
+  expect((await lock()).status).toBe(204);
+  await rejected(await save({ pin: '0031', verificationToken: revoked }), 400, 'VERIFICATION_INVALID');
+  expect((await save({ pin: '0031', verificationToken: await token() })).status).toBe(204);
+  expect((await me()).guardianUnlockedUntil).toBeNull();
+  await rejected(await unlock(31), 400, 'VALIDATION_FAILED');
+  await rejected(await unlock('0032'), 400, 'PIN_INVALID');
+  const until = '2026-12-31T08:30:00+09:00';
+  expect(await (await unlock('0031')).json()).toEqual({ data: { guardianUnlockedUntil: until } });
+  expect((await me()).guardianUnlockedUntil).toBe(until);
+  jest.advanceTimersByTime(30 * 60_000);
+  expect((await me()).guardianUnlockedUntil).toBeNull();
+  expect((await unlock('0031')).status).toBe(200);
+  await rejected(await api({ method: 'POST', path: '/guardian/lock', body: '{}' }), 400, 'VALIDATION_FAILED');
+  expect((await lock()).status).toBe(204);
+  expect(await me()).toMatchObject({ hasPin: true, guardianUnlockedUntil: null });
+  await api({ method: 'POST', path: '/auth/logout' });
+  await rejected(await unlock('0031'), 401, 'AUTHENTICATION_REQUIRED');
+  await rejected(await lock(), 401, 'AUTHENTICATION_REQUIRED');
+});
+
+it('같은 합성 계정의 새 세션은 PIN과 오답만 유지하고 다른 계정과 권한을 공유하지 않는다', async () => {
+  const account = createMockGuardianAccount();
+  const first = fixture(account);
+  await first.save({ pin: '1234', verificationToken: await first.token() });
+  for (let i = 0; i < 4; i++) await rejected(await first.unlock('1111'), 400, 'PIN_INVALID');
+  expect((await first.unlock('1234')).status).toBe(200);
+  await first.api({ method: 'POST', path: '/auth/logout' });
+  const next = fixture(account);
+  expect(await next.me()).toMatchObject({ hasPin: true, guardianUnlockedUntil: null });
+  await rejected(await next.unlock('1111'), 429, 'RATE_LIMITED');
+  await rejected(await fixture(account).unlock('1234'), 429, 'RATE_LIMITED');
+  await rejected(await fixture().unlock('1234'), 409, 'PIN_NOT_SET');
+});
+
+it('최근 15분 오답은 성공·잠금으로 초기화되지 않고 차단 중 시도가 제한을 연장하지 않는다', async () => {
+  jest.useFakeTimers();
+  const { save, token, unlock, lock } = fixture();
+  await save({ pin: '1234', verificationToken: await token() });
+  await rejected(await unlock('1111'), 400, 'PIN_INVALID');
+  jest.advanceTimersByTime(900_000);
+  for (let i = 0; i < 4; i++) await rejected(await unlock('1111'), 400, 'PIN_INVALID');
+  expect((await unlock('1234')).status).toBe(200);
+  await lock();
+  const blocked = await unlock('1111');
+  await rejected(blocked, 429, 'RATE_LIMITED');
+  expect(blocked.headers.get('Retry-After')).toBe('900');
+  jest.advanceTimersByTime(899_999);
+  const pending = await unlock('1234');
+  await rejected(pending, 429, 'RATE_LIMITED');
+  expect(pending.headers.get('Retry-After')).toBe('1');
+  jest.advanceTimersByTime(1);
+  expect((await unlock('1234')).status).toBe(200);
+});
 
 it('Mock은 같은 유효 발급 건의 6자리 오답 5회째만 제한하고 즉시 새로 발급할 수 있다', async () => {
   jest.useFakeTimers();
