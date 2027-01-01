@@ -1,13 +1,8 @@
-import { useLayoutEffect, useRef } from 'react';
-import {
-  AccessibilityInfo, BackHandler, Keyboard, KeyboardAvoidingView, Platform, Pressable,
-  ScrollView, StyleSheet, type Text, useWindowDimensions, View,
-} from 'react-native';
+import { useLayoutEffect } from 'react';
+import { BackHandler, Keyboard, KeyboardAvoidingView, Platform, StyleSheet } from 'react-native';
 
-import { AppText } from '../../components/AppText';
-import { LoadingDots } from '../../components/AuthMotion';
 import { dialogStyles, FeedbackDialog } from '../../components/FeedbackDialog';
-import { colors, fonts } from '../../theme/tokens';
+import { GuardianNotice } from './GuardianNotice';
 import { GuardianEmail } from './GuardianEmail';
 import { SetupPin } from './GuardianPinForm';
 
@@ -41,36 +36,13 @@ const result = {
 } as const;
 
 function ResultCard({ stage, onConfirm }: { stage: keyof typeof result | 'saving'; onConfirm: () => void }) {
-  const header = useRef<Text>(null);
-  const { width, fontScale } = useWindowDimensions();
-  const compact = stage === 'failed' || stage === 'limited' || stage === 'expired';
-  useLayoutEffect(() => {
-    if (compact) return;
-    const frame = requestAnimationFrame(() => {
-      if (header.current) AccessibilityInfo.sendAccessibilityEvent(header.current, 'focus');
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [stage, compact]);
-  if (stage === 'saving') return <View style={[dialogStyles.surface, styles.saving]}>
-    <View aria-hidden style={styles.dots}><LoadingDots /></View>
-    <AppText ref={header} accessibilityRole="progressbar" accessibilityState={{ busy: true }}
-      style={styles.wait}>보호자 PIN을 저장하고 있어요.</AppText>
-  </View>;
-
+  if (stage === 'saving') return <GuardianNotice title="보호자 PIN을 저장하고 있어요." />;
   const [title, description, label] = result[stage];
-  if (compact) return <FeedbackDialog compact alert title={title} description={description}
-    primary={{ label, onPress: onConfirm }} />;
-  return <ScrollView style={[dialogStyles.surface, styles.result]} contentContainerStyle={styles.body} bounces={false}>
-    <AppText ref={header} accessibilityRole={stage === 'complete' || stage === 'alreadySet' ? 'header' : 'alert'}
-      style={dialogStyles.title}>{title}</AppText>
-    <AppText style={styles.description}>
-      {fontScale > 1.2 || width < 392 ? description.replace('\n', ' ') : description}
-    </AppText>
-    <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onConfirm}
-      style={({ pressed }) => [styles.confirm, pressed && styles.pressed]}>
-      <AppText style={styles.confirmText}>{label}</AppText>
-    </Pressable>
-  </ScrollView>;
+  if (stage === 'failed' || stage === 'limited' || stage === 'expired') {
+    return <FeedbackDialog compact alert title={title} description={description} primary={{ label, onPress: onConfirm }} />;
+  }
+  return <GuardianNotice title={title} action={{ description, label, onConfirm,
+    alert: stage !== 'complete' && stage !== 'alreadySet' }} />;
 }
 
 export function GuardianSetupView(props: GuardianSetupViewProps) {
@@ -100,14 +72,4 @@ export function GuardianSetupView(props: GuardianSetupViewProps) {
 
 const styles = StyleSheet.create({
   overlay: { backgroundColor: 'rgba(0,0,0,0.64)' },
-  saving: { width: '100%', maxWidth: 320, minHeight: 152, justifyContent: 'center', alignItems: 'center', gap: 18, padding: 22 },
-  dots: { transform: [{ scale: 0.83 }] },
-  wait: { color: colors.textPrimary, fontFamily: fonts.extraBold, fontSize: 18, lineHeight: 23, textAlign: 'center' },
-  result: { width: '100%', maxWidth: 360, maxHeight: '100%', flexGrow: 0, flexShrink: 1 },
-  body: { padding: 22, paddingBottom: 17 },
-  description: { marginTop: 8, fontFamily: fonts.bold, fontSize: 15, lineHeight: 20, letterSpacing: -0.3, color: '#67594C' },
-  confirm: { marginTop: 10, marginRight: -13, paddingHorizontal: 14, minWidth: 68, minHeight: 48,
-    alignSelf: 'flex-end', alignItems: 'center', justifyContent: 'center' },
-  confirmText: { fontFamily: fonts.extraBold, fontSize: 16, lineHeight: 21, color: '#287323' },
-  pressed: { opacity: 0.8 },
 });

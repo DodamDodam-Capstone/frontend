@@ -1,5 +1,6 @@
 import { readEnvironment, resolveApiConfig, resolveApiMode, type ConfigResult, type EnvironmentInput } from '../config/env';
 import { createCsrfManager, type CsrfFailure, type CsrfResult } from './csrf';
+import { retryDeadlineFromHeaders } from './recovery';
 import { registerExampleHandlers, type ExampleScenario } from './mockAuthMe';
 
 declare const authContextBrand: unique symbol;
@@ -11,6 +12,10 @@ export type ApiRequest = {
   method: 'GET' | 'POST'; path: string; headers?: HeadersInit; body?: BodyInit; signal?: AbortSignal;
   freshCsrf?: boolean;
   shareCsrfLimit?: boolean;
+  // 응답을 폐기해야 하는 방문에서도, 동일 소유자에게 넘길 유효한 제한 시각만 받을 수 있다.
+  onRetryAt?: (deadline: number) => void;
+  // 방문이 바뀌어도 소유 요청에만 무본문 성공 사실을 넘긴다. 권한과 응답 객체는 전달하지 않는다.
+  onNoContent?: () => void;
 };
 export type ApiResult =
   | { kind: 'response'; response: Response; readonly context: AuthContext }
@@ -78,13 +83,23 @@ export function createApiClient(
   if (!csrfUrl) return { ok: false, errors: [{ variable: 'EXPO_PUBLIC_API_BASE_URL', code: 'invalid_url' }] };
   const mock = mode.value === 'mock' ? registerExampleHandlers(options.scenario ?? 'signedIn') : undefined;
 
+  // PIN 변경의 전송 기한이 지나도 네이티브 전송이 취소를 무시할 수 있다.
+  // 이 두 POST만 세션 전환·CSRF 대기에서 분리한다. 원래 응답은 계속 소유 요청이 판정한다.
+  function track<T>(queue: Set<Promise<T | undefined>>, work: Promise<T>, path: string, method?: string, signal?: AbortSignal) {
+    const bounded = signal && method === 'POST' && (path === '/guardian/unlock' || path === '/guardian/lock');
+    const barrier = bounded ? waitForPending(work, signal) : work;
+    const release = () => queue.delete(barrier);
+    queue.add(barrier);
+    void barrier.then(release, release);
+  }
+
   // CSRF 준비 대기는 포함하지 않고 실제 전송된 응답 헤더만 추적한다.
-  const headersPending = new Set<Promise<Response>>();
+  const headersPending = new Set<Promise<Response | undefined>>();
   async function send(path: string, url: string, init: RequestInit): Promise<Response> {
     const pending = mock ? mock({ method: init.method ?? 'GET', path, ...(init.body == null ? {} : { body: init.body }) })
       : (options.fetchImpl ?? fetch)(url, init);
-    headersPending.add(pending);
-    try { return await pending; } finally { headersPending.delete(pending); }
+    track(headersPending, pending, path, init.method, init.signal ?? undefined);
+    return pending;
   }
   const csrf = createCsrfManager(() => send('/auth/csrf', csrfUrl, {
     method: 'GET', credentials: 'include', cache: 'no-store', redirect: 'error',
@@ -95,7 +110,7 @@ export function createApiClient(
   let lastExpiryGeneration = -1;
   let requestGeneration = 0;
   let transitioning = false;
-  const inFlight = new Set<Promise<ApiResult>>();
+  const inFlight = new Set<Promise<ApiResult | undefined>>();
   const contexts = new WeakMap<AuthContext, ContextState>();
   const recoveries = new WeakMap<object, RecoveryAttempt>();
   let recoveryPending: Promise<CsrfResult> | undefined;
@@ -230,14 +245,15 @@ export function createApiClient(
     const context = captureContext();
     const blocked = () => !isCurrentContext(context);
     const operation = perform(prepared, blocked, context, beforeSend, onCancelledCsrfLimit);
-    inFlight.add(operation);
-    try {
-      const result = await operation;
-      // 이미 전송된 응답을 미전송으로 표시하지 않는다. OS 쿠키 적용을 되돌리는 기능은 아니다.
-      return result.kind === 'response' && blocked() ? { kind: 'stale_response' } : result;
-    } finally {
-      inFlight.delete(operation);
+    track(inFlight, operation, prepared.path, prepared.method, prepared.signal);
+    const result = await operation;
+    if (result.kind === 'response' && result.response.status === 204) value.onNoContent?.();
+    if (result.kind === 'response' && value.onRetryAt) {
+      const deadline = retryDeadlineFromHeaders(result.response, Date.now());
+      if (deadline !== undefined) value.onRetryAt(deadline);
     }
+    // 이미 전송된 응답을 미전송으로 표시하지 않는다. OS 쿠키 적용을 되돌리는 기능은 아니다.
+    return result.kind === 'response' && blocked() ? { kind: 'stale_response' } : result;
   }
 
   async function prepareCsrf(): Promise<CsrfResult> {
