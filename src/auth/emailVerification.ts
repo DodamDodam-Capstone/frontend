@@ -41,6 +41,7 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const invalidEmail = '이메일 주소를 확인해 주세요.';
 const limited = '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.';
 const uncertain = '요청 결과를 확인할 수 없어요. 인증번호를 새로 받아 주세요.';
+const resetVerificationLost = '인증 결과를 확인하지 못했어요. 새 인증번호를 받아 주세요.';
 const offline = '인터넷 연결을 확인해 주세요.';
 const renewCode = '새 인증번호를 받아주세요.';
 const expired = '인증 시간이 지났어요. 인증번호를 새로 받아 주세요.';
@@ -103,6 +104,7 @@ type VerificationOptions = {
 
 export function createEmailVerification(client: ApiClient, purpose: VerificationPurpose, options: VerificationOptions = {}) {
   const { receiveProtectedAuthResult, isActive = () => true } = options;
+  const resetting = purpose === 'RESET_PASSWORD';
   const pin = purpose === 'PIN_SETUP' || purpose === 'PIN_RESET';
   const listeners = new Set<() => void>();
   let state: VerificationSnapshot = { email: '', step: 'form', busy: false };
@@ -123,9 +125,9 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
   function clear(step: Step, message?: string) {
     token = undefined;
     scope = undefined;
-    const reissue = purpose === 'SIGNUP' && (state.challengeId !== undefined || state.reissue || message === expired);
+    const reissue = !pin && (state.challengeId !== undefined || state.reissue || message === expired);
     update({ step, email: state.email, ...limits(), busy: false,
-      ...(reissue ? { reissue: true } : {}), message: reissue && message === expired ? renewCode : message });
+      ...(reissue ? { reissue: true } : {}), message: reissue && message === expired ? (resetting ? '인증 시간이 지났어요. 새 인증번호를 받아 주세요.' : renewCode) : message });
   }
 
   function limits() {
@@ -173,7 +175,7 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
           signupRetryAt,
           signupMessage: signupRetryAt === undefined && state.signupMessage === limited ? undefined : state.signupMessage,
         } : {}),
-        message: !verifyRetryAt && (!issueRetryAt || (purpose === 'SIGNUP' && state.step === 'code'))
+        message: !verifyRetryAt && (!issueRetryAt || (!pin && state.step === 'code'))
           && state.message === limited ? undefined : state.message });
     }
     if (scope && !client.isCurrentContext(scope)) {
@@ -199,12 +201,12 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
   }
 
   function setCodeDraft(code: string) {
-    if (purpose !== 'SIGNUP' || !isActive() || pending || state.step !== 'code'
+    if (pin || !isActive() || pending || state.step !== 'code'
       || code === state.codeDraft || !/^[0-9]{0,6}$/.test(code)) return;
     syncTime();
     if (state.step !== 'code') return;
     update({ ...state, codeDraft: code, fieldCodeError: undefined,
-      message: state.fieldCodeError ? undefined : state.message });
+      message: resetting || state.fieldCodeError ? undefined : state.message });
   }
 
   function clearInvalidEmail() {
@@ -216,7 +218,7 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
     syncTime();
     if (state.step !== 'form' && state.step !== 'verified') return;
     if (!pin && !validEmail(state.email)) {
-      update(purpose === 'SIGNUP' ? { ...state, emailFormatError: invalidEmail } : { ...state, message: invalidEmail });
+      update(!pin ? { ...state, emailFormatError: invalidEmail } : { ...state, message: invalidEmail });
       return;
     }
     const showIssueLimit = state.issueRetryAt && !(state.challengeId && purpose === 'SIGNUP');
@@ -256,7 +258,7 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
   }
 
   function canResumeUnsent(sent: boolean) {
-    return !sent && (purpose === 'SIGNUP' || (purpose === 'PIN_SETUP' && state.step === 'code'));
+    return !sent && (!pin || (purpose === 'PIN_SETUP' && state.step === 'code'));
   }
 
   function suspend() {
@@ -290,7 +292,7 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
     const verifyRetryAt = target === 'issue' ? state.verifyRetryAt : Math.max(deadline, state.verifyRetryAt ?? 0);
     const signupLimit = purpose === 'SIGNUP' && target === 'csrf'
       ? { signupRetryAt: Math.max(deadline, state.signupRetryAt ?? 0) } : {};
-    const resend = purpose === 'SIGNUP' && target === 'issue' && state.step === 'code';
+    const resend = !pin && target === 'issue' && state.step === 'code';
     update({ ...state, issueRetryAt, verifyRetryAt, ...signupLimit, ...(announce && !resend ? { message: limited } : {}) });
   }
 
@@ -306,7 +308,7 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
     const deadline = rateLimitDeadline(decision, receivedAt);
     if (deadline === undefined) {
       if (announce && !(purpose === 'SIGNUP' && target === 'issue' && state.step === 'code')) {
-        update({ ...state, message: limited });
+        update({ ...state, message: resetting ? '요청이 많아요. 잠시 후 다시 시도해 주세요.' : limited });
       }
       return;
     }
@@ -321,7 +323,7 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
     const waiting = () => ((verifying ? state.verifyRetryAt : state.issueRetryAt) ?? 0) > Date.now();
     if (waiting()) return;
     if (state.step !== 'code' && (verifying || state.step !== 'email')) return;
-    const freshCsrf = (purpose === 'SIGNUP' || purpose === 'PIN_SETUP') && state.step === 'code';
+    const freshCsrf = (!pin || purpose === 'PIN_SETUP') && state.step === 'code';
     const id = verifying ? state.challengeId : undefined;
     if (verifying && (!id || code.length !== 6 || !/^[0-9]{6}$/.test(code))) {
       update({ ...state, fieldCodeError: purpose === 'SIGNUP', message: '이메일로 받은 숫자 6자리를 입력해 주세요.' });
@@ -343,6 +345,11 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
     const lifetime = signupLifetime;
     const sameFlow = () => lifetime === signupLifetime && isActive() && client.isCurrentContext(context);
     const current = () => pending === attempt && sameFlow();
+    const lostResult = resetting && verifying ? resetVerificationLost : uncertain;
+    let responseTimer: ReturnType<typeof setTimeout> | undefined;
+    function stopWaiting() {
+      clearTimeout(responseTimer);
+    }
     // 팝업이 닫혀도 같은 가입 흐름에는 공통 CSRF 기한만 남긴다.
     const receiveCsrfFailure = async (failure?: CsrfFailure) => {
       // 이미 공통 발급부에서 본문 판독 전 시각으로 계산한 제한은 연장하지 않는다.
@@ -359,7 +366,7 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
       const decision = parsed && classifyRecovery(parsed, 'general');
       if (!sameFlow()) {
         // 가입 화면을 떠나도 같은 인증 문맥의 공통 기한만 진입 컨트롤러에 넘긴다.
-        if (purpose === 'SIGNUP' && decision?.kind === 'rate_limited' && client.isCurrentContext(context)) {
+        if (!pin && decision?.kind === 'rate_limited' && client.isCurrentContext(context)) {
           const retryAt = rateLimitDeadline(decision, receivedAt);
           if (retryAt !== undefined && retryAt > Date.now()) options.onDetachedCsrfLimited?.(retryAt);
         }
@@ -369,12 +376,21 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
         setRateLimit(decision, receivedAt, 'csrf', current());
       } else if (current()) {
         if (pin) options.onPinIssue?.(failure?.reason === 'network' ? 'network' : 'security');
-        update({ ...state, message: purpose === 'SIGNUP' && failure?.reason === 'network' ? offline : security });
+        update({ ...state, message: !pin && failure?.reason === 'network' ? offline : security });
       }
     };
     const beforeSend = () => {
       if (!current() || waiting() || ((verifying || freshCsrf) && (state.expiresAt ?? 0) <= Date.now())) return false;
       attempt.sent = true;
+      if (resetting) {
+        // 발급·재발급·확인 모두 전송 뒤에는 응답이 없어도 번호가 교체되거나 소비됐을 수 있다.
+        responseTimer = setTimeout(() => {
+          if (!current()) return;
+          cancelPending();
+          clear('email', lostResult);
+        }, 30_000);
+        attempt.controller.signal.addEventListener('abort', stopWaiting, { once: true });
+      }
       return true;
     };
     try {
@@ -393,10 +409,18 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
         if (!current() || waiting()) return;
         if (verifying && (state.expiresAt ?? 0) <= Date.now()) { clear('email', expired); return; }
       }
+      let receivedLimit = false;
       const result = await client.request({
+        onRetryAt: resetting ? deadline => {
+          // 본문을 읽는 도중 화면을 떠나도 헤더를 받은 시각의 기한을 유지한다.
+          if (current()) {
+            receivedLimit = true;
+            deferUntil(deadline, verifying ? 'verify' : 'issue', false);
+          }
+        } : undefined,
         method: 'POST', path: verifying ? issuePath + '/verify' : issuePath, ...body.value,
         signal: attempt.controller.signal, freshCsrf, shareCsrfLimit: purpose === 'PIN_SETUP',
-      }, beforeSend, purpose === 'SIGNUP' ? receiveCsrfFailure : undefined);
+      }, beforeSend, !pin ? receiveCsrfFailure : undefined);
       if (result.kind === 'not_sent') {
         if (result.reason !== 'cancelled') {
           await receiveCsrfFailure(result.reason === 'csrf_unavailable' ? result.csrf : undefined);
@@ -407,8 +431,12 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
       const receivedAt = Date.now();
       if (result.kind !== 'response') {
         if (pin && result.kind === 'transport_error') options.onPinIssue?.('network');
+        if (resetting && !state.challengeId && result.kind === 'transport_error') {
+          update({ ...state, message: offline });
+          return;
+        }
         // 전송 뒤에는 기존 번호가 소비되거나 교체됐을 수 있다. 같은 팝업에서 직접 새 번호를 받는다.
-        clear('email', purpose === 'SIGNUP' && result.kind === 'transport_error' ? offline : uncertain);
+        clear('email', purpose === 'SIGNUP' && result.kind === 'transport_error' ? offline : lostResult);
         return;
       }
       if (purpose === 'PIN_SETUP') {
@@ -424,16 +452,17 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
       }
 
       const parsed = await parseApiResponse(result.response, { kind: 'json', statuses: [200] });
+      stopWaiting();
       if (!current()) return;
       if (parsed.kind === 'json') {
         const next = verifiedData(parsed.data, id);
-        if (!next) { clear('email', uncertain); return; }
+        if (!next) { clear('email', lostResult); return; }
         scope = result.context;
         if (next.kind === 'challenge' && next.expiresAt > Date.now()) {
           token = undefined;
           update({ ...limits(), email: state.email, step: 'code', busy: false,
             challengeId: next.challengeId, expiresAt: next.expiresAt,
-            ...(purpose === 'SIGNUP' ? { codeDraft: '', message: state.verifyRetryAt ? limited : undefined } : {}) });
+            ...(!pin ? { codeDraft: '', message: state.verifyRetryAt ? limited : undefined } : {}) });
         } else if (next.kind === 'grant' && next.tokenExpiresAt > Date.now()) {
           token = next.token;
           update({ ...limits(), email: state.email, step: 'success', busy: false, tokenExpiresAt: next.tokenExpiresAt });
@@ -448,15 +477,16 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
       switch (decision.kind) {
         case 'rate_limited':
           // 확인 POST의 제한만 이 발급 건에 표시한다. 번호 폐기 여부는 추정하지 않는다.
-          if (purpose === 'PIN_SETUP' && verifying) update({ ...state, showResendHint: true });
-          setRateLimit(decision, receivedAt, verifying ? 'verify' : 'issue'); break;
+          if ((purpose === 'PIN_SETUP' || resetting) && verifying) update({ ...state, showResendHint: true });
+          if (!receivedLimit) setRateLimit(decision, receivedAt, verifying ? 'verify' : 'issue');
+          break;
         case 'validation_failed':
           if (pin) options.onPinIssue?.(verifying ? 'code' : 'delivery');
           update({ ...state, fieldCodeError: verifying && purpose === 'SIGNUP',
             message: verifying ? '인증번호 입력을 확인해 주세요.' : invalidEmail }); break;
         case 'verification_invalid':
           if (pin) options.onPinIssue?.('code');
-          update({ ...state, fieldCodeError: verifying && purpose === 'SIGNUP',
+          update({ ...state, fieldCodeError: verifying && !pin,
             message: '인증번호를 확인하거나 새 번호를 받아 주세요.' }); break;
         case 'csrf_invalid': {
           const recovered = await client.recoverCsrf(result.context);
@@ -470,15 +500,22 @@ export function createEmailVerification(client: ApiClient, purpose: Verification
         case 'pin_not_set': authorizationFailed(decision.kind, '설정된 보호자 PIN이 없어요.'); break;
         case 'email_delivery_unavailable':
           if (pin) options.onPinIssue?.('delivery');
+          if (resetting) {
+            // 재발급 시 이전 번호는 메일 전송 전에 이미 폐기된다.
+            clear('email', '메일을 보내지 못했어요. 잠시 후 다시 시도해 주세요.');
+            break;
+          }
           clear('email', '메일을 보낼 수 없어요. 잠시 후 새 번호를 요청해 주세요.'); break;
         case 'auth_state_unavailable':
           if (purpose === 'PIN_SETUP') options.onPinIssue?.('security');
+          if (resetting) { update({ ...state, message: security }); break; }
           clear('email', '인증 상태를 확인할 수 없어요. 잠시 후 새 번호를 요청해 주세요.'); break;
-        default: clear('email', uncertain);
+        default: clear('email', lostResult);
       }
     } catch {
-      if (current()) clear('email', uncertain);
+      if (current()) clear('email', lostResult);
     } finally {
+      stopWaiting();
       if (pending === attempt) {
         pending = undefined;
         if (state.busy) {

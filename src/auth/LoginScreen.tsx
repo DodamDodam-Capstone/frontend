@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { BackHandler, Image, Keyboard, Pressable, ScrollView, StyleSheet, type TextInput, View } from 'react-native';
+import { AccessibilityInfo, BackHandler, Image, Keyboard, Pressable, ScrollView, StyleSheet, type TextInput, View } from 'react-native';
 
 import { AppText } from '../components/AppText';
 import { Button } from '../components/Button';
 import { ErrorMessage } from '../components/ErrorMessage';
 import { TextField } from '../components/TextField';
 import { dialogStyles, FeedbackDialog } from '../components/FeedbackDialog';
+import type { ResetEntry } from '../navigation/entryController';
+import { PasswordResetCard } from './PasswordResetCard';
 import { GoogleButton } from './GoogleButton';
 import type { GoogleLoginControls } from './googleLogin';
 import { AuthNotice } from './AuthNotice';
@@ -22,6 +24,8 @@ type LoginScreenProps = {
   blocked?: boolean;
   retrySecurity?: () => Promise<void>;
   openSignup?: () => void;
+  openPasswordReset?: () => void;
+  passwordReset?: ResetEntry;
   google?: GoogleLoginControls;
 };
 
@@ -76,11 +80,21 @@ function GoogleRecovery({ recovery, retry, retryAt }: GoogleLoginControls) {
   </View>;
 }
 
-export function LoginScreen({ google, submit, retryAt, initialFeedback, blocked = false, retrySecurity, openSignup }: LoginScreenProps) {
+export function LoginScreen({ google, submit, retryAt, initialFeedback, blocked = false, retrySecurity, openSignup, openPasswordReset, passwordReset }: LoginScreenProps) {
   const [email, setEmail] = useState(google?.draft?.email ?? '');
   const [password, setPassword] = useState(google?.draft?.password ?? '');
   const [feedback, setFeedback] = useState<LoginFeedback | undefined>(google?.feedback ? { message: google.feedback } : initialFeedback);
   const [submitting, setSubmitting] = useState(false);
+  const resetButton = useRef<View>(null);
+  const restoreFocus = useRef(false);
+  useEffect(() => {
+    if (passwordReset || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    const frame = requestAnimationFrame(() => {
+      if (resetButton.current) AccessibilityInfo.sendAccessibilityEvent(resetButton.current, 'focus');
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [passwordReset]);
   const passwordInput = useRef<TextInput>(null);
   const inFlight = useRef(false);
   const mounted = useRef(false);
@@ -90,6 +104,7 @@ export function LoginScreen({ google, submit, retryAt, initialFeedback, blocked 
   const waiting = seconds > 0;
   const googleBusy = !!google?.busy;
   const locked = blocked || googleBusy || !!google?.recovery;
+  const resetDisabled = !openPasswordReset || submitting || locked || !!retrySecurity;
   const signupDisabled = !openSignup || submitting || locked || !!retrySecurity;
   const googleDisabled = !google || locked || submitting || waiting || !!retrySecurity;
   const googleError = !!google?.feedback && google.feedback === feedback?.message && !waiting;
@@ -138,7 +153,7 @@ export function LoginScreen({ google, submit, retryAt, initialFeedback, blocked 
   const inlineMessage = fieldErrors?.email && fieldErrors.password ? message : fieldErrors?.email ?? fieldErrors?.password ?? message;
   return (
     <>
-      <LoginFrame hidden={!!google?.recovery}>
+      <LoginFrame hidden={!!google?.recovery || !!passwordReset}>
         <View style={styles.fields}>
           <TextField label="이메일" placeholder="이메일을 입력해주세요." value={email}
             onChangeText={(value) => { setEmail(value); clearFieldError('email'); }}
@@ -153,7 +168,15 @@ export function LoginScreen({ google, submit, retryAt, initialFeedback, blocked 
         </View>
         <View style={[styles.helpRow, !credentialError && message && styles.aboveNotice]}>
           {credentialError && inlineMessage && <AuthNotice message={inlineMessage} start />}
-          <Pressable accessibilityRole="button" accessibilityState={{ disabled: true }} disabled style={[styles.reset, styles.unavailable]}>
+          <Pressable ref={resetButton} accessibilityRole="button" accessibilityState={{ disabled: resetDisabled }}
+            disabled={resetDisabled} style={[styles.reset, resetDisabled && styles.unavailable]}
+            onPress={() => {
+              if (inFlight.current || openingGoogle.current || resetDisabled) return;
+              Keyboard.dismiss();
+              setPassword('');
+              setFeedback(undefined);
+              openPasswordReset?.();
+            }}>
             <AppText style={styles.resetLabel}>비밀번호를 잊으셨나요?</AppText>
           </Pressable>
         </View>
@@ -184,6 +207,14 @@ export function LoginScreen({ google, submit, retryAt, initialFeedback, blocked 
             }} />
         </View>
       </LoginFrame>
+      {passwordReset && <PasswordResetCard flow={passwordReset} onClose={() => {
+        restoreFocus.current = true;
+        passwordReset.close();
+      }} onGoogle={google && !googleDisabled ? () => {
+        const address = passwordReset.verification.getSnapshot().email;
+        passwordReset.close();
+        google.start({ email: address, password: '' });
+      } : undefined} />}
       {google?.recovery && <GoogleRecovery {...google} />}
     </>
   );
@@ -207,7 +238,7 @@ const styles = StyleSheet.create({
   helpRow: { flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 44, marginTop: 12 },
   aboveNotice: { marginTop: 2 },
   noticeActions: { marginTop: 0 },
-  reset: { minHeight: 44, maxWidth: '48%', marginLeft: 'auto', justifyContent: 'center' },
+  reset: { minHeight: 48, maxWidth: '48%', marginLeft: 'auto', justifyContent: 'center' },
   resetLabel: {
     ...typography.label, fontFamily: fonts.regular, color: colors.textSecondary, textAlign: 'right', textDecorationLine: 'underline',
   },

@@ -42,6 +42,7 @@ type PanelProps = {
   codeDraft?: string;
   onDraft?: (code: string) => void;
   fieldCodeError?: boolean;
+  showResendHint?: boolean;
   reissue?: boolean;
   expiresAt?: number;
   message?: string;
@@ -54,8 +55,8 @@ type PanelProps = {
   onFinish: () => void;
 };
 
-function CodeEntry({ email, busy, expiresAt, issueRetryAt, verifyRetryAt, message, now, onIssue, onVerify,
-  challengeId, codeDraft, onDraft, fieldCodeError }: PanelProps) {
+export function CodeEntry({ resetPassword, email, busy, expiresAt, issueRetryAt, verifyRetryAt, message, now, onIssue, onVerify,
+  challengeId, codeDraft, onDraft, fieldCodeError, showResendHint }: Omit<PanelProps, 'step' | 'onFinish' | 'onClose'> & { resetPassword?: boolean }) {
   const [localCode, setLocalCode] = useState('');
   const code = codeDraft ?? localCode;
   const verifySeconds = Math.max(0, Math.ceil(((verifyRetryAt ?? now) - now) / 1000));
@@ -65,7 +66,7 @@ function CodeEntry({ email, busy, expiresAt, issueRetryAt, verifyRetryAt, messag
   const waiting = retrySeconds > 0;
   // 재전송 제한은 버튼에만 표시되므로 확인 대기 시간이 있을 때만 중복 문구를 숨긴다.
   const showMessage = message && !(verifySeconds && message === '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.');
-  const blocked = busy || (verifyRetryAt ?? 0) > now || !challengeId || !seconds || !/^[0-9]{6}$/.test(code);
+  const blocked = busy || (resetPassword && !!fieldCodeError) || (verifyRetryAt ?? 0) > now || !challengeId || !seconds || !/^[0-9]{6}$/.test(code);
   const remaining = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
   function confirm() {
     if (blocked) return;
@@ -74,7 +75,7 @@ function CodeEntry({ email, busy, expiresAt, issueRetryAt, verifyRetryAt, messag
   }
   return <>
     <View style={styles.instructions}>
-      <AppText style={styles.instruction}>이메일로 받은 인증번호 6자리를 입력해 주세요.</AppText>
+      <AppText style={styles.instruction}>{resetPassword ? '가입한 이메일이라면 인증번호 6자리를 받을 수 있어요.' : '이메일로 받은 인증번호 6자리를 입력해 주세요.'}</AppText>
       <AppText style={styles.email}>{email.trim()}</AppText>
     </View>
     <View style={styles.codeInput}>
@@ -94,7 +95,7 @@ function CodeEntry({ email, busy, expiresAt, issueRetryAt, verifyRetryAt, messag
         ))}
       </View>
     </View>
-    {!!fieldCodeError && <View style={styles.codeNotice}><AuthNotice message="인증번호 6자리를 다시 확인해 주세요." start field /></View>}
+    {!!fieldCodeError && <View style={styles.codeNotice}><AuthNotice message={resetPassword ? "인증번호를 다시 확인해 주세요." : "인증번호 6자리를 다시 확인해 주세요."} start field /></View>}
     <View style={styles.resendRow}>
       <AppText style={styles.clock}>남은 시간 <AppText style={styles.clockValue}>{remaining}</AppText></AppText>
       <Pressable accessibilityRole="button" accessibilityLabel="인증번호 재전송" accessibilityValue={waiting ? { text: retrySeconds + '초 후 재전송' } : undefined}
@@ -105,8 +106,10 @@ function CodeEntry({ email, busy, expiresAt, issueRetryAt, verifyRetryAt, messag
       </Pressable>
     </View>
     {!fieldCodeError && showMessage && <View style={styles.codeNotice}><AuthNotice message={message} start field /></View>}
-    <DialogButton label={verifySeconds ? verifySeconds + '초 후 확인 가능' : '인증번호 확인'} disabled={blocked} onPress={confirm} />
-    <AppText style={styles.hint}>메일이 보이지 않으면 스팸함도 확인해 주세요.</AppText>
+    <DialogButton label={verifySeconds ? verifySeconds + '초 후 확인 가능' : '인증번호 확인'} disabled={blocked} onPress={confirm} resetPassword={resetPassword} />
+    <AppText style={styles.hint} accessibilityLiveRegion="polite">{resetPassword && showResendHint
+      ? '번호가 계속 맞지 않으면 새 인증번호를 받아 주세요.'
+      : '메일이 보이지 않으면 스팸함도 확인해 주세요.'}</AppText>
   </>;
 }
 

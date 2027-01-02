@@ -16,14 +16,19 @@ export type TextFieldProps = Pick<TextInputProps,
   showMessage?: boolean;
   showErrorInInput?: boolean;
   authError?: boolean;
-  profileName?: boolean;
+  compact?: boolean;
   error?: string;
   disabled?: boolean;
   keepColorsWhenDisabled?: boolean;
 };
 
+// iOS 단일행 UITextField는 고정 행 높이를 지정하면 안내 문구와 입력값의 기준선이 달라진다.
+export function singleLineInputStyle() {
+  return Platform.OS === 'ios' ? styles.iosSingleLine : typography.input;
+}
+
 export const TextField = forwardRef<TextInput, TextFieldProps>(function TextField(
-  { label, value, onChangeText, helperText, showMessage = true, showErrorInInput = false, authError, profileName, error, disabled = false,
+  { label, value, onChangeText, helperText, showMessage = true, showErrorInInput = false, authError, compact, error, disabled = false,
     keepColorsWhenDisabled, onFocus, onBlur, placeholder, ...inputProps }, ref,
 ) {
   const labelId = useId();
@@ -49,8 +54,8 @@ export const TextField = forwardRef<TextInput, TextFieldProps>(function TextFiel
         onBlur={event => { setFocused(false); onBlur?.(event); }}
         placeholderTextColor={inputError ? colors.textError : colors.textPlaceholder}
         selectionColor={colors.textLabel}
-        style={[styles.input, profileName && Platform.OS === 'ios' ? styles.iosName : typography.input,
-          !!error && styles.error, focused && !disabled && styles.focused, authError && !!error && styles.authError,
+        style={[styles.input, singleLineInputStyle(),
+          compact && styles.compact, !!error && styles.error, focused && !disabled && styles.focused, authError && !!error && styles.authError,
           disabled && !keepColorsWhenDisabled && styles.disabled]}
       />
       {showMessage && !inputError && !!message && <AppText style={styles.message} accessibilityLiveRegion="polite">{message}</AppText>}
@@ -66,8 +71,8 @@ const styles = StyleSheet.create({
     minHeight: 60, borderWidth: 2, borderColor: colors.border, borderRadius: 20,
     paddingHorizontal: 18, paddingVertical: 14,
   },
-  // iOS 단일행 UITextField의 입력값과 안내 문구는 기본 글꼴 행 높이로 가운데 정렬한다.
-  iosName: { fontFamily: typography.input.fontFamily, fontSize: typography.input.fontSize,
+  compact: { minHeight: 56, borderRadius: 15 },
+  iosSingleLine: { fontFamily: typography.input.fontFamily, fontSize: typography.input.fontSize,
     letterSpacing: typography.input.letterSpacing, textAlign: 'left' },
   error: { borderColor: colors.textLabel },
   authError: { borderColor: colors.textError, borderWidth: 2, paddingHorizontal: 18, paddingVertical: 14 },

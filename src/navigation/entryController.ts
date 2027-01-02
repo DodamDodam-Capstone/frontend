@@ -5,6 +5,7 @@ import { classifyRecovery, parseRetryAfter, readCsrfFailure, type RecoveryDecisi
 import { parseApiResponse } from '../api/response';
 import { submitEmailLogin, type LoginFeedback } from '../auth/emailLogin';
 import { createEmailVerification, type EmailVerificationFlow } from '../auth/emailVerification';
+import { createPasswordReset } from '../auth/passwordReset';
 import { createGoogleLogin } from '../auth/googleLogin';
 import { readEnvironment, type EnvironmentInput } from '../config/env';
 import { submitLogoutRequest, type LogoutFailure } from '../auth/logout';
@@ -17,6 +18,13 @@ import { guardianDeadline } from '../guardian/accessRequest';
 import { guardianLockPending } from '../guardian/guardianLock';
 import { createGuardianAccess, type AccessReturn, type GuardianAccess } from '../guardian/guardianAccess';
 import { ROUTES, type RoutePath } from './routes';
+
+export type ResetEntry = {
+  verification: EmailVerificationFlow;
+  save: ReturnType<typeof createPasswordReset>;
+  verify: (code: string) => Promise<void>;
+  close: () => void;
+};
 
 type EntryError = {
   kind: 'error';
@@ -62,6 +70,7 @@ type EntryVisit = Omit<EntryRoute, 'child' | 'accountId' | 'guardian'> & {
   loginFeedback?: LoginFeedback;
   loginBlocked?: boolean;
   signup?: EmailVerificationFlow;
+  passwordReset?: ResetEntry;
   loginCsrfRecovery?: boolean;
   logoutPending?: boolean;
   logoutRetryAt?: number;
@@ -149,6 +158,10 @@ export function createEntryController(
   let loginCsrfRecovery = false;
   let retryingLogoutCsrf = false;
   // 메일 앱을 다녀와도 같은 미인증 가입 흐름은 화면보다 오래 유지한다.
+  let passwordReset: ResetEntry | undefined;
+  let resetIssueAt = 0;
+  let resetVerifyAt = 0;
+  let resetSaveAt = 0;
   let signup: EmailVerificationFlow | undefined;
   let signupIssueRetryAt = 0;
   let signupVerifyRetryAt = 0;
@@ -166,7 +179,7 @@ export function createEntryController(
       await currentAttempt?.accountCheck;
       await entryCsrf;
     },
-    blocked: () => !!signup || loginPending || logoutPending || loginCsrfRecovery || loginRetryAt > Date.now(),
+    blocked: () => !!passwordReset || !!signup || loginPending || logoutPending || loginCsrfRecovery || loginRetryAt > Date.now(),
     changed: () => { if (snapshot.kind === 'route') setSnapshot({ ...snapshot }); },
     login: () => publish({ kind: 'route', route: ROUTES.login }),
     loading: () => { entryMode = 'checking'; discardAttempt(); },
@@ -193,27 +206,77 @@ export function createEntryController(
     previous?.reset();
   }
 
-  function openSignup() {
-    if (!mounted || suspended || !isForegroundGeneration() || snapshot.kind !== 'route'
-      || snapshot.route !== ROUTES.login || signup || google.pending() || loginPending || logoutPending || loginCsrfRecovery) return;
-    google.clear();
-    const signupMount = mountId;
-    const flow: EmailVerificationFlow = createEmailVerification(client, 'SIGNUP', {
-      isActive: () => mounted && !suspended && isForegroundGeneration() && signup === flow
-        && snapshot.kind === 'route' && snapshot.signup === flow,
-      // /me 401은 조회를 종료하지만 이전 문맥에서 시작한 CSRF는 아직 끝나지 않을 수 있다.
-      // 그 응답의 제한을 반영한 뒤 새 문맥에서만 번호 확인·재전송을 준비한다.
+  function publicVerification(purpose: 'SIGNUP' | 'RESET_PASSWORD') {
+    const owner = mountId;
+    const current = () => purpose === 'SIGNUP' ? signup : passwordReset?.verification;
+    const flow: EmailVerificationFlow = createEmailVerification(client, purpose, {
+      isActive: () => mounted && !suspended && isForegroundGeneration() && current() === flow
+        && snapshot.kind === 'route' && (snapshot.signup === flow || snapshot.passwordReset?.verification === flow),
+      // 첫 진입 시 /me 및 CSRF 확인이 끝난 문맥에서만 공개 인증을 요청한다.
       entryAccount: () => currentAttempt?.accountCheck ?? entryCsrf,
       entryCsrf: () => entryCsrf,
       onCsrfLimited: (deadline, announce) => waitToRetryLogin(deadline, true, announce),
       onDetachedCsrfLimited: deadline => {
-        if (mounted && !suspended && mountId === signupMount && isForegroundGeneration() && signup !== flow
+        if (mounted && !suspended && mountId === owner && isForegroundGeneration() && current() !== flow
           && snapshot.kind === 'route' && snapshot.route === ROUTES.login) {
           waitToRetryLogin(deadline, true, false);
         }
       },
     });
     flow.deferUntil(retryAt);
+    return flow;
+  }
+
+  function discardPasswordReset(keepLimits = false) {
+    const previous = passwordReset;
+    passwordReset = undefined;
+    if (!keepLimits) resetSaveAt = 0;
+    resetIssueAt = keepLimits ? previous?.verification.getSnapshot().issueRetryAt ?? 0 : 0;
+    resetVerifyAt = keepLimits ? previous?.verification.getSnapshot().verifyRetryAt ?? 0 : 0;
+    previous?.verification.reset();
+    previous?.save.reset();
+  }
+
+  function openPasswordReset() {
+    if (!mounted || suspended || !isForegroundGeneration() || snapshot.kind !== 'route'
+      || snapshot.route !== ROUTES.login || passwordReset || signup || google.pending() || loginPending || logoutPending || loginCsrfRecovery) return;
+    google.clear();
+    const verification = publicVerification('RESET_PASSWORD');
+    verification.deferUntil(resetIssueAt, 'issue');
+    verification.deferUntil(resetVerifyAt, 'verify');
+    const active = () => mounted && !suspended && isForegroundGeneration() && snapshot.kind === 'route'
+      && snapshot.passwordReset?.verification === verification && passwordReset?.verification === verification;
+    const save = createPasswordReset(client, active, deadline => {
+      if (active()) resetSaveAt = Math.max(resetSaveAt, deadline);
+    }, () => entryCsrf);
+    passwordReset = {
+      verification, save,
+      async verify(code) {
+        if (!active() || save.getSnapshot().status !== 'idle') return;
+        await verification.verify(code);
+        if (!active() || verification.getSnapshot().step !== 'success') return;
+        verification.finish();
+        const expiresAt = verification.getSnapshot().tokenExpiresAt;
+        const token = verification.takeToken('RESET_PASSWORD');
+        if (token && expiresAt) {
+          save.grant(token, expiresAt);
+          save.deferUntil(Math.max(resetSaveAt, retryAt));
+        }
+      },
+      close() {
+        if (!active() || snapshot.kind !== 'route' || save.getSnapshot().status === 'saving') return;
+        discardPasswordReset(true);
+        setSnapshot({ ...snapshot, passwordReset: undefined });
+      },
+    };
+    setSnapshot({ ...snapshot, passwordReset });
+  }
+
+  function openSignup() {
+    if (!mounted || suspended || !isForegroundGeneration() || snapshot.kind !== 'route'
+      || snapshot.route !== ROUTES.login || passwordReset || signup || google.pending() || loginPending || logoutPending || loginCsrfRecovery) return;
+    google.clear();
+    const flow = publicVerification('SIGNUP');
     flow.deferUntil(signupIssueRetryAt, 'issue');
     flow.deferUntil(signupVerifyRetryAt, 'verify');
     signup = flow;
@@ -293,6 +356,7 @@ export function createEntryController(
     const loginState = next.kind === 'route' && next.route === ROUTES.login ? {
       ...loginControls(),
       ...(signup ? { signup } : {}),
+      ...(passwordReset ? { passwordReset } : {}),
     } : undefined;
     if (next.kind === 'route' && homeRetry && (next.child?.accountId !== homeRetry.accountId
       || next.child?.childId !== homeRetry.childId)) homeRetry = undefined;
@@ -346,6 +410,8 @@ export function createEntryController(
     if (csrfLimited) {
       retryAt = Math.max(retryAt, deadline);
       signup?.deferUntil(retryAt, 'csrf', announce);
+      passwordReset?.verification.deferUntil(retryAt, 'csrf', announce);
+      passwordReset?.save.deferUntil(retryAt);
     }
     if (snapshot.kind === 'route' && snapshot.route === ROUTES.login && isForegroundGeneration()) {
       setSnapshot({ ...snapshot, loginRetryAt });
@@ -502,6 +568,7 @@ export function createEntryController(
           if (!google.checking()) google.clear();
           entryMode = 'protected';
           discardSignup();
+          discardPasswordReset();
           if (!attempt.csrf && snapshot.kind === 'route' && snapshot.route === ROUTES.login) publish(loading);
         }
         attempt.account = route ?? rateLimit(decision, receivedAt) ?? {
@@ -633,6 +700,8 @@ export function createEntryController(
     suspended = true;
     google.suspend();
     signup?.suspend();
+    passwordReset?.verification.suspend();
+    passwordReset?.save.suspend();
     registrationOperation = undefined;
     // 방문은 이미 차단됐다. 문맥 폐기 전에 받은 제한만 보존하고, 복귀 시 publish가 계정·아이를 대조한다.
     const owner = homeIdentity;
@@ -694,7 +763,7 @@ export function createEntryController(
   }
 
   async function submitLogin(email: string, password: string): Promise<LoginFeedback | undefined> {
-    if (!mounted || suspended || signup || google.pending() || loginPending || logoutPending || loginCsrfRecovery || !isForegroundGeneration()
+    if (!mounted || suspended || passwordReset || signup || google.pending() || loginPending || logoutPending || loginCsrfRecovery || !isForegroundGeneration()
       || snapshot.kind !== 'route' || snapshot.route !== ROUTES.login) return;
     const submittedVisit = snapshot.visit;
     const isSameForm = () => mounted && !suspended && isForegroundGeneration()
@@ -821,6 +890,7 @@ export function createEntryController(
     google.clear();
     discardGuardian();
     discardSignup();
+    discardPasswordReset();
     clearRegistration();
     suspended = false;
     mountId += 1;
@@ -1052,7 +1122,7 @@ export function createEntryController(
     googleControls: google.controls, receiveGoogleLink: google.link, onGoogleInactive: google.inactive,
     start, completeOnboarding, suspend, resume, reenterTask, refresh, retry, stop, receiveProtectedAuthResult, submitLogin, submitLogout, dismissLogoutFeedback, retryLogoutCsrf,
     registration: { readRegistrationDraft, saveRegistrationDraft, continueRegistration, dismissLogoutFeedback },
-    openSignup, closeSignup, isHomeVisitCurrent, getGuardianSetup, getGuardianAccess, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
+    openPasswordReset, openSignup, closeSignup, isHomeVisitCurrent, getGuardianSetup, getGuardianAccess, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,
   };
 }
 

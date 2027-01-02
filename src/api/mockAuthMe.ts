@@ -1,7 +1,8 @@
 import { uuid } from 'expo-modules-core';
 
 import { previewAudio, previewMode, previewReply } from '../conversation/reply/replyPreview';
-import { isUuid } from './accountView';
+import { isAccountEmail, isUuid } from './accountView';
+import { validateSignupPassword } from '../auth/signupPassword';
 import { createHomeFixture, MOCK_CHILD_ID } from '../home/homeFixture';
 import { CHILD_CHARACTERS, validateChildDraft, type ChildRegistrationInput } from '../childRegistration/childRegistrationData';
 import type { ExampleTransport } from './exampleTransport';
@@ -23,6 +24,18 @@ function turnPreview(index: number): TurnPreview | undefined {
 
 type MockChild = ChildRegistrationInput & { childId: string; createdAt: string };
 const guardianWindow = 15 * 60_000;
+const resetLifetime = 600_000;
+const resetResendDelay = 60_000;
+type MockReset = {
+  addressKey: string;
+  googleOnly: boolean;
+  retryAt: number;
+  expiresAt: number;
+  mistakes: number;
+  verified: boolean;
+};
+const resetToken = (id: string) => id + '.' + 'r'.repeat(43);
+const kstMillis = (epoch: number) => new Date(epoch + 9 * 3600_000).toISOString().replace('Z', '+09:00');
 const kstSeconds = (epoch: number) => new Date(epoch + 9 * 3600_000).toISOString().slice(0, 19) + '+09:00';
 
 function readProfile(body: BodyInit | undefined) {
@@ -71,6 +84,9 @@ export function registerExampleHandlers(scenario: ExampleScenario, guardian = cr
   let signedIn = scenario !== 'signedOut';
   let unlockedUntil = 0;
   let verification: { id: string; expiresAt: number; mistakes: number; token?: string } | undefined;
+  // 공개 재설정은 PIN 발급 건과 분리한다. 이메일·번호·토큰·새 비밀번호 원문은 보관하지 않는다.
+  let resetNamespace: string | undefined;
+  const resets = new Map<string, MockReset>();
   let registered: MockChild | undefined = scenario === 'childRegistered' ? {
     childId: MOCK_CHILD_ID, name: '도담친구', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE',
     characterId: CHILD_CHARACTERS[0].id, interests: [], createdAt: '2026-10-02T09:00:00+09:00',
@@ -92,6 +108,7 @@ export function registerExampleHandlers(scenario: ExampleScenario, guardian = cr
     if (method === 'POST' && path === '/auth/logout') {
       if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
       signedIn = false;
+      resets.clear();
       unlockedUntil = 0;
       verification = undefined;
       active = undefined;
@@ -107,9 +124,10 @@ export function registerExampleHandlers(scenario: ExampleScenario, guardian = cr
       return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Request-ID': requestId } });
     }
     if (method === 'POST' && (path === '/auth/email-verifications' || path === '/auth/email-verifications/verify'
+      || path === '/auth/password-resets'
       || path === '/guardian/unlock'
       || path === '/guardian/pin')) {
-      if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
+      if (!signedIn && path.startsWith('/guardian/')) return error(401, 'AUTHENTICATION_REQUIRED');
       const invalid = () => error(400, 'VALIDATION_FAILED');
       let input: Record<string, unknown>;
       try {
@@ -129,9 +147,46 @@ export function registerExampleHandlers(scenario: ExampleScenario, guardian = cr
         unlockedUntil = Math.floor(now / 1000) * 1000 + 30 * 60_000;
         return json(200, { data: { guardianUnlockedUntil: kstSeconds(unlockedUntil) } });
       }
+      const resetLimit = (retryAt: number) => json(429,
+        { error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED', requestId, fields: [] } },
+        { 'Retry-After': String(Math.max(1, Math.ceil((retryAt - now) / 1000))) });
+      if (path === '/auth/password-resets') {
+        const { verificationToken, newPassword } = input;
+        if (Object.keys(input).length !== 2 || typeof newPassword !== 'string' || validateSignupPassword(newPassword)
+          || typeof verificationToken !== 'string' || verificationToken.length !== 80
+          || !isUuid(verificationToken.slice(0, 36)) || !/^\.[A-Za-z0-9_-]{43}$/.test(verificationToken.slice(36))) return invalid();
+        const id = verificationToken.slice(0, 36);
+        const reset = resets.get(id);
+        if (!reset?.verified || reset.expiresAt <= now || verificationToken !== resetToken(id)) {
+          return error(400, 'VERIFICATION_INVALID');
+        }
+        if (reset.googleOnly) return error(409, 'PASSWORD_RESET_NOT_AVAILABLE');
+        resets.delete(id);
+        return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Request-ID': requestId } });
+      }
       const until = now + 5 * 60_000;
-      const deadline = new Date(until + 9 * 3600_000).toISOString().replace('Z', '+09:00');
+      const deadline = kstMillis(until);
       if (path === '/auth/email-verifications') {
+        if (input.purpose === 'RESET_PASSWORD') {
+          const email = typeof input.email === 'string'
+            ? input.email.replace(/^[\p{Z}\u0009-\u000d\u001c-\u001f]+|[\p{Z}\u0009-\u000d\u001c-\u001f]+$/gu, '').toLowerCase() : '';
+          if (Object.keys(input).length !== 2 || !isAccountEmail(email)) return invalid();
+          resetNamespace ??= uuid.v4();
+          const addressKey = uuid.v5(email, resetNamespace);
+          for (const [id, previous] of resets) {
+            if (previous.expiresAt <= now) resets.delete(id);
+            else if (previous.addressKey === addressKey) {
+              if (previous.retryAt > now) return resetLimit(previous.retryAt);
+              resets.delete(id);
+            }
+          }
+          const challengeId = uuid.v4();
+          const expiresAt = now + resetLifetime;
+          resets.set(challengeId, { addressKey, googleOnly: email === 'google@example.com',
+            retryAt: now + resetResendDelay, expiresAt, mistakes: 0, verified: false });
+          return json(200, { data: { challengeId, expiresAt: kstMillis(expiresAt) } });
+        }
+        if (!signedIn) return error(401, 'AUTHENTICATION_REQUIRED');
         if (input.purpose !== 'PIN_SETUP' || Object.keys(input).length !== 1) return invalid();
         if (hasPin) return error(409, 'PIN_ALREADY_SET');
         verification = { id: uuid.v4(), expiresAt: until, mistakes: 0 };
@@ -140,6 +195,22 @@ export function registerExampleHandlers(scenario: ExampleScenario, guardian = cr
       if (path === '/auth/email-verifications/verify') {
         if (Object.keys(input).length !== 2 || !isUuid(input.challengeId) || typeof input.code !== 'string'
           || !/^[0-9]{6}$/.test(input.code)) return invalid();
+        const reset = resets.get(input.challengeId);
+        if (!signedIn || reset) {
+          if (!reset || reset.verified || reset.expiresAt <= now || reset.mistakes >= 5) {
+            return error(400, 'VERIFICATION_INVALID');
+          }
+          if (input.code !== '012345') {
+            reset.mistakes += 1;
+            if (reset.mistakes < 5) return error(400, 'VERIFICATION_INVALID');
+            // 번호는 폐기하고 같은 주소의 남은 재발급 제한만 유지한다.
+            reset.expiresAt = reset.retryAt;
+            return resetLimit(reset.retryAt);
+          }
+          reset.verified = true;
+          reset.expiresAt = now + resetLifetime;
+          return json(200, { data: { verificationToken: resetToken(input.challengeId), tokenExpiresAt: kstMillis(reset.expiresAt) } });
+        }
         if (hasPin) return error(409, 'PIN_ALREADY_SET');
         if (!verification || verification.token || verification.expiresAt <= now
           || input.challengeId !== verification.id) return error(400, 'VERIFICATION_INVALID');
@@ -360,6 +431,7 @@ export function registerExampleHandlers(scenario: ExampleScenario, guardian = cr
   };
   return Object.assign(handle, { signInWithGoogle() {
     signedIn = true;
+    resets.clear();
     verification = undefined;
     unlockedUntil = 0;
   } });

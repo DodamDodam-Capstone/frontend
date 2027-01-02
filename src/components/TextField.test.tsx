@@ -1,8 +1,44 @@
 import { useState } from 'react';
-import { expect, jest, test } from '@jest/globals';
+import { afterEach, describe, expect, jest, test } from '@jest/globals';
 import { fireEvent, render, screen, userEvent } from '@testing-library/react-native';
+import { Platform, StyleSheet } from 'react-native';
 
 import { TextField } from './TextField';
+
+describe.each(['ios', 'android'] as const)('%s 단일행 세로 정렬', os => {
+  afterEach(() => { jest.restoreAllMocks(); });
+
+  test.each([
+    { label: '일반', compact: false, secureTextEntry: false },
+    { label: '비밀번호', compact: false, secureTextEntry: true },
+    { label: '재설정 이메일', compact: true, secureTextEntry: false },
+    { label: '새 비밀번호', compact: true, secureTextEntry: true },
+  ])('$label 안내와 입력은 플랫폼별 행 높이와 기존 글꼴·패딩을 유지한다', async field => {
+    jest.replaceProperty(Platform, 'OS', os);
+    function Example() {
+      const [value, setValue] = useState('');
+      return <TextField {...field} placeholder="입력해 주세요" value={value} onChangeText={setValue} />;
+    }
+    await render(<Example />);
+    const input = screen.getByLabelText(field.label);
+    function check(focused: boolean) {
+      expect(StyleSheet.flatten(input.props.style).lineHeight).toBe(os === 'ios' ? undefined : 23.8);
+      expect(input).toHaveStyle({
+        fontFamily: 'NanumSquareRoundR', fontSize: 17, letterSpacing: -0.17,
+        minHeight: field.compact ? 56 : 60, borderWidth: focused ? 3 : 2,
+        paddingHorizontal: focused ? 17 : 18, paddingVertical: focused ? 13 : 14,
+      });
+    }
+    expect(input).toHaveProp('placeholder', '입력해 주세요');
+    check(false);
+    await fireEvent(input, 'focus');
+    await fireEvent.changeText(input, '가나다');
+    expect(input).toHaveDisplayValue('가나다');
+    check(true);
+    await fireEvent(input, 'blur');
+    check(false);
+  });
+});
 
 test('보이는 라벨로 입력을 찾고 공백을 포함한 입력값을 그대로 전달한다', async () => {
   function Example() {
