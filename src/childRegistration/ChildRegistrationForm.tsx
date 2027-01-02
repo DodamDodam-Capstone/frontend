@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityInfo, Animated, BackHandler, Easing, Image, Keyboard, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet,
   TextInput, useAnimatedValue, useWindowDimensions, View, type Text,
 } from 'react-native';
 
+import { EntryFocusDeferred } from '../auth/GoogleEntrance';
 import { ChildRegistrationProgress } from '../auth/SignupProgress';
 import { AppText } from '../components/AppText';
 import { AuthNotice } from '../auth/AuthNotice';
@@ -74,6 +75,7 @@ export function ChildRegistrationForm({
   const interestNotice = useRef<View>(null);
   const content = useRef<View>(null);
   const heading = useRef<Text>(null);
+  const deferFocus = useContext(EntryFocusDeferred);
   const pickerTrigger = useRef<View>(null);
   const birthDateText = draft.birthDate.replaceAll('-', '.');
   const selectedGender = genders.find(gender => gender.id === draft.gender);
@@ -172,8 +174,8 @@ export function ChildRegistrationForm({
   }, [entryStep, progress, reduceMotion]);
 
   useEffect(() => {
-    if (heading.current) AccessibilityInfo.sendAccessibilityEvent(heading.current, 'focus');
-  }, [title]);
+    if (!deferFocus && heading.current) AccessibilityInfo.sendAccessibilityEvent(heading.current, 'focus');
+  }, [title, deferFocus]);
 
   useEffect(() => {
     if (pickerVisible) return;

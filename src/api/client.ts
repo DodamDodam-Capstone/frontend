@@ -48,6 +48,8 @@ export type ApiClient = {
   commitIfCurrent(context: AuthContext | undefined, apply: () => undefined): boolean;
   expireIfCurrent(context: AuthContext | undefined, onExpired: (next: AuthContext) => undefined): boolean;
   discardRequestContexts(): void;
+  resetAfterOAuth(): Promise<void>;
+  readonly signInMockGoogle?: () => void;
   request(request: ApiRequest, beforeSend?: () => boolean,
     onCancelledCsrfLimit?: (failure: CsrfFailure) => void): Promise<ApiResult>;
   authTransition(request: ApiRequest, classify: (response: Response) => AuthOutcome | Promise<AuthOutcome>,
@@ -314,6 +316,20 @@ export function createApiClient(
     return { kind: startedHere ? 'refreshed' : 'already_recovered' };
   }
 
+  // 브라우저 복귀는 POST를 만들지 않는다. 이전 요청의 쿠키 적용이 끝난 뒤 새 토큰을 발급한다.
+  async function resetAfterOAuth() {
+    if (transitioning) throw new Error('Authentication transition in progress');
+    transitioning = true;
+    generation += 1;
+    const previous = [...inFlight, ...headersPending, recoveryPending, csrf.settlePending()];
+    csrf.invalidate();
+    try {
+      await Promise.allSettled(previous);
+    } finally {
+      transitioning = false;
+    }
+  }
+
   async function authTransition(value: ApiRequest, classify: (response: Response) => AuthOutcome | Promise<AuthOutcome>,
     beforeSend?: () => boolean): Promise<AuthTransitionResult> {
     const prepared = prepareRequest(value);
@@ -366,6 +382,7 @@ export function createApiClient(
       if (isCurrentContext(context)) csrf.clearLimit();
     },
     prepareCsrf, recoverCsrf, captureCurrentContext, request, authTransition, isCurrentContext, commitIfCurrent, expireIfCurrent,
-    discardRequestContexts,
+    discardRequestContexts, resetAfterOAuth,
+    ...(mock?.signInWithGoogle ? { signInMockGoogle: mock.signInWithGoogle } : {}),
   } };
 }

@@ -4,6 +4,7 @@ import { AccessibilityInfo, type Animated, BackHandler, Platform, ScrollView, St
 import { classifyRecovery } from '../api/recovery';
 import { parseApiResponse } from '../api/response';
 import type { LogoutFailure } from '../auth/logout';
+import { GoogleEntrance } from '../auth/GoogleEntrance';
 import { AppText } from '../components/AppText';
 import { DialogButton } from '../components/FeedbackDialog';
 import { useRetrySeconds } from '../components/useRetrySeconds';
@@ -44,6 +45,7 @@ type HomeEntryProps = {
   childId?: string;
   openGuardianOnEntry?: boolean;
   animateRegistrationEntry?: boolean;
+  animateGoogleEntry?: boolean;
   reduceMotion: boolean;
   logoutRetryAt?: number;
   logoutFeedback?: string;
@@ -52,7 +54,7 @@ type HomeEntryProps = {
 };
 
 export function HomeEntry({
-  visit, childId, openGuardianOnEntry, animateRegistrationEntry = false, reduceMotion, logoutRetryAt, logoutFeedback, logoutFailure, logoutPending,
+  visit, childId, openGuardianOnEntry, animateGoogleEntry, animateRegistrationEntry = false, reduceMotion, logoutRetryAt, logoutFeedback, logoutFailure, logoutPending,
 }: HomeEntryProps) {
   const {
     getGuardianSetup, getGuardianAccess,
@@ -69,6 +71,7 @@ export function HomeEntry({
   const opened = useRef(false);
   const request = useRef<AbortController | null>(null);
   const registrationEntrancePending = useRef(animateRegistrationEntry);
+  const [showGoogleEntry, setShowGoogleEntry] = useState(animateGoogleEntry);
   const logoutSeconds = useRetrySeconds(logoutRetryAt);
   const logoutButtonRef = useRef<View>(null);
   const guardianButtonRef = useRef<View>(null);
@@ -322,7 +325,11 @@ export function HomeEntry({
   }
 
   // 요청 중에는 민감한 화면 트리를 제거하되 현재 방문의 목적지와 조회 결과는 유지한다.
-  if (logoutPending) return null;
+  if (logoutPending) {
+    // 로그아웃이 거절돼 같은 방문의 홈을 다시 그려도 진입 효과는 반복하지 않는다.
+    if (showGoogleEntry) setShowGoogleEntry(false);
+    return null;
+  }
 
   // CLOSING 복귀에서도 안내가 끝날 때까지 같은 화면을 유지한다. 실제 요청 기한은 이전 값으로 제한한다.
   const deadline = state.kind === 'ready' ? state.talkUntil ?? state.refreshAt : undefined;
@@ -344,7 +351,7 @@ export function HomeEntry({
       onRetry={() => { if (!blocked) void load('retry'); }} {...logoutProps} />,
   };
 
-  return <View style={styles.screen}>
+  const home = (
     <View style={styles.screen} pointerEvents={blocked ? 'none' : 'auto'} accessibilityElementsHidden={blocked}
       importantForAccessibility={blocked ? 'no-hide-descendants' : 'auto'}>
       {(destination && !renderConversation) || !childId
@@ -362,6 +369,11 @@ export function HomeEntry({
           guardianButtonRef={guardianButtonRef} onGuardian={() => open({ route: HOME_DESTINATIONS.guardian, childId })}
           onRefresh={() => { if (!blocked && !returnPhase) void load('refresh'); }} />}
     </View>
+  );
+  return <View style={styles.screen}>
+    {showGoogleEntry
+      ? <GoogleEntrance reduceMotion={reduceMotion} ready={state.kind === 'ready'}>{home}</GoogleEntrance>
+      : home}
     {dialogOpen && <HomeLogoutDialog kind={logoutFailure ?? 'failed'} onDismiss={dismiss} />}
     {guardian && setup && !dialogOpen && <GuardianSetupView {...setup} issue={setup.issue}
       onCodeChange={guardian.changeCode} onIssue={guardian.issue} onVerify={guardian.verify}

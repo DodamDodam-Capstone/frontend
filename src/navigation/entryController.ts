@@ -1,10 +1,12 @@
 import { isAccountView } from '../api/accountView';
 import type { ApiClient, ApiResult, AuthContext } from '../api/client';
 import { csrfRetryEpoch } from '../api/csrf';
-import { classifyRecovery, readCsrfFailure, type RecoveryDecision } from '../api/recovery';
+import { classifyRecovery, parseRetryAfter, readCsrfFailure, type RecoveryDecision } from '../api/recovery';
 import { parseApiResponse } from '../api/response';
 import { submitEmailLogin, type LoginFeedback } from '../auth/emailLogin';
 import { createEmailVerification, type EmailVerificationFlow } from '../auth/emailVerification';
+import { createGoogleLogin } from '../auth/googleLogin';
+import { readEnvironment, type EnvironmentInput } from '../config/env';
 import { submitLogoutRequest, type LogoutFailure } from '../auth/logout';
 import { validateChildDraft, type ChildCharacter, type ChildDraft, type ChildFieldErrors } from '../childRegistration/childRegistrationData';
 import { requestChildRegistration, requestRegisteredChild } from '../childRegistration/childRegistrationRequest';
@@ -55,7 +57,7 @@ type EntryVisit = Omit<EntryRoute, 'child' | 'accountId' | 'guardian'> & {
   childId?: string;
   visit: number;
   generation: number;
-  transition?: 'registration-complete';
+  transition?: 'registration-complete' | 'google-login';
   loginRetryAt?: number;
   loginFeedback?: LoginFeedback;
   loginBlocked?: boolean;
@@ -82,17 +84,25 @@ function routeForAccount(value: unknown, receivedAt: number, date: string | null
 
 function rateLimit(decision: RecoveryDecision, receivedAt: number): EntryError | undefined {
   if (decision.kind !== 'rate_limited') return;
-  return decision.retryAfter.kind === 'valid' ? {
-    kind: 'error', reason: 'rate_limited', retryAt: receivedAt + decision.retryAfter.seconds * 1000,
-  } : { kind: 'error', reason: 'rate_limited' };
+  if (decision.retryAfter.kind === 'valid') {
+    const until = receivedAt + decision.retryAfter.seconds * 1000;
+    if (Number.isSafeInteger(until)) return { kind: 'error', reason: 'rate_limited', retryAt: until };
+  }
+  return { kind: 'error', reason: 'rate_limited' };
 }
 
-async function prepareCsrf(client: ApiClient): Promise<NonNullable<EntryAttempt['csrf']>> {
+async function prepareCsrf(client: ApiClient, onGoogleLimit?: (until?: number) => void): Promise<NonNullable<EntryAttempt['csrf']>> {
   const result = await client.prepareCsrf();
   if (result.ok) return { kind: 'ready' };
+  if (onGoogleLimit && result.reason === 'network') return { kind: 'error', reason: 'request_failed' };
   if (result.reason === 'deferred') return { kind: 'deferred', retryAt: result.retryAt };
   if (result.reason === 'http' && result.status === 429) {
     const receivedAt = Date.now();
+    if (onGoogleLimit) {
+      const after = parseRetryAfter(result.meta.headers.retryAfter);
+      const until = after.kind === 'valid' ? receivedAt + after.seconds * 1000 : undefined;
+      onGoogleLimit(Number.isSafeInteger(until) ? until : undefined);
+    }
     const parsed = await readCsrfFailure(result);
     const limited = parsed && rateLimit(classifyRecovery(parsed, 'general'), receivedAt);
     if (limited) return limited;
@@ -107,6 +117,7 @@ function combineFailures(account: EntryError | undefined, csrf: EntryError | und
 
 export function createEntryController(
   client: ApiClient, readForegroundGeneration: () => number, childCharacters: readonly ChildCharacter[] = [],
+  environment: EnvironmentInput = readEnvironment(),
 ) {
   let snapshot: EntrySnapshot = loading;
   const listeners = new Set<() => void>();
@@ -148,6 +159,20 @@ export function createEntryController(
   let registrationRefresh: RegistrationRefresh | undefined;
   let registrationLimit: { accountId: string; retryAt: number } | undefined;
 
+  const google = createGoogleLogin(client, environment, {
+    current: owner => mounted && !suspended && isForegroundGeneration() && (owner === undefined
+      || (snapshot.kind === 'route' && snapshot.route === ROUTES.login && snapshot.visit === owner)),
+    ready: async () => {
+      await currentAttempt?.accountCheck;
+      await entryCsrf;
+    },
+    blocked: () => !!signup || loginPending || logoutPending || loginCsrfRecovery || loginRetryAt > Date.now(),
+    changed: () => { if (snapshot.kind === 'route') setSnapshot({ ...snapshot }); },
+    login: () => publish({ kind: 'route', route: ROUTES.login }),
+    loading: () => { entryMode = 'checking'; discardAttempt(); },
+    check: () => refresh(),
+  });
+
   function clearRegistration() {
     registrationDraft = undefined;
     registrationCheck = undefined;
@@ -170,7 +195,8 @@ export function createEntryController(
 
   function openSignup() {
     if (!mounted || suspended || !isForegroundGeneration() || snapshot.kind !== 'route'
-      || snapshot.route !== ROUTES.login || signup || loginPending || logoutPending || loginCsrfRecovery) return;
+      || snapshot.route !== ROUTES.login || signup || google.pending() || loginPending || logoutPending || loginCsrfRecovery) return;
+    google.clear();
     const signupMount = mountId;
     const flow: EmailVerificationFlow = createEmailVerification(client, 'SIGNUP', {
       isActive: () => mounted && !suspended && isForegroundGeneration() && signup === flow
@@ -228,8 +254,7 @@ export function createEntryController(
     registrationCheck = undefined;
   }
 
-  function publish(next: typeof loading | EntryRoute | EntryError) {
-    let transition: EntryVisit['transition'];
+  function publish(next: typeof loading | EntryRoute | EntryError, transition?: EntryVisit['transition']) {
     registrationAccountId = undefined;
     if (next.kind === 'route') {
       if (logoutRoute !== next.route) logoutFeedback = undefined;
@@ -370,7 +395,7 @@ export function createEntryController(
   }
 
   function completeOnboarding() {
-    if (!mounted || entryMode === 'protected') return;
+    if (!mounted || entryMode === 'protected' || google.pending()) return;
     entryMode = 'public';
     if (!suspended && isForegroundGeneration()) showPublicEntry();
   }
@@ -408,6 +433,14 @@ export function createEntryController(
     const failure = combineFailures(account?.kind === 'error' ? account : undefined, csrf?.kind === 'error' ? csrf : undefined);
     const next = failure ?? (account?.kind === 'route' && csrf?.kind === 'ready' ? account : undefined);
     if (!next) return;
+    if (google.checking() && failure) {
+      // 두 결과와 기한을 함께 확인한다. 401은 checkAccount가 별도로 처리한다.
+      if (account && csrf) {
+        retryAt = Math.max(retryAt, failure.retryAt ?? 0);
+        google.recover(failure.reason === 'request_failed' ? 'offline' : 'unavailable', failure.retryAt);
+      }
+      return;
+    }
     // 계정 응답을 기다리는 동안 CSRF 실패는 알리되, 보호 화면은 두 결과가 모두 준비된 뒤에 결정한다.
     client.commitIfCurrent(attempt.context, () => {
       retryAt = Math.max(retryAt, failure?.retryAt ?? 0);
@@ -416,13 +449,19 @@ export function createEntryController(
         if (account) showPublicEntry();
         return;
       }
-      publish(next);
+      const googleLogin = next.kind === 'route' && google.confirmingReturn();
+      if (next.kind === 'route') google.clear();
+      publish(next, googleLogin ? 'google-login' : undefined);
     });
   }
 
   async function checkAccount(attempt: EntryAttempt) {
     const sentAt = Date.now();
-    const result = await client.request({ method: 'GET', path: '/auth/me', signal: attempt.aborter.signal });
+    const result = await client.request({ method: 'GET', path: '/auth/me', signal: attempt.aborter.signal,
+      onRetryAt: until => {
+        if (currentAttempt === attempt && client.isCurrentContext(attempt.context)) google.limit(until);
+      },
+    });
     if (!isCurrentAttempt(attempt)) return;
     if (result.kind === 'stale_response' || (result.kind === 'not_sent' && result.reason !== 'invalid_request')) {
       discardAttempt();
@@ -435,11 +474,13 @@ export function createEntryController(
         attempt.account = { kind: 'error', reason: 'request_failed' };
       } else {
         const receivedAt = Date.now();
+        if (result.response.status === 429) google.limit();
         const parsed = await parseApiResponse(result.response, jsonResponse);
         if (!isCurrentAttempt(attempt)) return;
         const decision = classifyRecovery(parsed, 'general');
         if (decision.kind === 'authentication_required') {
           // CSRF 실패나 지연은 확정된 미인증 구분을 막지 않는다.
+          if (google.checking()) google.signedOut();
           attempt.expired = receiveExpiry(result.context);
           return;
         }
@@ -458,6 +499,7 @@ export function createEntryController(
           return;
         }
         if (route) {
+          if (!google.checking()) google.clear();
           entryMode = 'protected';
           discardSignup();
           if (!attempt.csrf && snapshot.kind === 'route' && snapshot.route === ROUTES.login) publish(loading);
@@ -471,7 +513,7 @@ export function createEntryController(
   }
 
   async function refresh(expectedRegistration?: RegistrationRefresh): Promise<void> {
-    if (!mounted || suspended) return;
+    if (!mounted || suspended || (google.pending() && !google.checking())) return;
     const nextGeneration = readForegroundGeneration();
     if (logoutPending) {
       if (generation !== nextGeneration) discardAttempt();
@@ -484,6 +526,10 @@ export function createEntryController(
       return;
     }
     if (retryAt > Date.now()) {
+      if (google.checking()) {
+        google.recover('unavailable', retryAt);
+        return;
+      }
       if (entryMode === 'public' && nextGeneration >= 0) {
         generation = nextGeneration;
         showPublicEntry();
@@ -515,7 +561,17 @@ export function createEntryController(
       // Strict Mode에서 즉시 정리된 첫 실행은 전송하지 않는다.
       await Promise.resolve();
       if (!isCurrentAttempt(attempt)) return;
-      const csrf = prepareCsrf(client).then(async (result) => {
+      const csrf = prepareCsrf(client, google.checking() ? until => {
+        if (entryCsrf !== csrf) return;
+        // 같은 /me의 401로 문맥이 닫혀도 진행 중이던 발급의 제한만 로그인 폼에 넘긴다.
+        if (attempt.expired) {
+          if (until && entryMode === 'public' && generation === requestedGeneration) waitToRetryLogin(until, true);
+          return;
+        }
+        if (currentAttempt !== attempt || !client.isCurrentContext(attempt.context)) return;
+        google.limit(until);
+        if (until) waitToRetryLogin(until, true);
+      } : undefined).then(async (result) => {
         if (result.kind === 'deferred') {
           // 보호 화면에서 받은 발급 제한은 /me의 만료·계정 변경 판정을 막거나 로그인에 이월하지 않는다.
           await attempt.accountCheck;
@@ -531,6 +587,10 @@ export function createEntryController(
           if (result.kind === 'deferred') {
             if (entryCsrf === csrf) entryCsrf = undefined;
             const until = Math.max(retryAt, csrfRetryEpoch(result.retryAt) ?? 0);
+            if (google.checking()) {
+              google.recover('unavailable', until > Date.now() ? until : undefined);
+              return;
+            }
             publish({ kind: 'error', reason: 'rate_limited', ...(until > Date.now() ? { retryAt: until } : {}) });
             return;
           }
@@ -556,15 +616,22 @@ export function createEntryController(
     }
   }
 
-  function start(): Promise<void> {
+  async function start(initial?: Promise<string | null>): Promise<void> {
     mounted = true;
     entryMode = 'checking';
+    if (initial) {
+      const started = mountId;
+      const url = await initial.catch(() => null);
+      if (!mounted || started !== mountId || currentAttempt || snapshot.kind !== 'loading') return;
+      google.initial(url);
+    }
     return refresh();
   }
 
   function suspend() {
     if (!mounted || suspended) return;
     suspended = true;
+    google.suspend();
     signup?.suspend();
     registrationOperation = undefined;
     // 방문은 이미 차단됐다. 문맥 폐기 전에 받은 제한만 보존하고, 복귀 시 publish가 계정·아이를 대조한다.
@@ -594,8 +661,16 @@ export function createEntryController(
   async function resume(fromInactive = false) {
     // 보존 원본은 세션 확인이 지연되거나 오류 화면이 유지되는 동안에도 보호한다.
     if (mounted && (suspended || fromInactive)) void checkPendingVoicePermission(conversation?.voice, true);
-    if (!suspended) return;
+    if (!suspended) {
+      if (fromInactive && google.browser()) await google.resume();
+      return;
+    }
     suspended = false;
+    if (google.pending()) {
+      generation = readForegroundGeneration();
+      await google.resume();
+      return;
+    }
     if (snapshot.kind === 'error') {
       // 기존 오류를 자동 재조회하지 않아도 온보딩 완료는 현재 전경에서 처리한다.
       generation = readForegroundGeneration();
@@ -619,11 +694,12 @@ export function createEntryController(
   }
 
   async function submitLogin(email: string, password: string): Promise<LoginFeedback | undefined> {
-    if (!mounted || suspended || signup || loginPending || logoutPending || loginCsrfRecovery || !isForegroundGeneration()
+    if (!mounted || suspended || signup || google.pending() || loginPending || logoutPending || loginCsrfRecovery || !isForegroundGeneration()
       || snapshot.kind !== 'route' || snapshot.route !== ROUTES.login) return;
     const submittedVisit = snapshot.visit;
     const isSameForm = () => mounted && !suspended && isForegroundGeneration()
       && snapshot.kind === 'route' && snapshot.visit === submittedVisit;
+    google.clear();
     loginPending = true;
     let result;
     try {
@@ -742,6 +818,7 @@ export function createEntryController(
 
   function stop() {
     mounted = false;
+    google.clear();
     discardGuardian();
     discardSignup();
     clearRegistration();
@@ -972,6 +1049,7 @@ export function createEntryController(
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
+    googleControls: google.controls, receiveGoogleLink: google.link, onGoogleInactive: google.inactive,
     start, completeOnboarding, suspend, resume, reenterTask, refresh, retry, stop, receiveProtectedAuthResult, submitLogin, submitLogout, dismissLogoutFeedback, retryLogoutCsrf,
     registration: { readRegistrationDraft, saveRegistrationDraft, continueRegistration, dismissLogoutFeedback },
     openSignup, closeSignup, isHomeVisitCurrent, getGuardianSetup, getGuardianAccess, getConversationScope, takeConversationReturn, getHomeRetryAt, rememberHomeRetry, submitChild, checkChildRegistration,

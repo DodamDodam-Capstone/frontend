@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StatusBar } from 'expo-status-bar';
-import { AppState, ScrollView, StyleSheet, View } from 'react-native';
+import { AppState, Linking, ScrollView, StyleSheet, View } from 'react-native';
 
 import { createApiClient } from './src/api/client';
 import { SignupVerificationScreen } from './src/auth/SignupVerificationScreen';
@@ -13,7 +13,7 @@ import { useRetryWaiting } from './src/components/useRetryWaiting';
 import { useReduceMotion } from './src/components/useReduceMotion';
 import { cleanReplyCache } from './src/conversation/reply/replyPlayer';
 import { previewMode } from './src/conversation/reply/replyPreview';
-import { readEnvironment } from './src/config/env';
+import { readEnvironment, resolveOAuthConfig } from './src/config/env';
 import { createEntryController, type EntrySnapshot } from './src/navigation/entryController';
 import { EntryDestination } from './src/navigation/EntryDestination';
 import { EntryPrivacySurface, readForegroundGeneration, subscribeToTaskReentry } from './src/navigation/entryPrivacy';
@@ -52,10 +52,11 @@ function EntryContent({ controller }: { controller: EntryController }) {
         {signup
           ? <SignupVerificationScreen flow={signup} onBack={() => controller.closeSignup(signup)} />
           : <EntryDestination route={state.route} visit={state.visit} childId={state.childId}
-            openSignup={controller.openSignup} loginRetryAt={state.loginRetryAt} loginFeedback={state.loginFeedback}
+            google={controller.googleControls(state.visit)} openSignup={controller.openSignup} loginRetryAt={state.loginRetryAt} loginFeedback={state.loginFeedback}
             loginBlocked={state.loginBlocked} loginCsrfRecovery={state.loginCsrfRecovery}
             registration={controller.registration} registrationCheck={state.registrationCheck}
             registrationRetryAt={state.registrationRetryAt}
+            animateGoogleEntry={state.transition === 'google-login'}
             animateRegistrationEntry={state.transition === 'registration-complete'} reduceMotion={reduceMotion}
             logoutPending={state.logoutPending} logoutFailure={state.logoutFailure}
             logoutRetryAt={state.logoutRetryAt} logoutFeedback={state.logoutFeedback} />}
@@ -72,13 +73,14 @@ function EntryContent({ controller }: { controller: EntryController }) {
 export default function App() {
   const [startup] = useState(() => {
     const environment = readEnvironment();
-    const result = createApiClient(environment, previewMode() ? { scenario: 'childRegistered' } : undefined);
+    const result = createApiClient(environment, { scenario: previewMode() ? 'childRegistered' : 'signedOut' });
     if (!result.ok) return null;
     const client = result.value;
     const childCharacters = CHILD_CHARACTERS;
-    const controller = createEntryController(client, readForegroundGeneration, childCharacters);
+    const controller = createEntryController(client, readForegroundGeneration, childCharacters, environment);
     return {
       controller,
+      googleLinks: environment.apiMode === 'real' && resolveOAuthConfig(environment).ok,
       session: {
         client,
         receiveProtectedAuthResult: controller.receiveProtectedAuthResult,
@@ -110,14 +112,18 @@ export default function App() {
     cleanReplyCache();
     let inactive = false;
     const subscription = AppState.addEventListener('change', status => {
+      if (status === 'inactive') controller.onGoogleInactive();
       if (status === 'background') controller.suspend();
       if (status === 'active') void controller.resume(inactive);
       inactive = status === 'inactive';
     });
     const taskSubscription = subscribeToTaskReentry(controller.reenterTask);
-    void controller.start();
+    const links = startup.googleLinks
+      ? Linking.addEventListener('url', event => controller.receiveGoogleLink(event.url)) : undefined;
+    void controller.start(startup.googleLinks ? Linking.getInitialURL() : undefined);
     if (AppState.currentState === 'background') controller.suspend();
     return () => {
+      links?.remove();
       subscription.remove();
       taskSubscription?.remove();
       controller.stop();

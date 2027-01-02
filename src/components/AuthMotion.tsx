@@ -17,7 +17,7 @@ function useMotionEnabled() {
   return foreground && !reduceMotion;
 }
 
-export function LoadingDots() {
+export function LoadingDots({ compact = false }: { compact?: boolean }) {
   const enabled = useMotionEnabled();
   const phase = useAnimatedValue(0);
 
@@ -34,17 +34,17 @@ export function LoadingDots() {
   }, [enabled, phase]);
 
   return (
-    <View style={styles.row} aria-hidden>
+    <View style={[styles.row, compact && { gap: 5 }]} aria-hidden>
       {dotColors.map((backgroundColor, index) => {
         const start = index * 0.2;
         const translateY = phase.interpolate({
           inputRange: [start, start + 0.1, start + 0.2, start + 0.3, start + 0.4],
-          outputRange: [0, -4.5, -6, -4.5, 0],
+          outputRange: compact ? [0, -1.5, -2, -1.5, 0] : [0, -4.5, -6, -4.5, 0],
           extrapolate: 'clamp',
         });
         return (
           <Animated.View key={backgroundColor}
-            style={[styles.dot, { backgroundColor, transform: [{ translateY }] }]} />
+            style={[styles.dot, compact && { width: 8, height: 8 }, { backgroundColor, transform: [{ translateY }] }]} />
         );
       })}
     </View>

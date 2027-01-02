@@ -84,7 +84,8 @@ describe('OAuth 복귀 설정 준비', () => {
     'javascript:alert(1)', 'data:text/plain,abc',
     'dev.dodamdodamcapstone.dodamdodam://oauth/callback?code=secret',
     'dev.dodamdodamcapstone.dodamdodam://oauth/callback#token',
-    '/login/oauth2/code/google',
+    '/login/oauth2/code/google', 'https://api.example.invalid/login/oauth2/code/google',
+    'https://app.example.invalid/oauth/../callback', 'https://app.example.invalid/OAuth%2fcallback',
   ])('개발 서버·미등록 scheme·인증 결과가 포함된 URI를 설정으로 허용하지 않는다: %s', (oauthRedirectUri) => {
     expect(resolveOAuthConfig({ ...development, oauthRedirectUri })).toEqual({
       ok: false, errors: [{ variable: 'EXPO_PUBLIC_OAUTH_REDIRECT_URI', code: 'invalid_url' }],

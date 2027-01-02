@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Image, Keyboard, Pressable, ScrollView, StyleSheet, type TextInput, View } from 'react-native';
+import { BackHandler, Image, Keyboard, Pressable, ScrollView, StyleSheet, type TextInput, View } from 'react-native';
 
 import { AppText } from '../components/AppText';
 import { Button } from '../components/Button';
 import { ErrorMessage } from '../components/ErrorMessage';
 import { TextField } from '../components/TextField';
+import { dialogStyles, FeedbackDialog } from '../components/FeedbackDialog';
+import { GoogleButton } from './GoogleButton';
+import type { GoogleLoginControls } from './googleLogin';
 import { AuthNotice } from './AuthNotice';
 import { useVerificationClock } from './VerificationPanel';
 import { colors, fonts, typography } from '../theme/tokens';
@@ -19,14 +22,15 @@ type LoginScreenProps = {
   blocked?: boolean;
   retrySecurity?: () => Promise<void>;
   openSignup?: () => void;
+  google?: GoogleLoginControls;
 };
 
 const symbol = require('../../assets/images/login/symbol.png');
 const rateLimitMessage = '요청이 많아요. 잠시 기다린 뒤 다시 시도해 주세요.';
 
-function LoginFrame({ children }: { children: ReactNode }) {
+function LoginFrame({ children, hidden }: { children: ReactNode; hidden?: boolean }) {
   return (
-    <View style={styles.screen}>
+    <View style={styles.screen} aria-hidden={hidden} pointerEvents={hidden ? 'none' : 'auto'}>
       <ScrollView bounces={false} style={styles.scroll} contentContainerStyle={styles.content}
         keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets>
         <View style={styles.form}>
@@ -58,23 +62,46 @@ export function SignedInLoginScreen({ continueRegistration, logoutDisabled, logo
   );
 }
 
-export function LoginScreen({ submit, retryAt, initialFeedback, blocked = false, retrySecurity, openSignup }: LoginScreenProps) {
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [feedback, setFeedback] = useState(initialFeedback);
+function GoogleRecovery({ recovery, retry, retryAt }: GoogleLoginControls) {
+  const now = useVerificationClock(undefined, undefined, undefined, retryAt);
+  const seconds = Math.max(0, Math.ceil(((retryAt ?? now) - now) / 1000));
+  useEffect(() => {
+    const listener = BackHandler.addEventListener('hardwareBackPress', () => true);
+    return () => listener.remove();
+  }, []);
+  return <View style={dialogStyles.overlay} accessibilityViewIsModal importantForAccessibility="yes">
+    <FeedbackDialog compact wide title="로그인 상태를 확인하지 못했어요"
+      description={recovery === 'offline' ? '인터넷 연결을 확인해 주세요.' : '잠시 후 다시 확인해 주세요.'}
+      primary={{ label: seconds ? `다시 확인 (${seconds}초)` : '다시 확인', disabled: seconds > 0, onPress: retry }} />
+  </View>;
+}
+
+export function LoginScreen({ google, submit, retryAt, initialFeedback, blocked = false, retrySecurity, openSignup }: LoginScreenProps) {
+  const [email, setEmail] = useState(google?.draft?.email ?? '');
+  const [password, setPassword] = useState(google?.draft?.password ?? '');
+  const [feedback, setFeedback] = useState<LoginFeedback | undefined>(google?.feedback ? { message: google.feedback } : initialFeedback);
   const [submitting, setSubmitting] = useState(false);
   const passwordInput = useRef<TextInput>(null);
   const inFlight = useRef(false);
   const mounted = useRef(false);
+  const openingGoogle = useRef(false);
   const now = useVerificationClock(undefined, undefined, undefined, retryAt);
   const seconds = Math.max(0, Math.ceil(((retryAt ?? now) - now) / 1000));
   const waiting = seconds > 0;
-  const signupDisabled = !openSignup || submitting || blocked || !!retrySecurity;
+  const googleBusy = !!google?.busy;
+  const locked = blocked || googleBusy || !!google?.recovery;
+  const signupDisabled = !openSignup || submitting || locked || !!retrySecurity;
+  const googleDisabled = !google || locked || submitting || waiting || !!retrySecurity;
+  const googleError = !!google?.feedback && google.feedback === feedback?.message && !waiting;
 
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+
+  useEffect(() => {
+    if (!googleBusy) openingGoogle.current = false;
+  }, [googleBusy]);
 
   function clearFieldError(field: 'email' | 'password') {
     setFeedback((current) => {
@@ -85,7 +112,7 @@ export function LoginScreen({ submit, retryAt, initialFeedback, blocked = false,
   }
 
   async function submitForm() {
-    if (inFlight.current || blocked || retrySecurity || (retryAt !== undefined && retryAt > Date.now())) return;
+    if (inFlight.current || openingGoogle.current || locked || retrySecurity || (retryAt !== undefined && retryAt > Date.now())) return;
     // 버튼 탭과 키보드 제출은 React의 상태가 갱신되기 전에도 연달아 올 수 있다.
     inFlight.current = true;
     setSubmitting(true);
@@ -110,47 +137,55 @@ export function LoginScreen({ submit, retryAt, initialFeedback, blocked = false,
   const fieldErrors = feedback?.fields ?? (credentialError ? { email: message, password: message } : undefined);
   const inlineMessage = fieldErrors?.email && fieldErrors.password ? message : fieldErrors?.email ?? fieldErrors?.password ?? message;
   return (
-    <LoginFrame>
-      <View style={styles.fields}>
-        <TextField label="이메일" placeholder="이메일을 입력해주세요." value={email}
-          onChangeText={(value) => { setEmail(value); clearFieldError('email'); }}
-          keyboardType="email-address" autoComplete="username" autoCapitalize="none" autoCorrect={false}
-          returnKeyType="next" submitBehavior="submit" onSubmitEditing={() => { passwordInput.current?.focus(); }}
-          authError error={fieldErrors?.email} showMessage={false} disabled={submitting} />
-        <TextField ref={passwordInput} label="비밀번호" placeholder="비밀번호를 입력해주세요." value={password}
-          onChangeText={(value) => { setPassword(value); clearFieldError('password'); }}
-          secureTextEntry autoComplete="current-password" autoCapitalize="none" autoCorrect={false}
-          returnKeyType="go" onSubmitEditing={() => { void submitForm(); }}
-          authError error={fieldErrors?.password} showMessage={false} disabled={submitting} />
-      </View>
-      <View style={[styles.helpRow, !credentialError && message && styles.aboveNotice]}>
-        {credentialError && inlineMessage && <AuthNotice message={inlineMessage} start />}
-        <Pressable accessibilityRole="button" accessibilityState={{ disabled: true }} disabled style={[styles.reset, styles.unavailable]}>
-          <AppText style={styles.resetLabel}>비밀번호를 잊으셨나요?</AppText>
-        </Pressable>
-      </View>
-      <View style={[styles.actions, !credentialError && message && styles.noticeActions]}>
-        {!credentialError && message && <AuthNotice message={message} countdown={waiting} />}
-        <Button label="로그인" onPress={() => { void submitForm(); }} loading={submitting}
-          disabled={waiting || blocked || !!retrySecurity} />
-        {retrySecurity && <Button label="보안 확인 다시 시도" variant="secondary" disabled={waiting} loading={blocked}
-          onPress={() => { void retrySecurity(); }} />}
-        <Pressable accessibilityRole="button" accessibilityState={{ disabled: signupDisabled }} disabled={signupDisabled}
-          onPress={openSignup} style={[styles.signUp, signupDisabled && styles.unavailable]}>
-          <AppText style={styles.signUpLabel}>이메일로 회원 가입</AppText>
-        </Pressable>
-      </View>
-      <View style={styles.social}>
-        <View style={styles.separator}>
-          <View style={styles.rule} />
-          <AppText style={styles.separatorLabel}>소셜 로그인</AppText>
-          <View style={styles.rule} />
+    <>
+      <LoginFrame hidden={!!google?.recovery}>
+        <View style={styles.fields}>
+          <TextField label="이메일" placeholder="이메일을 입력해주세요." value={email}
+            onChangeText={(value) => { setEmail(value); clearFieldError('email'); }}
+            keyboardType="email-address" autoComplete="username" autoCapitalize="none" autoCorrect={false}
+            returnKeyType="next" submitBehavior="submit" onSubmitEditing={() => { passwordInput.current?.focus(); }}
+            authError error={fieldErrors?.email} showMessage={false} disabled={submitting || locked} keepColorsWhenDisabled={googleBusy} />
+          <TextField ref={passwordInput} label="비밀번호" placeholder="비밀번호를 입력해주세요." value={password}
+            onChangeText={(value) => { setPassword(value); clearFieldError('password'); }}
+            secureTextEntry autoComplete="current-password" autoCapitalize="none" autoCorrect={false}
+            returnKeyType="go" onSubmitEditing={() => { void submitForm(); }}
+            authError error={fieldErrors?.password} showMessage={false} disabled={submitting || locked} keepColorsWhenDisabled={googleBusy} />
         </View>
-        <Pressable accessibilityRole="button" accessibilityState={{ disabled: true }} disabled style={[styles.google, styles.unavailable]}>
-          <AppText style={styles.googleLabel}>Google</AppText>
-        </Pressable>
-      </View>
-    </LoginFrame>
+        <View style={[styles.helpRow, !credentialError && message && styles.aboveNotice]}>
+          {credentialError && inlineMessage && <AuthNotice message={inlineMessage} start />}
+          <Pressable accessibilityRole="button" accessibilityState={{ disabled: true }} disabled style={[styles.reset, styles.unavailable]}>
+            <AppText style={styles.resetLabel}>비밀번호를 잊으셨나요?</AppText>
+          </Pressable>
+        </View>
+        <View style={[styles.actions, !credentialError && message && styles.noticeActions, googleError && { gap: 12 }]}>
+          {!credentialError && message && <AuthNotice message={message} countdown={waiting} google={googleError} />}
+          <Button label="로그인" onPress={() => { void submitForm(); }} loading={submitting}
+            disabled={waiting || locked || !!retrySecurity} keepColorsWhenDisabled={googleBusy} />
+          {retrySecurity && <Button label="보안 확인 다시 시도" variant="secondary" disabled={waiting} loading={blocked}
+            onPress={() => { void retrySecurity(); }} />}
+          <Pressable accessibilityRole="button" accessibilityState={{ disabled: signupDisabled }} disabled={signupDisabled}
+            onPress={() => { if (!inFlight.current && !openingGoogle.current && !signupDisabled) openSignup?.(); }} style={[styles.signUp, signupDisabled && styles.unavailable, googleError && { marginTop: 4 }]}>
+            <AppText style={styles.signUpLabel}>이메일로 회원 가입</AppText>
+          </Pressable>
+        </View>
+        <View style={styles.social}>
+          <View style={styles.separator}>
+            <View style={styles.rule} />
+            <AppText style={styles.separatorLabel}>소셜 로그인</AppText>
+            <View style={styles.rule} />
+          </View>
+          <GoogleButton busy={googleBusy} disabled={googleDisabled} restoreFocus={google?.restoreFocus}
+            onPress={() => {
+              if (!google || googleDisabled || inFlight.current || openingGoogle.current) return;
+              openingGoogle.current = true;
+              Keyboard.dismiss();
+              setFeedback(undefined);
+              google.start({ email, password });
+            }} />
+        </View>
+      </LoginFrame>
+      {google?.recovery && <GoogleRecovery {...google} />}
+    </>
   );
 }
 
@@ -184,6 +219,4 @@ const styles = StyleSheet.create({
   separator: { flexDirection: 'row', alignItems: 'center', gap: 30 },
   separatorLabel: { ...typography.label, fontFamily: fonts.bold, color: colors.textLabel },
   rule: { flex: 1, height: StyleSheet.hairlineWidth, backgroundColor: colors.textLabel },
-  google: { minHeight: 56, borderRadius: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surfaceWhite, paddingVertical: 15, paddingHorizontal: 20 },
-  googleLabel: { ...typography.input, fontFamily: fonts.bold, color: colors.textSocial, textAlign: 'center' },
 });
