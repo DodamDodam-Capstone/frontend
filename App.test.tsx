@@ -73,7 +73,7 @@ jest.mock('./src/navigation/EntryDestination', () => {
   };
 });
 
-const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL'] as const;
+const keys = ['EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_API_MODE', 'EXPO_PUBLIC_API_BASE_URL', 'EXPO_PUBLIC_OAUTH_REDIRECT_URI'] as const;
 const saved = keys.map(key => process.env[key]);
 const originalAppState = AppState.currentState;
 const markers = new Map<string, string>();
@@ -101,6 +101,7 @@ beforeEach(() => {
   jest.mocked(subscribeToTaskReentry).mockReset();
   process.env.EXPO_PUBLIC_APP_ENV = 'development';
   process.env.EXPO_PUBLIC_API_MODE = 'real';
+  delete process.env.EXPO_PUBLIC_OAUTH_REDIRECT_URI;
   process.env.EXPO_PUBLIC_API_BASE_URL = 'https://api.example.invalid/api/v1';
   markers.clear();
   mockAccountLabel = undefined;
@@ -1672,12 +1673,13 @@ test('권한 안내 중 앱 상태가 바뀌어도 같은 안내를 유지하고
   expect(await screen.findByText('함께한 시간')).toBeVisible();
 });
 
-test('mock 모드는 실제 fetch에 닿지 않고 기본 미등록 계정을 아이 등록으로 분기한다', async () => {
+test('mock 모드는 실제 fetch에 닿지 않고 Google 로그인 후 미등록 계정을 아이 등록으로 분기한다', async () => {
   process.env.EXPO_PUBLIC_API_MODE = 'mock';
   markers.set(marker, 'true');
   const fetchCall = realFetch();
   await render(<App />);
   await finishSplash();
+  await fireEvent.press(await screen.findByRole('button', { name: 'Google로 로그인' }));
   expect(await screen.findByRole('header', { name: '아이 프로필' })).toBeVisible();
   expect(fetchCall).not.toHaveBeenCalled();
 });
@@ -2409,8 +2411,8 @@ function registrationServer(reply?: (request: ExampleRequest, handle: () => Prom
   const handlers = jest.spyOn(mockApi, 'registerExampleHandlers');
   const original = handlers.getMockImplementation()!;
   const requests: ExampleRequest[] = [];
-  handlers.mockImplementation(scenario => {
-    const handler = original(scenario);
+  handlers.mockImplementation(() => {
+    const handler = original('signedIn');
     return request => {
       requests.push(request);
       return reply ? reply(request, () => handler(request)) : handler(request);
@@ -3173,4 +3175,40 @@ test.each([201, 401, 503])('백그라운드 전 등록 응답 %i이 뒤늦게 �
   expect(screen.queryByRole('header', { name: '보호자 로그인' })).not.toBeOnTheScreen();
   expect(server.trace()).toEqual(resumed);
   expect(server.network).not.toHaveBeenCalled();
+});
+
+test.each(['OAUTH_CANCELLED', 'OAUTH_LOGIN_FAILED'])('브라우저 닫기 직후 새 시도는 이전 %s 링크보다 현재 복귀를 우선한다', async reason => {
+  jest.useFakeTimers();
+  const redirect = 'dev.dodamdodamcapstone.dodamdodam://oauth/callback';
+  process.env.EXPO_PUBLIC_OAUTH_REDIRECT_URI = redirect;
+  markers.set(marker, 'true');
+  const state = observeAppState();
+  const fetch = realFetch(authError(401, 'AUTHENTICATION_REQUIRED'), response(200, { data: account }));
+  const open = jest.spyOn(Linking, 'openURL').mockReset().mockResolvedValue(true);
+  jest.spyOn(Linking, 'getInitialURL').mockReset().mockResolvedValue(null);
+  let receive!: (event: { url: string }) => void;
+  jest.spyOn(Linking, 'addEventListener').mockImplementation((_event, handle) => {
+    receive = handle;
+    return { remove: () => {} } as ReturnType<typeof Linking.addEventListener>;
+  });
+  const link = (url: string) => act(() => { receive({ url }); });
+  const start = () => fireEvent.press(screen.getByRole('button', { name: 'Google로 로그인' }));
+  await render(<App />);
+  await finishSplash();
+  await start();
+  await state('background');
+  await state('active');
+  await act(async () => { await jest.advanceTimersByTimeAsync(1000); });
+  await start();
+  await link(redirect + '?reason=' + reason);
+  expect(screen.getByRole('button', { name: 'Google로 로그인' })).toBeBusy();
+  await state('background');
+  await link(redirect + '?reason=' + reason);
+  await state('active');
+  await link(redirect);
+  await link(redirect);
+  await act(async () => { await jest.advanceTimersByTimeAsync(1000); });
+  expect(screen.getByText('함께한 시간')).toBeVisible();
+  expect(open).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/auth/me'))).toHaveLength(2);
 });

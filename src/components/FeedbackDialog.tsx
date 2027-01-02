@@ -37,10 +37,10 @@ export function DialogActions({ primary, secondary, wide }: { primary: Action; s
 
 type FeedbackProps = {
   title: string; description?: string; error?: string; primary?: Action; secondary?: Action;
-  compact?: boolean; checking?: boolean; alert?: boolean; titleRef?: Ref<Text>;
+  compact?: boolean; wide?: boolean; checking?: boolean; alert?: boolean; titleRef?: Ref<Text>;
 };
 
-export function FeedbackDialog({ title, description, error, primary, secondary, compact, checking, alert, titleRef }: FeedbackProps) {
+export function FeedbackDialog({ title, description, error, primary, secondary, compact, wide, checking, alert, titleRef }: FeedbackProps) {
   const ref = useRef<Text>(null);
   useEffect(() => {
     if (titleRef) return;
@@ -50,7 +50,7 @@ export function FeedbackDialog({ title, description, error, primary, secondary, 
     return () => cancelAnimationFrame(frame);
   }, [title, titleRef]);
   return <ScrollView accessibilityViewIsModal importantForAccessibility="yes" bounces={false}
-    keyboardShouldPersistTaps="handled" style={[styles.card, compact && styles.compact]}
+    keyboardShouldPersistTaps="handled" style={[styles.card, compact && !wide && styles.compact]}
     contentContainerStyle={[styles.body, compact && styles.shortBody, checking && styles.checking]}>
     {checking && <View aria-hidden style={styles.dots}><LoadingDots /></View>}
     <AppText ref={titleRef ?? ref} accessibilityRole={checking ? 'progressbar' : alert ? 'alert' : 'header'}
@@ -59,7 +59,7 @@ export function FeedbackDialog({ title, description, error, primary, secondary, 
     {!!error && <View style={styles.notice}><AuthNotice message={error} start /></View>}
     {primary && (compact
       ? <Pressable accessibilityRole="button" accessibilityLabel={primary.label} disabled={primary.disabled}
-          accessibilityState={{ disabled: !!primary.disabled }} style={styles.confirm} onPress={primary.onPress}>
+          accessibilityState={{ disabled: !!primary.disabled }} style={[styles.confirm, wide && styles.wideConfirm]} onPress={primary.onPress}>
           <AppText style={styles.confirmLabel}>{primary.label}</AppText>
         </Pressable>
       : <View style={styles.actions}><DialogActions primary={primary} secondary={secondary} /></View>)}
@@ -86,6 +86,7 @@ const styles = StyleSheet.create({
   notice: { marginTop: 14 },
   actions: { marginTop: 22 },
   confirm: { marginTop: 10, marginRight: -13, minWidth: 68, minHeight: 48, alignSelf: 'flex-end', alignItems: 'center', justifyContent: 'center' },
+  wideConfirm: { minWidth: 92, paddingHorizontal: 13 },
   confirmLabel: { fontFamily: fonts.extraBold, fontSize: 16, lineHeight: 21, letterSpacing: -0.16, color: '#287323' },
   row: { flexDirection: 'row', gap: 10 },
   registration: { minHeight: 64, flexDirection: 'row', gap: 8 },

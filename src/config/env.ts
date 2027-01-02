@@ -96,10 +96,16 @@ export function resolveOAuthConfig(input: EnvironmentInput = readEnvironment()):
   const environment = resolveAppEnvironment(input.appEnv);
   if (!environment.ok) return environment;
   if (!input.oauthRedirectUri?.trim()) return failure('EXPO_PUBLIC_OAUTH_REDIRECT_URI', 'required');
-  // Without expo.scheme, prebuild registers the package/bundle identifier.
+  // Use the registered application scheme, never the Expo dev-client scheme.
   // URL validity alone does not prove OS linking or the backend redirect allowlist.
-  const protocols = ['https:', `${appConfig.expo.ios.bundleIdentifier}:`];
+  const protocols = ['https:'];
+  const scheme = appConfig.expo.ios.bundleIdentifier;
+  if (scheme && appConfig.expo.android.scheme === scheme) protocols.push(`${scheme}:`);
   if (environment.value === 'development') protocols.push('http:');
-  if (!validAddress(input.oauthRedirectUri, protocols)) return failure('EXPO_PUBLIC_OAUTH_REDIRECT_URI', 'invalid_url');
+  if (!validAddress(input.oauthRedirectUri, protocols) || /[%@]/.test(input.oauthRedirectUri)
+    || /\/(?:\.{1,2})(?:\/|$)/.test(input.oauthRedirectUri)
+    || new URL(input.oauthRedirectUri).pathname.replace(/\/+$/, '') === '/login/oauth2/code/google') {
+    return failure('EXPO_PUBLIC_OAUTH_REDIRECT_URI', 'invalid_url');
+  }
   return { ok: true, value: { appEnv: environment.value, oauthRedirectUri: input.oauthRedirectUri } };
 }

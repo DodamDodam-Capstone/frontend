@@ -19,6 +19,7 @@
       }
     },
     "android": {
+      "scheme": "dev.dodamdodamcapstone.dodamdodam",
       "package": "dev.dodamdodamcapstone.dodamdodam",
       "blockedPermissions": [
         "android.permission.MODIFY_AUDIO_SETTINGS",

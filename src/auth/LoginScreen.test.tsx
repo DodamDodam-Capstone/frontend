@@ -13,7 +13,7 @@ async function enterCredentials() {
   await fireEvent.changeText(screen.getByLabelText('비밀번호'), password);
 }
 
-test('이메일 가입만 연결하고 비밀번호 찾기와 Google은 후속 작업으로 둔다', async () => {
+test('Google 제어기가 없는 폼에서는 이메일 가입만 허용한다', async () => {
   const submit = jest.fn<() => Promise<LoginFeedback | undefined>>();
   const openSignup = jest.fn();
   await render(<LoginScreen submit={submit} retryAt={undefined} openSignup={openSignup} />);
@@ -27,7 +27,7 @@ test('이메일 가입만 연결하고 비밀번호 찾기와 Google은 후속 �
   expect(screen.getByRole('button', { name: '비밀번호를 잊으셨나요?' })).toBeDisabled();
   await fireEvent.press(screen.getByRole('button', { name: '이메일로 회원 가입' }));
   expect(openSignup).toHaveBeenCalledTimes(1);
-  expect(screen.getByRole('button', { name: 'Google' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Google로 로그인' })).toBeDisabled();
   expect(screen.queryByRole('button', { name: /카카오|kakao/i })).toBeNull();
   expect(screen.queryByRole('checkbox')).toBeNull();
   expect(submit).not.toHaveBeenCalled();
@@ -156,5 +156,69 @@ test('로그인 준비 연결 오류는 폼에서 한 번 안내하고 사용자
   expect(retrySecurity).not.toHaveBeenCalled();
   await fireEvent.press(screen.getByRole('button', { name: '보안 확인 다시 시도' }));
   expect(retrySecurity).toHaveBeenCalledTimes(1);
+  expect(submit).not.toHaveBeenCalled();
+});
+
+test('외부 인증 준비 중에는 이메일·가입·Google과 키보드 중복 입력을 차단한다', async () => {
+  const submit = jest.fn(async () => undefined);
+  const openSignup = jest.fn();
+  const start = jest.fn();
+  const props = { submit, openSignup, retryAt: undefined };
+  const google = { start, retry: jest.fn(), busy: false };
+  await render(<LoginScreen {...props} google={google} />);
+  await enterCredentials();
+  const button = screen.getByRole('button', { name: 'Google로 로그인' });
+  expect(button).toHaveStyle({ minHeight: 56, backgroundColor: '#F2F2F2', borderRadius: 28 });
+  await fireEvent.press(button);
+  await fireEvent.press(button);
+  await fireEvent.press(screen.getByRole('button', { name: '이메일로 회원 가입' }));
+  await fireEvent(screen.getByLabelText('비밀번호'), 'submitEditing');
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(start).toHaveBeenCalledWith({ email, password });
+  expect(openSignup).not.toHaveBeenCalled();
+  expect(submit).not.toHaveBeenCalled();
+  await screen.rerender(<LoginScreen {...props} google={{ ...google, busy: true }} />);
+  expect(button).toBeBusy();
+  expect(button).toBeDisabled();
+  expect(screen.getByRole('button', { name: '이메일로 회원 가입' })).toBeDisabled();
+  const login = screen.getByRole('button', { name: '로그인' });
+  expect(login).toBeDisabled();
+  expect(login).toHaveStyle({ backgroundColor: '#75CC3F' });
+  for (const label of ['이메일', '비밀번호']) {
+    const field = screen.getByLabelText(label);
+    expect(field).toHaveProp('editable', false);
+    expect(field).toBeDisabled();
+    expect(field).toHaveStyle({ backgroundColor: '#FFFFFF', color: '#1F1103' });
+  }
+  await fireEvent.press(login);
+  expect(submit).not.toHaveBeenCalled();
+});
+
+test('Google 로그인 실패에만 채움 없는 오류 아이콘을 표시한다', async () => {
+  const feedback = '이미 가입한 이메일이에요. 기존 방법으로 로그인해 주세요.';
+  await render(<LoginScreen submit={jest.fn(async () => undefined)} retryAt={undefined}
+    google={{ busy: false, feedback, start: jest.fn(), retry: jest.fn() }} />);
+  expect(screen.getByRole('alert')).toHaveTextContent(feedback);
+  const mark = screen.getByText('!', { includeHiddenElements: true });
+  expect(mark).toHaveStyle({ color: '#BC135D' });
+  expect(mark.parent).toHaveStyle({ width: 19, height: 19, borderColor: '#BC135D', borderWidth: 1.5 });
+  expect(mark.parent).not.toHaveStyle({ backgroundColor: '#BC135D' });
+});
+
+test('복귀 확인 실패 시 배경은 비활성화하고 기한 뒤 수동 다시 확인만 허용한다', async () => {
+  jest.useFakeTimers();
+  const retry = jest.fn();
+  const submit = jest.fn(async () => undefined);
+  await render(<LoginScreen submit={submit} retryAt={undefined}
+    google={{ busy: false, recovery: 'unavailable', retryAt: Date.now() + 2000, start: jest.fn(), retry }} />);
+  expect(screen.getAllByRole('button')).toHaveLength(1);
+  const countdown = screen.getByRole('button', { name: '다시 확인 (2초)' });
+  expect(countdown).toBeDisabled();
+  expect(countdown).toHaveStyle({ paddingHorizontal: 13 });
+  expect(screen.queryByLabelText('비밀번호')).toBeNull();
+  await act(() => { jest.advanceTimersByTime(2000); });
+  expect(retry).not.toHaveBeenCalled();
+  await fireEvent.press(screen.getByRole('button', { name: '다시 확인' }));
+  expect(retry).toHaveBeenCalledTimes(1);
   expect(submit).not.toHaveBeenCalled();
 });

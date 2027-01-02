@@ -19,11 +19,12 @@ export type TextFieldProps = Pick<TextInputProps,
   profileName?: boolean;
   error?: string;
   disabled?: boolean;
+  keepColorsWhenDisabled?: boolean;
 };
 
 export const TextField = forwardRef<TextInput, TextFieldProps>(function TextField(
   { label, value, onChangeText, helperText, showMessage = true, showErrorInInput = false, authError, profileName, error, disabled = false,
-    onFocus, onBlur, placeholder, ...inputProps }, ref,
+    keepColorsWhenDisabled, onFocus, onBlur, placeholder, ...inputProps }, ref,
 ) {
   const labelId = useId();
   const [focused, setFocused] = useState(false);
@@ -49,7 +50,8 @@ export const TextField = forwardRef<TextInput, TextFieldProps>(function TextFiel
         placeholderTextColor={inputError ? colors.textError : colors.textPlaceholder}
         selectionColor={colors.textLabel}
         style={[styles.input, profileName && Platform.OS === 'ios' ? styles.iosName : typography.input,
-          !!error && styles.error, focused && !disabled && styles.focused, authError && !!error && styles.authError, disabled && styles.disabled]}
+          !!error && styles.error, focused && !disabled && styles.focused, authError && !!error && styles.authError,
+          disabled && !keepColorsWhenDisabled && styles.disabled]}
       />
       {showMessage && !inputError && !!message && <AppText style={styles.message} accessibilityLiveRegion="polite">{message}</AppText>}
     </View>

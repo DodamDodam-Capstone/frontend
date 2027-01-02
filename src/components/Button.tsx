@@ -8,10 +8,11 @@ export type ButtonProps = {
   onPress: () => void;
   variant?: 'primary' | 'secondary' | 'onboarding';
   disabled?: boolean;
+  keepColorsWhenDisabled?: boolean;
   loading?: boolean;
 };
 
-export function Button({ label, onPress, variant = 'primary', disabled = false, loading = false }: ButtonProps) {
+export function Button({ label, onPress, variant = 'primary', disabled = false, loading = false, keepColorsWhenDisabled }: ButtonProps) {
   const blocked = disabled || loading;
 
   return (
@@ -24,7 +25,7 @@ export function Button({ label, onPress, variant = 'primary', disabled = false, 
       style={({ pressed }) => [
         styles.button, variant === 'secondary' ? styles.secondary : styles.primary,
         variant === 'onboarding' && styles.onboarding,
-        blocked && styles.disabled,
+        blocked && !keepColorsWhenDisabled && styles.disabled,
         pressed && !blocked && styles.pressed,
       ]}
     >

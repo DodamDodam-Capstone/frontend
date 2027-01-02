@@ -62,7 +62,7 @@ export function createMockGuardianAccount() {
   };
 }
 
-export function registerExampleHandlers(scenario: ExampleScenario, guardian = createMockGuardianAccount()): ExampleTransport {
+export function registerExampleHandlers(scenario: ExampleScenario, guardian = createMockGuardianAccount()): ExampleTransport & { signInWithGoogle?: () => void } {
   let active: { key: string; turns: MockTurn[]; data: { conversationId: string; status: 'ACTIVE'; serviceDate: string;
     startedAt: string; scheduledEndAt: string } } | undefined;
   // 종료 영수증이 만료돼도 이 Mock 세션에서는 시작 UUID의 재사용을 막는다. 발화·파일은 보관하지 않는다.
@@ -75,7 +75,7 @@ export function registerExampleHandlers(scenario: ExampleScenario, guardian = cr
     childId: MOCK_CHILD_ID, name: '도담친구', nickname: '별이', birthDate: '2020-02-29', gender: 'FEMALE',
     characterId: CHILD_CHARACTERS[0].id, interests: [], createdAt: '2026-10-02T09:00:00+09:00',
   } : undefined;
-  return async ({ method, path, body }) => {
+  const handle: ExampleTransport = async ({ method, path, body }) => {
     const hasPin = guardian.hasPin();
     const requestId = '22222222-2222-4222-8222-222222222222';
     const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Request-ID': requestId };
@@ -358,4 +358,9 @@ export function registerExampleHandlers(scenario: ExampleScenario, guardian = cr
       headers,
     });
   };
+  return Object.assign(handle, { signInWithGoogle() {
+    signedIn = true;
+    verification = undefined;
+    unlockedUntil = 0;
+  } });
 }
