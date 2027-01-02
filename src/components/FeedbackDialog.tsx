@@ -8,18 +8,18 @@ import { LoadingDots } from './AuthMotion';
 
 type Action = { label: string; onPress: () => void; disabled?: boolean };
 
-export function DialogButton({ label, onPress, disabled, secondary, large, buttonRef, loading, registration }: Action & {
-  secondary?: boolean; large?: boolean; buttonRef?: Ref<View>; loading?: boolean; registration?: boolean;
+export function DialogButton({ label, onPress, disabled, secondary, large, buttonRef, loading, registration, resetPassword }: Action & {
+  secondary?: boolean; large?: boolean; buttonRef?: Ref<View>; loading?: boolean; registration?: boolean; resetPassword?: boolean;
 }) {
   const { fontScale } = useWindowDimensions();
   const blocked = !!disabled || !!loading;
   return <Pressable ref={buttonRef} accessibilityRole="button" accessibilityLabel={label} disabled={blocked}
     accessibilityState={{ disabled: blocked, busy: !!loading }} onPress={onPress}
     style={({ pressed }) => [styles.button, secondary && styles.secondary, (large || fontScale >= 1.5) && styles.tall, large && styles.large,
-      blocked && styles.disabled, registration && styles.registration, registration && blocked && styles.registrationDisabled, pressed && styles.pressed]}>
+      blocked && styles.disabled, resetPassword && disabled && { backgroundColor: '#E9E3D9' }, registration && styles.registration, registration && blocked && styles.registrationDisabled, pressed && styles.pressed]}>
     {loading && <ActivityIndicator color={colors.textPrimary} />}
     <AppText style={[styles.label, secondary && styles.secondaryLabel, large && styles.largeLabel,
-      blocked && styles.disabledLabel, registration && blocked && styles.registrationWait]}>{label}</AppText>
+      blocked && styles.disabledLabel, resetPassword && disabled && { color: '#746759' }, registration && blocked && styles.registrationWait]}>{label}</AppText>
   </Pressable>;
 }
 

@@ -8,12 +8,12 @@ import { LoginScreen } from '../auth/LoginScreen';
 import { ChildRegistrationScreen } from '../childRegistration/ChildRegistrationScreen';
 import { HomeEntry } from '../home/HomeEntry';
 import { useRetryWaiting } from '../components/useRetryWaiting';
-import type { RegistrationActions, RegistrationPhase } from './entryController';
+import type { RegistrationActions, RegistrationPhase, ResetEntry } from './entryController';
 import { useEntrySession } from './entrySession';
 import { HOME_DESTINATIONS, ROUTES, type RoutePath } from './routes';
 
 export function EntryDestination({
-  route, visit, childId, google, animateGoogleEntry, loginRetryAt, loginFeedback, loginBlocked, loginCsrfRecovery,
+  route, visit, childId, google, passwordReset, openPasswordReset, animateGoogleEntry, loginRetryAt, loginFeedback, loginBlocked, loginCsrfRecovery,
   logoutPending, logoutFailure, logoutRetryAt, logoutFeedback, registration, registrationCheck, registrationRetryAt, animateRegistrationEntry, reduceMotion, openSignup,
 }: {
   route: RoutePath | typeof HOME_DESTINATIONS.guardian;
@@ -21,6 +21,8 @@ export function EntryDestination({
   childId?: string;
   loginRetryAt?: number;
   google?: GoogleLoginControls;
+  passwordReset?: ResetEntry;
+  openPasswordReset?: () => void;
   animateGoogleEntry?: boolean;
   loginFeedback?: LoginFeedback;
   loginBlocked?: boolean;
@@ -41,7 +43,7 @@ export function EntryDestination({
   // 방문마다 새로 마운트된다. 로그아웃 중 전환 표시가 지워져도 폼과 홈은 교체하지 않는다.
   const [googleEntry] = useState(animateGoogleEntry);
   if (route === ROUTES.login) {
-    return <LoginScreen google={google} submit={submitLogin} retryAt={loginRetryAt} initialFeedback={loginFeedback}
+    return <LoginScreen passwordReset={passwordReset} openPasswordReset={openPasswordReset} google={google} submit={submitLogin} retryAt={loginRetryAt} initialFeedback={loginFeedback}
       blocked={loginBlocked} retrySecurity={loginCsrfRecovery ? retryLogoutCsrf : undefined} openSignup={openSignup} />;
   }
 

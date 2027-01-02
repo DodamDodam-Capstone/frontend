@@ -52,6 +52,7 @@ function EntryContent({ controller }: { controller: EntryController }) {
         {signup
           ? <SignupVerificationScreen flow={signup} onBack={() => controller.closeSignup(signup)} />
           : <EntryDestination route={state.route} visit={state.visit} childId={state.childId}
+            passwordReset={state.passwordReset} openPasswordReset={controller.openPasswordReset}
             google={controller.googleControls(state.visit)} openSignup={controller.openSignup} loginRetryAt={state.loginRetryAt} loginFeedback={state.loginFeedback}
             loginBlocked={state.loginBlocked} loginCsrfRecovery={state.loginCsrfRecovery}
             registration={controller.registration} registrationCheck={state.registrationCheck}

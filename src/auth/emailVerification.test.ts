@@ -546,3 +546,124 @@ it.each([undefined, '0', '1.5', '9007199254740991'])('재전송 제한 헤더 %s
   expect(flow.getSnapshot().verifyRetryAt).toBeUndefined();
   expect(posts()).toHaveLength(2);
 });
+
+it.each(['issue', 'verify'])('재설정 %s 429 본문 대기 중 앱을 떠나도 해당 요청의 제한만 보존한다', async action => {
+  const { flow, reply } = fixture('RESET_PASSWORD');
+  if (action === 'verify') {
+    reply.mockReturnValueOnce(json({ data: issued }));
+    await flow.issue();
+  }
+  const limited = error(429, 'RATE_LIMITED', { 'Retry-After': '12' });
+  const read = limited.text.bind(limited);
+  const body = jest.spyOn(limited, 'text').mockImplementation(() => {
+    flow.suspend();
+    return read();
+  });
+  reply.mockReturnValueOnce(limited);
+  if (action === 'verify') await flow.verify('012345');
+  else await flow.issue();
+  expect(body).toHaveBeenCalledTimes(1);
+  expect(flow.getSnapshot().issueRetryAt).toBe(action === 'issue' ? initialTime + 12000 : undefined);
+  expect(flow.getSnapshot().verifyRetryAt).toBe(action === 'verify' ? initialTime + 12000 : undefined);
+});
+
+it.each(['verify', 'resend', 'delivery', 'body'])('재설정 %s 결과를 받을 수 없으면 이전 번호를 버리고 직접 재발급한다', async kind => {
+  const { flow, reply, posts } = fixture('RESET_PASSWORD');
+  reply.mockReturnValueOnce(json({ data: issued }));
+  await flow.issue();
+  flow.setCodeDraft('012345');
+  if (kind === 'delivery') reply.mockReturnValueOnce(error(503, 'EMAIL_DELIVERY_UNAVAILABLE'));
+  else if (kind === 'body') {
+    const lost = json({ data: granted });
+    jest.spyOn(lost, 'text').mockRejectedValueOnce(new Error('interrupted'));
+    reply.mockReturnValueOnce(lost);
+  } else reply.mockImplementationOnce(async () => { throw new Error('interrupted'); });
+  if (kind === 'verify' || kind === 'body') await flow.verify('012345');
+  else await flow.issue();
+  expect(flow.getSnapshot()).toMatchObject({ step: 'email', email, busy: false, reissue: true });
+  expect(flow.getSnapshot().challengeId).toBeUndefined();
+  expect(flow.getSnapshot().codeDraft).toBeUndefined();
+  expect(flow.takeToken('RESET_PASSWORD')).toBeUndefined();
+  await flow.verify('012345');
+  expect(posts()).toHaveLength(2);
+  reply.mockReturnValueOnce(json({ data: { ...issued, challengeId: secondId } }));
+  await flow.issue();
+  expect(flow.getSnapshot()).toMatchObject({ step: 'code', challengeId: secondId, codeDraft: '' });
+});
+
+it.each(['verify', 'resend'])('재설정 %s 제한은 다른 동작을 막지 않고 번호 폐기를 단정하지 않는다', async action => {
+  const { flow, reply, posts } = fixture('RESET_PASSWORD');
+  reply.mockReturnValueOnce(json({ data: issued })).mockReturnValueOnce(error(429, 'RATE_LIMITED', { 'Retry-After': '13' }));
+  await flow.issue();
+  if (action === 'verify') {
+    await flow.verify('012345');
+    expect(flow.getSnapshot()).toMatchObject({ step: 'code', challengeId: id, showResendHint: true });
+    await flow.verify('012345');
+    expect(posts()).toHaveLength(2);
+    reply.mockReturnValueOnce(json({ data: { ...issued, challengeId: secondId } }));
+    await flow.issue();
+    expect(flow.getSnapshot().showResendHint).toBeUndefined();
+    expect(flow.getSnapshot().challengeId).toBe(secondId);
+  } else {
+    await flow.issue();
+    expect(flow.getSnapshot().showResendHint).toBeUndefined();
+    await flow.issue();
+    expect(posts()).toHaveLength(2);
+    reply.mockReturnValueOnce(json({ data: granted }));
+    await flow.verify('012345');
+    expect(flow.getSnapshot().step).toBe('success');
+  }
+});
+
+it('재설정 확인 대기 상한이 지나면 늦은 성공이 새 번호를 덮어쓰지 않는다', async () => {
+  jest.useFakeTimers({ now: initialTime });
+  try {
+    const { flow, reply, posts } = fixture('RESET_PASSWORD');
+    let release!: (value: Response) => void;
+    reply.mockReturnValueOnce(json({ data: issued }))
+      .mockReturnValueOnce(new Promise<Response>(resolve => { release = resolve; }))
+      .mockReturnValueOnce(json({ data: { ...issued, challengeId: secondId } }));
+    await flow.issue();
+    const checking = flow.verify('012345');
+    await jest.advanceTimersByTimeAsync(29_999);
+    expect(flow.getSnapshot().busy).toBe(true);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(flow.getSnapshot()).toMatchObject({ step: 'email', reissue: true, busy: false });
+    expect(posts()).toHaveLength(2);
+    await flow.issue();
+    release(json({ data: granted }));
+    await checking;
+    expect(flow.getSnapshot()).toMatchObject({ step: 'code', challengeId: secondId });
+    expect(flow.takeToken('RESET_PASSWORD')).toBeUndefined();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it('확인 응답 유실 후 이메일 화면에서 재발급이 멈춰도 30초 뒤 직접 복구하고 늦은 응답은 무시한다', async () => {
+  jest.useFakeTimers({ now: initialTime });
+  try {
+    const { flow, reply, posts } = fixture('RESET_PASSWORD');
+    let release!: (value: Response) => void;
+    reply.mockReturnValueOnce(json({ data: issued }))
+      .mockImplementationOnce(async () => { throw new Error('interrupted'); })
+      .mockReturnValueOnce(new Promise<Response>(resolve => { release = resolve; }))
+      .mockReturnValueOnce(json({ data: { ...issued, challengeId: secondId } }));
+    await flow.issue();
+    await flow.verify('012345');
+    expect(flow.getSnapshot()).toMatchObject({ step: 'email', reissue: true });
+    const retry = flow.issue();
+    await jest.advanceTimersByTimeAsync(29_999);
+    expect(flow.getSnapshot().busy).toBe(true);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(flow.getSnapshot()).toMatchObject({ step: 'email', email, reissue: true, busy: false });
+    expect(posts()).toHaveLength(3);
+    await flow.issue();
+    release(json({ data: issued }));
+    await retry;
+    expect(flow.getSnapshot()).toMatchObject({ step: 'code', challengeId: secondId });
+    expect(posts()).toHaveLength(4);
+  } finally {
+    jest.useRealTimers();
+  }
+});

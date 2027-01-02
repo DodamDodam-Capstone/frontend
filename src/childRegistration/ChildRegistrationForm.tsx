@@ -10,7 +10,7 @@ import { AppText } from '../components/AppText';
 import { AuthNotice } from '../auth/AuthNotice';
 import { DialogButton } from '../components/FeedbackDialog';
 import { useRetrySeconds } from '../components/useRetrySeconds';
-import { TextField } from '../components/TextField';
+import { singleLineInputStyle, TextField } from '../components/TextField';
 import { useReduceMotion } from '../components/useReduceMotion';
 import { colors, typography } from '../theme/tokens';
 import { BirthDatePicker, pickerStartDate } from './BirthDatePicker';
@@ -287,7 +287,7 @@ export function ChildRegistrationForm({
                 <View testID="child-profile-fields" style={[styles.fields, wide && styles.rowColumn]}>
                   <View style={[styles.fieldRow, inlineFields && styles.inlineFields]}>
                     <View style={inlineFields && styles.rowColumn}>
-                      <TextField ref={nameInput} label="아이 이름" showMessage={false} authError profileName
+                      <TextField ref={nameInput} label="아이 이름" showMessage={false} authError
                         onBlur={() => setTouched(current => ({ ...current, name: true }))} value={draft.name} error={errors.name} placeholder="이름 1~5자"
                         autoComplete="off" autoCorrect={false} onChangeText={name => {
                           setTouched(current => ({ ...current, name: false }));
@@ -296,7 +296,7 @@ export function ChildRegistrationForm({
                       {!!errors.name && <View style={styles.fieldNotice}><AuthNotice message={errors.name} start field /></View>}
                     </View>
                     <View style={inlineFields && styles.rowColumn}>
-                      <TextField ref={nicknameInput} label="아이 애칭" showMessage={false} authError profileName
+                      <TextField ref={nicknameInput} label="아이 애칭" showMessage={false} authError
                         onBlur={() => setTouched(current => ({ ...current, nickname: true }))} value={draft.nickname} error={errors.nickname} placeholder="애칭 1~20자"
                         autoComplete="off" autoCorrect={false} onChangeText={nickname => {
                           setTouched(current => ({ ...current, nickname: false }));
@@ -376,7 +376,8 @@ export function ChildRegistrationForm({
                             if (receivedErrors.interests) onChange({ interests: draft.interests });
                           }}
                           onSubmitEditing={() => { if (pendingInterest) addInterest(pendingTag, true); }}
-                          submitBehavior="submit" returnKeyType="done" autoCorrect={false} style={styles.customTagInput} />
+                          submitBehavior="submit" returnKeyType="done" autoCorrect={false}
+                          style={[singleLineInputStyle(), styles.customTagInput]} />
                       </View>
                       {!!noticeText && (
                         <View ref={interestNotice} collapsable={false}>
@@ -499,7 +500,7 @@ const styles = StyleSheet.create({
   tagLabel: { ...typography.input, color: colors.textLabel },
   selectedTag: { backgroundColor: '#EAF3DA' },
   selectedTagLabel: { ...typography.input, color: colors.textLabel },
-  customTagInput: { ...typography.input, color: colors.textPrimary, minHeight: 52 },
+  customTagInput: { color: colors.textPrimary, minHeight: 52 },
   preview: { alignSelf: 'center', width: '100%', maxWidth: 286, gap: 8 },
   widePreview: { alignSelf: 'flex-start', marginTop: typography.label.lineHeight + 8, width: '35.6%' },
   pressed: { opacity: 0.8 },

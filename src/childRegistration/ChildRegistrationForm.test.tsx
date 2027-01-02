@@ -152,6 +152,24 @@ test('등록 확인에서 선택한 캐릭터 이미지가 없으면 기본 이�
     expect.objectContaining({ testUri: expect.stringContaining('signup-complete-character.png') }));
 });
 
+test.each(['ios', 'android'] as const)('%s 관심사 직접 입력은 안내와 입력 중 플랫폼별 행 높이와 글꼴을 유지한다', async os => {
+  jest.replaceProperty(Platform, 'OS', os);
+  await render(<ChildRegistrationForm {...props()} draft={{ ...draft, interests: [] }} />);
+  const input = screen.getByLabelText('직접 입력');
+  function check() {
+    expect(StyleSheet.flatten(input.props.style).lineHeight).toBe(os === 'ios' ? undefined : 23.8);
+    expect(input).toHaveStyle({ fontFamily: 'NanumSquareRoundR', fontSize: 17, letterSpacing: -0.17, minHeight: 52 });
+    expect(input.parent).toHaveStyle({ paddingHorizontal: 14, paddingVertical: 10, borderWidth: 2 });
+  }
+  check();
+  await fireEvent(input, 'focus');
+  await fireEvent.changeText(input, '기차');
+  expect(input).toHaveDisplayValue('기차');
+  check();
+  await fireEvent(input, 'blur');
+  check();
+});
+
 test('관심사 안내는 직접 입력란에 표시하고 추가 버튼 없이 키보드로 확정한다', async () => {
   const settings = props();
   await render(<ChildRegistrationForm {...settings} draft={{ ...draft, interests: [] }} />);
